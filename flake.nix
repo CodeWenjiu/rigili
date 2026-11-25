@@ -107,6 +107,7 @@
             clang
             mold
             rustToolchain
+            sccache
 
             # Comment pictures copy through the Wayland clipboard
             wl-clipboard
@@ -145,6 +146,11 @@
             LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath ctx.runtimeLibs;
 
             shellHook = ''
+              # 显式覆盖父进程（例如在别的项目 direnv 会话里启动的编辑器）
+              # 可能继承到指向其他项目的 RUSTC_WRAPPER / SCCACHE_DIR。
+              export RUSTC_WRAPPER=sccache
+              export SCCACHE_DIR="$PWD/.sccache"
+
               # On NixOS the Vulkan ICDs are registered under /run/opengl-driver.
               # VK_ICD_FILENAMES is a colon-separated list of JSON files.
               if [ -d /run/opengl-driver/share/vulkan/icd.d ]; then

@@ -3,5 +3,8 @@
 result
 result-*
 
+# sccache
+.sccache/
+
 # Rust build artifacts
 target/
