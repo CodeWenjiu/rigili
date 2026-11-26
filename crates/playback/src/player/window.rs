@@ -647,6 +647,23 @@ impl PlayerWindow {
         info.update(cx, |info, cx| info.play_related(new_tab, cx));
     }
 
+    fn open_related_author(&mut self, cx: &mut Context<Self>) {
+        let info = self.tab().info.clone();
+        info.update(cx, |info, cx| info.open_related_author(cx));
+    }
+
+    fn open_author(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let visible = self.show_info
+            && !self.tab().is_live
+            && (window.is_fullscreen() || window.viewport_size().width >= INFO_MIN_WINDOW)
+            && self.tab().info.read(cx).tab() == InfoTab::Info;
+        if !visible {
+            return;
+        }
+        let info = self.tab().info.clone();
+        info.update(cx, |info, cx| info.open_author(cx));
+    }
+
     fn exit_related(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.tab().info.read(cx).related_focused(window) {
             return false;
@@ -1327,6 +1344,7 @@ impl PlayerWindow {
             quality => Some(quality),
         };
         let preferred_audio = crate::settings::current(cx).preferred_audio;
+        let request_bvid = bvid.clone();
         self.session = Some(tab_id);
         self.player
             .update(cx, |player, cx| player.clear_danmaku_source(cx));
@@ -1335,7 +1353,15 @@ impl PlayerWindow {
         spawn_api(
             cx,
             async move {
-                resolve_streams(&client, &bvid, cid, episode, preferred, preferred_audio).await
+                resolve_streams(
+                    &client,
+                    &request_bvid,
+                    cid,
+                    episode,
+                    preferred,
+                    preferred_audio,
+                )
+                .await
             },
             move |this, result, cx| {
                 if !this.is_active(tab_id, generation) {
@@ -1352,6 +1378,7 @@ impl PlayerWindow {
                         this.session = Some(tab_id);
                         this.player
                             .update(cx, |player, cx| player.reload_streams(streams, cx));
+                        this.load_media_for(tab_id, generation, bvid, cid, cx);
                     }
                     Err(error) => this.fail_active(tab_id, generation, error, cx),
                 }

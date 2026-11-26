@@ -45,6 +45,8 @@ actions!(
         SwitchToMain,
         /// 键盘浏览信息栏
         TogglePanelNavigation,
+        /// 打开视频 UP 主主页
+        OpenVideoAuthor,
         /// 上一个相关推荐
         PreviousRelated,
         /// 下一个相关推荐
@@ -53,6 +55,8 @@ actions!(
         PlayRelated,
         /// 在新标签页播放相关推荐
         PlayRelatedInNewTab,
+        /// 打开相关推荐 UP 主主页
+        OpenRelatedAuthor,
         /// 上一条评论
         PreviousComment,
         /// 下一条评论
@@ -174,6 +178,11 @@ const COMMANDS: &[Command] = &[
         action: || Box::new(TogglePanelNavigation),
     },
     Command {
+        keys: "a",
+        context: PLAYER,
+        action: || Box::new(OpenVideoAuthor),
+    },
+    Command {
         keys: "k",
         context: RELATED,
         action: || Box::new(PreviousRelated),
@@ -184,14 +193,19 @@ const COMMANDS: &[Command] = &[
         action: || Box::new(NextRelated),
     },
     Command {
-        keys: "enter",
+        keys: "o",
         context: RELATED,
         action: || Box::new(PlayRelated),
     },
     Command {
-        keys: "ctrl-enter",
+        keys: "shift-o",
         context: RELATED,
         action: || Box::new(PlayRelatedInNewTab),
+    },
+    Command {
+        keys: "a",
+        context: RELATED,
+        action: || Box::new(OpenRelatedAuthor),
     },
     Command {
         keys: "k",
@@ -209,7 +223,7 @@ const COMMANDS: &[Command] = &[
         action: || Box::new(ExpandReplies),
     },
     Command {
-        keys: "enter",
+        keys: "o",
         context: COMMENTS,
         action: || Box::new(OpenCommentImage),
     },
@@ -347,6 +361,23 @@ mod tests {
     }
 
     #[test]
+    fn the_related_author_binding_outranks_the_video_author_binding() {
+        let player = KeyContext::parse(PLAYER).expect("player context");
+        let related = KeyContext::parse(RELATED).expect("related context");
+        let stack = [player, related];
+        let depth = |keys: &str, context: &str| {
+            COMMANDS
+                .iter()
+                .find(|command| command.keys == keys && command.context == context)
+                .map(|command| binding_predicate(command.context).depth_of(&stack))
+                .expect("binding")
+                .expect("context depth")
+        };
+
+        assert!(depth("a", RELATED) > depth("a", PLAYER));
+    }
+
+    #[test]
     fn related_commands_only_apply_while_the_related_list_is_focused() {
         let player = KeyContext::parse(PLAYER).expect("player context");
         let related = KeyContext::parse(RELATED).expect("related context");
@@ -354,7 +385,7 @@ mod tests {
             .iter()
             .filter(|command| command.context == RELATED)
             .collect::<Vec<_>>();
-        assert_eq!(related_commands.len(), 4);
+        assert_eq!(related_commands.len(), 5);
 
         for command in related_commands {
             let predicate = binding_predicate(command.context);
@@ -372,11 +403,11 @@ mod tests {
             );
         }
 
-        let enter = COMMANDS
+        let open = COMMANDS
             .iter()
-            .find(|command| command.keys == "enter")
-            .expect("enter binding");
-        assert_eq!(enter.context, RELATED);
+            .find(|command| command.keys == "o" && command.context == RELATED)
+            .expect("related open binding");
+        assert_eq!(open.context, RELATED);
     }
 
     #[gpui_kit::test]

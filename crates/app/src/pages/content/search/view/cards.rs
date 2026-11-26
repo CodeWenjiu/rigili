@@ -6,7 +6,7 @@ use rigili_bilibili::thumbnail;
 
 use super::items::{ArticleItem, UserItem};
 use crate::shared::browse::grid::{
-    CardGrid, CardOverlay, CardStyle, CoverChrome, MediaCard as CardLayout, MediaVideo, VideoCard,
+    CardGrid, CardOverlay, CardStyle, CardView, MediaCard as CardLayout, MediaVideo, VideoCard,
     VideoCards, card_height, selection_outline,
 };
 
@@ -151,10 +151,16 @@ pub(crate) fn preview_card(
     video: &VideoCard,
     style: CardStyle,
     width: Pixels,
+    view: CardView,
     window: &mut Window,
     cx: &mut App,
     on_open: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let CardView {
+        chrome,
+        selected,
+        active,
+    } = view;
     crate::shared::browse::grid::media_card(
         CardLayout {
             id: video.id().clone(),
@@ -169,9 +175,9 @@ pub(crate) fn preview_card(
                 bvid: video.id().clone(),
                 cid: video.cid(),
             }),
-            chrome: CoverChrome::OnHover,
-            selected: false,
-            active: false,
+            chrome,
+            selected,
+            active,
             overlay: CardOverlay {
                 leading: Some((IconName::Play, video.views())),
                 secondary: None,

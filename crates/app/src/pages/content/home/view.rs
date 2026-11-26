@@ -15,6 +15,7 @@ use crate::shared::browse::open::{OpenTarget, OpenTargets};
 use crate::shared::browse::selection::{CardCursor, CardNav};
 use crate::shared::ui::tabs::TabNav;
 use rigili_core::client;
+use rigili_core::scroll::RevealItem;
 use rigili_core::{OpenLive, OpenSpace, OpenVideo, Refresh, api_error_message};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -254,9 +255,7 @@ impl CardNav for HomeView {
 
     fn reveal_card(&self, index: usize) {
         let columns = self.card_columns().max(1);
-        self.state(self.tab)
-            .scroll
-            .scroll_to_item(index / columns, ScrollStrategy::Nearest);
+        self.state(self.tab).scroll.reveal_item(index / columns);
     }
 
     fn open_card(&mut self, new_tab: bool, cx: &mut Context<Self>) {
@@ -268,6 +267,22 @@ impl CardNav for HomeView {
         };
         let target = item.target();
         self.open_target(target, new_tab, cx);
+    }
+
+    fn open_card_author(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.cards.index() else {
+            return;
+        };
+        let Some(HomeItem::Video(video)) = self.state(self.tab).items.get(index) else {
+            return;
+        };
+        let Some(mid) = video.author_mid() else {
+            return;
+        };
+        cx.emit(OpenSpace {
+            mid,
+            name: video.author().to_owned(),
+        });
     }
 }
 

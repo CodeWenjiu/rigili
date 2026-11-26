@@ -138,6 +138,14 @@ impl CardCursor {
         self.first_row = row;
     }
 
+    pub(crate) fn select(&mut self, index: usize, count: usize, columns: usize) {
+        self.selection.select(index, count, columns);
+    }
+
+    pub(crate) fn deselect(&mut self) {
+        self.selection.clear();
+    }
+
     pub(crate) fn active(&self, window: &Window) -> bool {
         self.focus.is_focused(window)
     }
@@ -168,41 +176,51 @@ pub(crate) trait CardNav: Sized + 'static {
 
     fn open_card(&mut self, new_tab: bool, cx: &mut Context<Self>);
 
+    fn open_card_author(&mut self, _cx: &mut Context<Self>) {}
+
     fn card_start(&self) -> usize {
         self.cards().start(self.card_columns())
     }
 
     fn ensure_card(&mut self, cx: &mut Context<Self>) {
-        let count = self.card_count();
-        let columns = self.card_columns();
-        let start = self.card_start();
-        let (changed, index) = {
-            let cards = self.cards_mut();
-            let changed = cards.selection.ensure(count, columns, start);
-            (changed, cards.index())
-        };
-        if let Some(index) = index {
-            self.reveal_card(index);
-        }
-        if changed {
-            cx.notify();
-        }
+        ensure_grid(self, cx);
     }
 
     fn step_card(&mut self, motion: CardMotion, cx: &mut Context<Self>) {
-        if self.card_count() == 0 {
-            return;
-        }
-        if self.cards().index().is_none() {
-            self.ensure_card(cx);
-            return;
-        }
-        let count = self.card_count();
-        let columns = self.card_columns();
-        if let Some(index) = self.cards_mut().selection.step(motion, count, columns) {
-            self.reveal_card(index);
-            cx.notify();
-        }
+        step_grid(self, motion, cx);
+    }
+}
+
+pub(crate) fn ensure_grid<V: CardNav>(view: &mut V, cx: &mut Context<V>) {
+    let count = view.card_count();
+    let columns = view.card_columns();
+    let start = view.card_start();
+    let (changed, index) = {
+        let cards = view.cards_mut();
+        let changed = cards.selection.ensure(count, columns, start);
+        (changed, cards.index())
+    };
+    if let Some(index) = index {
+        view.reveal_card(index);
+    }
+    if changed {
+        cx.notify();
+    }
+}
+
+pub(crate) fn step_grid<V: CardNav>(view: &mut V, motion: CardMotion, cx: &mut Context<V>) {
+    if view.card_count() == 0 {
+        return;
+    }
+    if view.cards().index().is_none() {
+        ensure_grid(view, cx);
+        return;
+    }
+    let count = view.card_count();
+    let columns = view.card_columns();
+    if let Some(index) = view.cards_mut().selection.step(motion, count, columns) {
+        view.reveal_card(index);
+        cx.notify();
     }
 }
 

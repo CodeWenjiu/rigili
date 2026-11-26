@@ -22,6 +22,7 @@ impl SearchView {
             return;
         }
         self.cards.clear();
+        self.header_focus = None;
         let client = match self.cached_client(cx) {
             Ok(client) => client,
             Err(error) => {

@@ -10,6 +10,7 @@ use rigili_bilibili::api::space::SpaceVideoOrder;
 use rigili_bilibili::{Client, DynamicItem, SeasonMeta, SeriesMeta, SpaceProfile};
 
 use rigili_core::client;
+use rigili_core::scroll::RevealItem;
 use rigili_core::{OpenSpace, OpenVideo, Refresh};
 
 use super::comment;
@@ -317,9 +318,7 @@ impl CardNav for SpaceView {
 
     fn reveal_card(&self, index: usize) {
         let columns = self.card_columns().max(1);
-        self.space_videos
-            .scroll
-            .scroll_to_item(index / columns, ScrollStrategy::Nearest);
+        self.space_videos.scroll.reveal_item(index / columns);
     }
 
     fn open_card(&mut self, new_tab: bool, cx: &mut Context<Self>) {
@@ -332,6 +331,22 @@ impl CardNav for SpaceView {
         let mut open = card.open();
         open.new_tab = new_tab;
         cx.emit(open);
+    }
+
+    fn open_card_author(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.cards.index() else {
+            return;
+        };
+        let Some(card) = self.space_videos.items.get(index) else {
+            return;
+        };
+        let Some(mid) = card.author_mid() else {
+            return;
+        };
+        cx.emit(OpenSpace {
+            mid,
+            name: card.author().to_owned(),
+        });
     }
 }
 

@@ -11,10 +11,11 @@ use super::{INFO_MIN_WINDOW, PlayerWindow};
 use crate::info::InfoTab;
 use crate::shortcuts::{
     BackComments, CloseCommentThread, CloseTab, ExpandReplies, HistoryBack, HistoryForward,
-    NextComment, NextPage, NextRelated, NextTab, OpenCommentImage, PlayRelated,
-    PlayRelatedInNewTab, PreviousComment, PreviousPage, PreviousRelated, PreviousTab, Reload,
-    SeekBack, SpeedDown, SpeedUp, SwitchToMain, ToggleComments, ToggleDanmaku, ToggleFullscreen,
-    ToggleInfo, ToggleMute, TogglePanelNavigation, TogglePlayback, ToggleSubtitles, WriteComment,
+    NextComment, NextPage, NextRelated, NextTab, OpenCommentImage, OpenRelatedAuthor, OpenVideoAuthor,
+    PlayRelated, PlayRelatedInNewTab, PreviousComment, PreviousPage, PreviousRelated, PreviousTab,
+    Reload, SeekBack, SpeedDown, SpeedUp, SwitchToMain, ToggleComments, ToggleDanmaku,
+    ToggleFullscreen, ToggleInfo, ToggleMute, TogglePanelNavigation, TogglePlayback,
+    ToggleSubtitles, WriteComment,
 };
 
 impl Render for PlayerWindow {
@@ -158,6 +159,9 @@ impl Render for PlayerWindow {
             .on_action(cx.listener(|this, _: &TogglePanelNavigation, window, cx| {
                 this.toggle_panel_navigation(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenVideoAuthor, window, cx| {
+                this.open_author(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &PreviousRelated, _, cx| {
                 this.step_related(-1, cx);
             }))
@@ -169,6 +173,9 @@ impl Render for PlayerWindow {
             }))
             .on_action(cx.listener(|this, _: &PlayRelatedInNewTab, _, cx| {
                 this.play_related(true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenRelatedAuthor, _, cx| {
+                this.open_related_author(cx);
             }))
             .on_action(cx.listener(|this, _: &PreviousComment, _, cx| {
                 this.step_comment(-1, cx);

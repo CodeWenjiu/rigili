@@ -28,6 +28,12 @@ const FULL_WIDTH: u32 = 1280;
 const FULL_HEIGHT: u32 = 8192;
 const FULL_PIXELS: f32 = 6_000_000.;
 const MAX_COPY_BYTES: usize = 20 * 1024 * 1024;
+const MIN_ZOOM: f32 = 0.05;
+const MAX_ZOOM: f32 = 4.;
+const ZOOM_STEP: f32 = 1.25;
+const PAN_STEP: f32 = 40.;
+const MIN_STAGE_WIDTH: f32 = 320.;
+const MIN_STAGE_HEIGHT: f32 = 220.;
 
 /// Renders the pictures attached to a comment as a bounded thumbnail grid.
 pub fn grid(rpid: u64, pictures: &[CommentPicture], cx: &App) -> AnyElement {
@@ -146,7 +152,9 @@ struct PictureViewer {
     index: usize,
     focus: FocusHandle,
     focused: bool,
-    scroll: ScrollHandle,
+    zoom: Option<f32>,
+    pan: Point<Pixels>,
+    drag: Option<(Point<Pixels>, Point<Pixels>)>,
     /// Dropping the handle cancels the copy, so it is held until the next one.
     copy: Option<Task<()>>,
 }
@@ -158,13 +166,15 @@ impl PictureViewer {
             pictures,
             focus: cx.focus_handle(),
             focused: false,
-            scroll: ScrollHandle::new(),
+            zoom: None,
+            pan: point(px(0.), px(0.)),
+            drag: None,
             copy: None,
         }
     }
 
     fn stage(&self, viewport: gpui_kit::Size<Pixels>) -> (f32, f32) {
-        let (_, max_height) = limits(viewport);
+        let (max_width, max_height) = limits(viewport);
         let (width, height) = self
             .pictures
             .iter()
@@ -172,7 +182,32 @@ impl PictureViewer {
             .fold((0_f32, 0_f32), |(width, height), (w, h)| {
                 (width.max(w), height.max(h))
             });
-        (width, height.min(max_height))
+        (
+            width.max(MIN_STAGE_WIDTH.min(max_width)),
+            height.max(MIN_STAGE_HEIGHT.min(max_height)),
+        )
+    }
+
+    fn base_size(&self) -> (f32, f32) {
+        let Some(picture) = self.pictures.get(self.index) else {
+            return (1., 1.);
+        };
+        let (width, height) = preview_size(picture.img_width, picture.img_height);
+        (width as f32, height as f32)
+    }
+
+    fn zoom_bounds(&self, viewport: gpui_kit::Size<Pixels>) -> (f32, f32) {
+        let (base_width, base_height) = self.base_size();
+        let fit = fit_scale(base_width, base_height, viewport);
+        (MIN_ZOOM.min(fit), MAX_ZOOM)
+    }
+
+    fn displayed(&self, viewport: gpui_kit::Size<Pixels>) -> (f32, f32, f32) {
+        let (base_width, base_height) = self.base_size();
+        let fit = fit_scale(base_width, base_height, viewport);
+        let (min, max) = self.zoom_bounds(viewport);
+        let scale = self.zoom.unwrap_or(fit).clamp(min, max);
+        (scale, base_width * scale, base_height * scale)
     }
 
     fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -181,14 +216,121 @@ impl PictureViewer {
             return;
         }
         self.index = (self.index as isize + delta).rem_euclid(total as isize) as usize;
-        self.scroll.set_offset(point(px(0.), px(0.)));
+        self.zoom = None;
+        self.pan = point(px(0.), px(0.));
+        self.drag = None;
         cx.notify();
     }
 
+    fn zoom_by(&mut self, factor: f32, viewport: gpui_kit::Size<Pixels>, cx: &mut Context<Self>) {
+        let (base_width, base_height) = self.base_size();
+        if base_width <= 0. || base_height <= 0. {
+            return;
+        }
+        let fit = fit_scale(base_width, base_height, viewport);
+        let (min, max) = self.zoom_bounds(viewport);
+        let old = self.zoom.unwrap_or(fit).clamp(min, max);
+        let new = (old * factor).clamp(min, max);
+        if (new - old).abs() < 0.001 {
+            return;
+        }
+        let stage = self.stage(viewport);
+        let pan = zoom_pan(stage, self.pan, old, new);
+        self.zoom = Some(new);
+        self.pan = clamp_pan(stage, (base_width * new, base_height * new), pan);
+        cx.notify();
+    }
+
+    fn reset_zoom(&mut self, cx: &mut Context<Self>) {
+        if self.zoom.take().is_some() {
+            self.pan = point(px(0.), px(0.));
+            cx.notify();
+        }
+    }
+
+    fn pan_by(
+        &mut self,
+        dx: f32,
+        dy: f32,
+        viewport: gpui_kit::Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.zoom.is_none() {
+            return;
+        }
+        let stage = self.stage(viewport);
+        let (_, width, height) = self.displayed(viewport);
+        if width <= stage.0 && height <= stage.1 {
+            return;
+        }
+        let pan = point(self.pan.x + px(dx), self.pan.y + px(dy));
+        self.pan = clamp_pan(stage, (width, height), pan);
+        cx.notify();
+    }
+
+    fn drag_start(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let viewport = window.viewport_size();
+        let stage = self.stage(viewport);
+        let (_, width, height) = self.displayed(viewport);
+        if width > stage.0 || height > stage.1 {
+            self.drag = Some((event.position, self.pan));
+            cx.notify();
+        }
+    }
+
+    fn drag_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((start, origin)) = self.drag else {
+            return;
+        };
+        if !event.dragging() {
+            return;
+        }
+        let viewport = window.viewport_size();
+        let stage = self.stage(viewport);
+        let (_, width, height) = self.displayed(viewport);
+        let pan = point(
+            origin.x + (event.position.x - start.x),
+            origin.y + (event.position.y - start.y),
+        );
+        self.pan = clamp_pan(stage, (width, height), pan);
+        cx.notify();
+    }
+
+    fn drag_end(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let delta = event.delta.pixel_delta(window.line_height()).y.as_f32();
+        if delta == 0. {
+            return;
+        }
+        let factor = (-delta / 300.).exp().clamp(0.5, 2.);
+        self.zoom_by(factor, window.viewport_size(), cx);
+        cx.stop_propagation();
+    }
+
+    fn pinch(&mut self, event: &PinchEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let factor = (1. + event.delta).clamp(0.5, 2.);
+        self.zoom_by(factor, window.viewport_size(), cx);
+        cx.stop_propagation();
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let viewport = window.viewport_size();
+        let shift = event.keystroke.modifiers.shift;
         match event.keystroke.key.as_str() {
+            "left" if shift => self.pan_by(PAN_STEP, 0., viewport, cx),
+            "right" if shift => self.pan_by(-PAN_STEP, 0., viewport, cx),
+            "up" if shift => self.pan_by(0., PAN_STEP, viewport, cx),
+            "down" if shift => self.pan_by(0., -PAN_STEP, viewport, cx),
             "left" => self.step(-1, cx),
             "right" => self.step(1, cx),
+            "=" | "+" => self.zoom_by(ZOOM_STEP, viewport, cx),
+            "-" | "_" => self.zoom_by(1. / ZOOM_STEP, viewport, cx),
+            "0" => self.reset_zoom(cx),
             "c" if event.keystroke.modifiers.control => self.copy(window, cx),
             _ => return,
         }
@@ -233,46 +375,64 @@ impl Render for PictureViewer {
         let Some(picture) = self.pictures.get(self.index) else {
             return div().into_any_element();
         };
-        let (width, height) = fit(picture.img_width, picture.img_height, viewport);
+        let (scale, display_width, display_height) = self.displayed(viewport);
+        let (min_zoom, max_zoom) = self.zoom_bounds(viewport);
+        self.pan = clamp_pan(
+            (stage_width, stage_height),
+            (display_width, display_height),
+            self.pan,
+        );
+        let can_pan = display_width > stage_width || display_height > stage_height;
+        let cursor = if self.drag.is_some() {
+            CursorStyle::ClosedHand
+        } else if can_pan {
+            CursorStyle::OpenHand
+        } else {
+            CursorStyle::Arrow
+        };
         let muted = cx.theme().muted_foreground;
         let background = cx.theme().background;
         let canvas = cx.theme().muted;
         let images = crate::image_cache::comment_previews(cx);
         let total = self.pictures.len();
 
-        let image = div().w(px(width)).h(px(height)).child(AnimatedImage::new(
-            ("comment-picture-preview", hash(&picture.img_src)),
-            SharedUri::from(full_url(
-                &picture.img_src,
-                picture.img_width,
-                picture.img_height,
-            )),
-            images.clone(),
-        ));
-        let stage = if height > stage_height {
-            div()
-                .id("comment-picture-scroll")
-                .w(px(stage_width))
-                .h(px(stage_height))
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .bg(canvas)
-                .child(v_flex().w_full().items_center().child(image))
-                .into_any_element()
-        } else {
-            div()
-                .w(px(stage_width))
-                .h(px(stage_height))
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(canvas)
-                .child(image)
-                .into_any_element()
-        };
+        let image = div()
+            .absolute()
+            .left(self.pan.x)
+            .top(self.pan.y)
+            .w(px(display_width))
+            .h(px(display_height))
+            .child(AnimatedImage::new(
+                ("comment-picture-preview", hash(&picture.img_src)),
+                SharedUri::from(full_url(
+                    &picture.img_src,
+                    picture.img_width,
+                    picture.img_height,
+                )),
+                images.clone(),
+            ));
+        let stage = div()
+            .id("comment-picture-stage")
+            .test_support()
+            .relative()
+            .w(px(stage_width))
+            .h(px(stage_height))
+            .overflow_hidden()
+            .bg(canvas)
+            .cursor(cursor)
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::drag_start))
+            .on_mouse_move(cx.listener(Self::drag_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::drag_end))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::drag_end))
+            .on_scroll(cx.listener(Self::scroll))
+            .on_pinch(cx.listener(Self::pinch))
+            .child(image)
+            .into_any_element();
 
         v_flex()
             .id("comment-picture-viewer")
+            .w(px(stage_width))
+            .items_center()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
             .bg(background)
@@ -280,8 +440,10 @@ impl Render for PictureViewer {
             .child(stage)
             .child(
                 h_flex()
+                    .w_full()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(h_flex().items_center().gap_2().when(total > 1, |this| {
                         this.child(
                             Button::new("comment-picture-prev")
@@ -309,13 +471,53 @@ impl Render for PictureViewer {
                         )
                     }))
                     .child(
-                        Button::new("comment-picture-copy")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Copy)
-                            .accessibility_label("复制图片")
-                            .tooltip("复制图片 (Ctrl+C)")
-                            .on_click(cx.listener(|this, _, window, cx| this.copy(window, cx))),
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("comment-picture-zoom-out")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Minus)
+                                    .accessibility_label("缩小")
+                                    .tooltip("缩小 (-)")
+                                    .disabled(scale <= min_zoom)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.zoom_by(1. / ZOOM_STEP, window.viewport_size(), cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("comment-picture-zoom-reset")
+                                    .ghost()
+                                    .small()
+                                    .label(format!("{}%", (scale * 100.).round() as u32))
+                                    .accessibility_label("适应窗口")
+                                    .tooltip("适应窗口 (0)")
+                                    .on_click(cx.listener(|this, _, _, cx| this.reset_zoom(cx))),
+                            )
+                            .child(
+                                Button::new("comment-picture-zoom-in")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Plus)
+                                    .accessibility_label("放大")
+                                    .tooltip("放大 (+)")
+                                    .disabled(scale >= max_zoom)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.zoom_by(ZOOM_STEP, window.viewport_size(), cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("comment-picture-copy")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Copy)
+                                    .accessibility_label("复制图片")
+                                    .tooltip("复制图片 (Ctrl+C)")
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.copy(window, cx)),
+                                    ),
+                            ),
                     ),
             )
             .into_any_element()
@@ -432,25 +634,57 @@ fn limits(viewport: gpui_kit::Size<Pixels>) -> (f32, f32) {
 }
 
 fn fit(width: u32, height: u32, viewport: gpui_kit::Size<Pixels>) -> (f32, f32) {
-    let (max_width, _) = limits(viewport);
     let (width, height) = preview_size(width, height);
-    let scale = (max_width / width as f32).min(1.);
+    let scale = fit_scale(width as f32, height as f32, viewport);
     (
         (width as f32 * scale).round(),
         (height as f32 * scale).round(),
     )
 }
 
+fn fit_scale(width: f32, height: f32, viewport: gpui_kit::Size<Pixels>) -> f32 {
+    let (max_width, max_height) = limits(viewport);
+    (max_width / width).min(max_height / height).min(1.)
+}
+
+fn clamp_pan(stage: (f32, f32), display: (f32, f32), pan: Point<Pixels>) -> Point<Pixels> {
+    fn axis(stage: f32, display: f32, offset: f32) -> f32 {
+        if display <= stage {
+            (stage - display) / 2.
+        } else {
+            offset.clamp(stage - display, 0.)
+        }
+    }
+    point(
+        px(axis(stage.0, display.0, pan.x.as_f32())),
+        px(axis(stage.1, display.1, pan.y.as_f32())),
+    )
+}
+
+fn zoom_pan(stage: (f32, f32), pan: Point<Pixels>, old: f32, new: f32) -> Point<Pixels> {
+    let center = point(px(stage.0 / 2.), px(stage.1 / 2.));
+    let anchor = point(
+        (center.x.as_f32() - pan.x.as_f32()) / old,
+        (center.y.as_f32() - pan.y.as_f32()) / old,
+    );
+    point(
+        px(center.x.as_f32() - anchor.x * new),
+        px(center.y.as_f32() - anchor.y * new),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        PictureViewer, copy_url, fit, full_url, limits, request_width, thumbnail_url, tile_size,
+        PictureViewer, clamp_pan, copy_url, fit, fit_scale, full_url, limits, request_width,
+        thumbnail_url, tile_size, zoom_pan,
     };
     use gpui_kit::base::v_flex;
     use gpui_kit::prelude::*;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{
-        Bounds, Entity, TestAppContext, Window, WindowBounds, WindowOptions, div, px, size,
+        Bounds, Entity, ScrollDelta, TestAppContext, Window, WindowBounds, WindowOptions, div, point,
+        px, size,
     };
     use rigili_bilibili::CommentPicture;
 
@@ -524,6 +758,78 @@ mod tests {
 
         cx.simulate_keystrokes(window, "left");
         assert_eq!(cx.update(|cx| viewer.read(cx).index), 2);
+    }
+
+    #[gpui_kit::test]
+    fn wheel_and_keys_zoom_the_preview(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(crate::image_cache::init);
+        let viewer = cx.update(|cx| {
+            cx.new(|cx| PictureViewer::new(vec![picture()], 0, cx))
+        });
+        let (window, _) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(800.), px(600.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| {
+                    cx.new(|_| ViewerHarness {
+                        viewer: viewer.clone(),
+                    })
+                },
+            )
+            .expect("open viewer window")
+        });
+
+        for _ in 0..2 {
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .expect("render viewer");
+        }
+
+        let fit = cx.update(|cx| viewer.read(cx).displayed(size(px(800.), px(600.))).0);
+        cx.update_window(window, |_, window, cx| {
+            window.scroll(
+                "comment-picture-stage",
+                ScrollDelta::Lines(point(0., -1.)),
+                cx,
+            );
+        })
+        .expect("wheel zoom");
+        let zoomed_in = cx.update(|cx| viewer.read(cx).zoom);
+        assert!(zoomed_in.is_some_and(|zoom| zoom > fit));
+
+        let center = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let bounds = window.find("comment-picture-stage").bounds();
+                point(
+                    bounds.origin.x + bounds.size.width / 2.,
+                    bounds.origin.y + bounds.size.height / 2.,
+                )
+            })
+            .expect("stage bounds");
+        let before = cx.update(|cx| viewer.read(cx).pan);
+        cx.update_window(window, |_, window, cx| {
+            window.drag(center, center + point(px(-40.), px(-40.)), cx);
+        })
+        .expect("drag pan");
+        assert_ne!(cx.update(|cx| viewer.read(cx).pan), before);
+
+        let before = cx.update(|cx| viewer.read(cx).pan);
+        cx.simulate_keystrokes(window, "shift-left");
+        assert_ne!(cx.update(|cx| viewer.read(cx).pan), before);
+
+        cx.simulate_keystrokes(window, "0");
+        assert!(cx.update(|cx| viewer.read(cx).zoom.is_none()));
+
+        cx.simulate_keystrokes(window, "-");
+        let zoomed_out = cx.update(|cx| viewer.read(cx).zoom);
+        assert!(zoomed_out.is_some_and(|zoom| zoom < fit));
     }
 
     #[gpui_kit::test]
@@ -609,22 +915,81 @@ mod tests {
     }
 
     #[test]
-    fn fits_pictures_to_the_viewer_width() {
+    fn fits_pictures_inside_the_viewer() {
         let viewport = size(px(800.), px(600.));
 
         let (width, height) = fit(1000, 500, viewport);
         assert!(width <= 704.);
+        assert!(height <= 440.);
         assert!((width / height - 2.).abs() < 0.01);
 
         assert_eq!(fit(320, 240, viewport), (320., 240.));
 
         let (width, height) = fit(0, 0, viewport);
         assert!(width <= 704.);
+        assert!(height <= 440.);
         assert!((width / height - 4. / 3.).abs() < 0.01);
 
-        // A tall picture keeps a readable width and scrolls instead of
-        // shrinking to the dialog's height.
-        assert_eq!(fit(800, 20_000, viewport), (327., 8175.));
+        // A tall picture now fits its height instead of requiring a scroll.
+        let (width, height) = fit(800, 20_000, viewport);
+        assert_eq!(height, 440.);
+        assert!(width < 32.);
+        assert!(
+            fit_scale(800., 600., viewport) < 1.
+                && fit_scale(320., 240., viewport) == 1.
+        );
+    }
+
+    #[test]
+    fn centers_small_pictures_and_clamps_large_ones() {
+        assert_eq!(
+            clamp_pan(
+                (400., 300.),
+                (200., 100.),
+                point(px(0.), px(0.)),
+            ),
+            point(px(100.), px(100.)),
+        );
+        assert_eq!(
+            clamp_pan(
+                (400., 300.),
+                (800., 600.),
+                point(px(-100.), px(-100.)),
+            ),
+            point(px(-100.), px(-100.)),
+        );
+        assert_eq!(
+            clamp_pan(
+                (400., 300.),
+                (800., 600.),
+                point(px(50.), px(50.)),
+            ),
+            point(px(0.), px(0.)),
+        );
+        assert_eq!(
+            clamp_pan(
+                (400., 300.),
+                (800., 600.),
+                point(px(-900.), px(-900.)),
+            ),
+            point(px(-400.), px(-300.)),
+        );
+    }
+
+    #[test]
+    fn keeps_the_stage_center_while_zooming() {
+        assert_eq!(
+            zoom_pan((400., 400.), point(px(100.), px(100.)), 0.25, 0.5),
+            point(px(0.), px(0.)),
+        );
+        assert_eq!(
+            zoom_pan((400., 400.), point(px(100.), px(100.)), 0.25, 1.),
+            point(px(-200.), px(-200.)),
+        );
+        assert_eq!(
+            zoom_pan((400., 400.), point(px(-200.), px(-200.)), 1., 2.),
+            point(px(-600.), px(-600.)),
+        );
     }
 
     #[test]

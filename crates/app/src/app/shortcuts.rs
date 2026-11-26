@@ -47,6 +47,8 @@ actions!(
         OpenSelectedCard,
         /// 在新标签页打开选中项
         OpenSelectedCardInNewTab,
+        /// 打开 UP 主主页
+        OpenCardAuthor,
     ]
 );
 
@@ -131,14 +133,19 @@ const COMMANDS: &[Command] = &[
         action: || Box::new(SelectCardRight),
     },
     Command {
-        keys: "enter",
+        keys: "o",
         context: CARD,
         action: || Box::new(OpenSelectedCard),
     },
     Command {
-        keys: "ctrl-enter",
+        keys: "shift-o",
         context: CARD,
         action: || Box::new(OpenSelectedCardInNewTab),
+    },
+    Command {
+        keys: "a",
+        context: CARD,
+        action: || Box::new(OpenCardAuthor),
     },
     Command {
         keys: "e",
@@ -246,28 +253,28 @@ mod tests {
             keys,
             BTreeSet::from([
                 "1", "2", "r", "s", "e", "!", "@", "[", "]", "{", "}", "?", "/", "i", "h", "j", "k", "l",
-                "enter", "ctrl-enter"
+                "o", "shift-o", "a"
             ])
         );
     }
 
     #[gpui_kit::test]
-    fn ctrl_enter_matches_the_platform_keystroke(cx: &mut gpui_kit::TestAppContext) {
+    fn shift_o_matches_the_platform_keystroke(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
         let command = COMMANDS
             .iter()
-            .find(|command| command.keys == "ctrl-enter")
-            .expect("ctrl-enter binding");
+            .find(|command| command.keys == "shift-o")
+            .expect("shift-o binding");
         let binding = cx
             .update(|cx| {
                 KeyBinding::load(command.keys, (command.action)(), None, false, None, cx)
             })
             .expect("static keystroke");
         let typed = Keystroke {
-            key: "enter".into(),
-            key_char: None,
+            key: "o".into(),
+            key_char: Some("O".into()),
             modifiers: Modifiers {
-                control: true,
+                shift: true,
                 ..Default::default()
             },
         };
@@ -283,7 +290,7 @@ mod tests {
             .iter()
             .filter(|command| command.context == CARD)
             .collect::<Vec<_>>();
-        assert_eq!(card_commands.len(), 6);
+        assert_eq!(card_commands.len(), 7);
 
         for command in card_commands {
             let predicate = binding_predicate(command.context);
@@ -301,11 +308,11 @@ mod tests {
             );
         }
 
-        let enter = COMMANDS
+        let open = COMMANDS
             .iter()
-            .find(|command| command.keys == "enter")
-            .expect("enter binding");
-        assert_eq!(enter.context, CARD);
+            .find(|command| command.keys == "o")
+            .expect("open binding");
+        assert_eq!(open.context, CARD);
     }
 
     #[test]

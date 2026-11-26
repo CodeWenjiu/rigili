@@ -8,8 +8,8 @@ use super::cards::{ROW_HEIGHT, article_row, user_block_height, user_row};
 use super::items::SearchItem;
 use super::{SearchLayout, SearchTab, SearchView};
 use crate::shared::browse::grid::{
-    CARD_GAP, CardFrame, CardGrid, CardStyle, CoverChrome, VideoCardKind, VideoCards,
-    card_grid_loading, card_text_height, live_card, pgc_card, video_card,
+    CARD_GAP, CardFrame, CardGrid, CardStyle, VideoCardKind, VideoCards, card_grid_loading,
+    card_text_height, live_card, pgc_card, video_card,
 };
 use crate::shared::browse::list::{LIST_FOOTER_HEIGHT, Rows, paged_footer, virtual_rows_tracked};
 use crate::shared::browse::season::SeasonOpener;
@@ -50,7 +50,7 @@ impl SearchView {
                         video,
                         VideoCardKind::Search,
                         CardFrame { style, metrics },
-                        self.cards.view(window, index, CoverChrome::OnHover),
+                        self.card_view(window, index),
                         window,
                         cx,
                         on_open,
@@ -65,7 +65,7 @@ impl SearchView {
                         media,
                         CardFrame { style, metrics },
                         Some(IconName::Tv),
-                        self.cards.view(window, index, CoverChrome::OnHover),
+                        self.card_view(window, index),
                         window,
                         cx,
                         on_open,
@@ -85,7 +85,7 @@ impl SearchView {
                         live,
                         CardFrame { style, metrics },
                         Some(IconName::Radio),
-                        self.cards.view(window, index, CoverChrome::OnHover),
+                        self.card_view(window, index),
                         window,
                         cx,
                         on_open,
@@ -154,7 +154,7 @@ impl SearchView {
 
         match self.state(tab).items.get(row) {
             Some(item) => {
-                let selected = self.cards.index() == Some(row);
+                let selected = self.header_focus.is_none() && self.cards.index() == Some(row);
                 let active = self.cards.active(window);
                 self.render_row_item(item, frame.style, selected, active, cx)
             }

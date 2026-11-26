@@ -5,10 +5,12 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rigili_core::OpenSpace;
 
-use super::SearchView;
 use super::cards::{preview_card, user_block_height};
 use super::items::UserItem;
-use crate::shared::browse::grid::{CardGrid, CardStyle, VideoCards};
+use super::{HeaderFocus, SearchView};
+use crate::shared::browse::grid::{
+    CardGrid, CardStyle, VideoCards, selection_outline,
+};
 
 impl SearchView {
     pub(super) fn render_user_block(
@@ -24,8 +26,11 @@ impl SearchView {
         let mid = user.mid;
         let name = user.name.clone();
         let follow = self.follows.get(&mid).copied().unwrap_or_default();
+        let active = self.cards.active(window);
+        let owner_selected = self.header_focus == Some(HeaderFocus::Owner);
 
         v_flex()
+            .relative()
             .w_full()
             .h(user_block_height(width))
             .overflow_hidden()
@@ -95,15 +100,25 @@ impl SearchView {
             .child(
                 h_flex()
                     .gap(VideoCards::GAP)
-                    .children(user.preview.iter().take(columns).map(|video| {
-                        let open = video.open();
-                        let on_open = cx.listener(move |_, event: &ClickEvent, _, cx| {
-                            let mut open = open.clone();
-                            open.new_tab = rigili_core::opens_new_tab(event);
-                            cx.emit(open);
-                        });
-                        preview_card(video, style, card_width, window, cx, on_open)
-                    })),
+                    .children(user.preview.iter().take(columns).enumerate().map(
+                        |(index, video)| {
+                            let open = video.open();
+                            let on_open = cx.listener(move |_, event: &ClickEvent, _, cx| {
+                                let mut open = open.clone();
+                                open.new_tab = rigili_core::opens_new_tab(event);
+                                cx.emit(open);
+                            });
+                            preview_card(
+                                video,
+                                style,
+                                card_width,
+                                self.preview_view(window, index),
+                                window,
+                                cx,
+                                on_open,
+                            )
+                        },
+                    )),
             )
             .child(
                 h_flex().justify_center().child(
@@ -126,6 +141,9 @@ impl SearchView {
                         ),
                 ),
             )
+            .when(owner_selected, |this| {
+                this.child(selection_outline(style.primary(), style.radius(), active))
+            })
             .into_any_element()
     }
 }

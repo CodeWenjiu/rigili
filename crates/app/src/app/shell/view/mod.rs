@@ -11,10 +11,10 @@ use rigili_core::{OpenLive, OpenSpace, OpenVideo, Refresh};
 use super::playback::Playback;
 use crate::app::preferences;
 use crate::app::shortcuts::{
-    Back, CARD, FocusPlayer, FocusSearch, MAIN, NextContentTab, NextSubTab, OpenSelectedCard,
-    OpenSelectedCardInNewTab, PreviousContentTab, PreviousSubTab, ReloadPage, SelectCardDown,
-    SelectCardLeft, SelectCardRight, SelectCardUp, ShowHome, ShowMine, ToggleCardFocus,
-    ToggleMessages, ToggleMySpace, open_help,
+    Back, CARD, FocusPlayer, FocusSearch, MAIN, NextContentTab, NextSubTab, OpenCardAuthor,
+    OpenSelectedCard, OpenSelectedCardInNewTab, PreviousContentTab, PreviousSubTab, ReloadPage,
+    SelectCardDown, SelectCardLeft, SelectCardRight, SelectCardUp, ShowHome, ShowMine,
+    ToggleCardFocus, ToggleMessages, ToggleMySpace, open_help,
 };
 use crate::pages::account::login;
 use crate::pages::account::message::MessagesView;
@@ -475,6 +475,28 @@ impl MainView {
         }
     }
 
+    fn open_card_author(&mut self, cx: &mut Context<Self>) {
+        if self.messages_open {
+            return;
+        }
+        if self.spaces.is_empty() {
+            match self.page {
+                Page::Home => self
+                    .home
+                    .update(cx, |home, cx| home.open_card_author(cx)),
+                Page::Search => self
+                    .search
+                    .update(cx, |search, cx| search.open_card_author(cx)),
+                Page::Mine => self
+                    .mine
+                    .update(cx, |mine, cx| mine.open_card_author(cx)),
+            }
+        } else {
+            self.space
+                .update(cx, |space, cx| space.open_card_author(cx));
+        }
+    }
+
     fn focus_player(&mut self, cx: &mut Context<Self>) {
         if let Some(playback) = &self.playback {
             playback.activate(cx);
@@ -492,9 +514,6 @@ impl MainView {
             cx.notify();
         } else if !self.spaces.is_empty() {
             self.close_space(window, cx);
-            self.focus.focus(window, cx);
-        } else if matches!(self.page, Page::Search | Page::Mine) {
-            self.show_home(cx);
             self.focus.focus(window, cx);
         }
     }
@@ -637,6 +656,9 @@ impl Render for MainView {
             }))
             .on_action(cx.listener(|this, _: &OpenSelectedCardInNewTab, _, cx| {
                 this.open_card(true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenCardAuthor, _, cx| {
+                this.open_card_author(cx);
             }))
             .on_action(cx.listener(|this, _: &Back, window, cx| {
                 this.back(window, cx);

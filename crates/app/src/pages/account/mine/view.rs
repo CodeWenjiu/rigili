@@ -16,6 +16,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rigili_bilibili::{BangumiFollow, Client, FavFolder, NavStat};
 use rigili_core::client;
+use rigili_core::scroll::RevealItem;
 use rigili_core::{OpenSpace, OpenVideo, Refresh};
 use serde::{Deserialize, Serialize};
 
@@ -411,17 +412,9 @@ impl CardNav for MineView {
         let columns = self.card_columns().max(1);
         let row = index / columns;
         match grid {
-            CardGridSource::Videos(tab) => self
-                .state(tab)
-                .scroll
-                .scroll_to_item(row, ScrollStrategy::Nearest),
-            CardGridSource::Folders(_) => self
-                .folder_scroll
-                .scroll_to_item(row, ScrollStrategy::Nearest),
-            CardGridSource::Bangumi(cinema) => self
-                .bangumi_state(cinema)
-                .scroll
-                .scroll_to_item(row, ScrollStrategy::Nearest),
+            CardGridSource::Videos(tab) => self.state(tab).scroll.reveal_item(row),
+            CardGridSource::Folders(_) => self.folder_scroll.reveal_item(row),
+            CardGridSource::Bangumi(cinema) => self.bangumi_state(cinema).scroll.reveal_item(row),
         }
     }
 
@@ -471,6 +464,30 @@ impl CardNav for MineView {
                 self.open_season(season_id, cx);
             }
         }
+    }
+
+    fn open_card_author(&mut self, cx: &mut Context<Self>) {
+        let Some(displayed) = self.cards.index() else {
+            return;
+        };
+        let Some(CardGridSource::Videos(tab)) = self.card_grid() else {
+            return;
+        };
+        let needle = self.card_needle(tab);
+        let Some(index) = card_item_index(&self.state(tab).items, needle.as_deref(), displayed)
+        else {
+            return;
+        };
+        let Some(card) = self.state(tab).items.get(index) else {
+            return;
+        };
+        let Some(mid) = card.author_mid() else {
+            return;
+        };
+        cx.emit(OpenSpace {
+            mid,
+            name: card.author().to_owned(),
+        });
     }
 }
 

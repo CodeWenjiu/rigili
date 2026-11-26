@@ -472,6 +472,35 @@ impl InfoPanel {
         });
     }
 
+    pub(super) fn open_author(&mut self, cx: &mut Context<Self>) {
+        let Some(details) = self.details.as_deref() else {
+            return;
+        };
+        if details.owner_mid == 0 {
+            return;
+        }
+        cx.emit(InfoEvent::OpenSpace {
+            mid: details.owner_mid,
+            name: details.owner.to_string(),
+        });
+    }
+
+    pub(super) fn open_related_author(&mut self, cx: &mut Context<Self>) {
+        let Some(video) = self
+            .related_selection
+            .and_then(|index| self.related.get(index))
+        else {
+            return;
+        };
+        if video.owner.mid == 0 {
+            return;
+        }
+        cx.emit(InfoEvent::OpenSpace {
+            mid: video.owner.mid,
+            name: video.owner.name.clone(),
+        });
+    }
+
     fn reset_related_layout(&mut self) {
         let mut layout = self.related_layout.borrow_mut();
         layout.bounds.clear();
@@ -698,6 +727,64 @@ mod tests {
                 "row ends below the panel"
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn opens_the_current_video_author(cx: &mut TestAppContext) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use super::InfoEvent;
+
+        cx.update(gpui_kit::init);
+        cx.update(rigili_core::image_cache::init);
+        let info = VideoInfo {
+            bvid: "BV1".into(),
+            aid: 1,
+            cid: 1,
+            owner: Owner {
+                mid: 42,
+                name: "up".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (_, panel) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            size(px(500.), px(500.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    |window, cx| {
+                        let selections = InfoSelections::new(window, cx);
+                        cx.new(|cx| {
+                            let mut panel = InfoPanel::new(selections, cx);
+                            panel.details = Some(Arc::new(VideoDetails::new(info)));
+                            panel
+                        })
+                    },
+                )
+            })
+            .expect("open info panel window");
+
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let sink = opened.clone();
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&panel, move |_, event: &InfoEvent, _| {
+                if let InfoEvent::OpenSpace { mid, name } = event {
+                    sink.borrow_mut().push((*mid, name.clone()));
+                }
+            })
+        });
+
+        panel.update(cx, |panel, cx| panel.open_author(cx));
+
+        assert_eq!(opened.borrow().as_slice(), &[(42, "up".to_owned())]);
     }
 
     fn draw(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle) {
