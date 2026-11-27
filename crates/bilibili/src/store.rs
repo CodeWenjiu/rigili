@@ -51,6 +51,9 @@ pub fn data_dir() -> Option<PathBuf> {
 }
 
 /// Reads `dir/name` as JSON, or `None` when the file does not exist.
+///
+/// A file that no longer parses is moved aside as `{name}.bad` so it stays
+/// available for inspection while the caller falls back to its defaults.
 pub fn load_json<T: DeserializeOwned>(dir: &Path, name: &str) -> Result<Option<T>, Error> {
     let path = dir.join(name);
     let bytes = match fs::read(&path) {
@@ -58,9 +61,51 @@ pub fn load_json<T: DeserializeOwned>(dir: &Path, name: &str) -> Result<Option<T
         Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(source) => return Err(Error::Read { path, source }),
     };
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|source| Error::Json { path, source })
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Ok(Some(value)),
+        Err(source) => {
+            report_unreadable(&path, &source, quarantine(&path));
+            Err(Error::Json { path, source })
+        }
+    }
+}
+
+fn report_unreadable(path: &Path, source: &serde_json::Error, backup: Option<PathBuf>) {
+    match backup {
+        Some(backup) => eprintln!(
+            "failed to parse {}: {source}; moved it to {}",
+            path.display(),
+            backup.display()
+        ),
+        None => eprintln!("failed to parse {}: {source}", path.display()),
+    }
+}
+
+fn quarantine(path: &Path) -> Option<PathBuf> {
+    let mut index = 0;
+    loop {
+        let backup = backup_path(path, index);
+        if backup.exists() {
+            index += 1;
+            continue;
+        }
+        return match fs::rename(path, &backup) {
+            Ok(()) => Some(backup),
+            Err(error) => {
+                eprintln!("failed to move unreadable {}: {error}", path.display());
+                None
+            }
+        };
+    }
+}
+
+fn backup_path(path: &Path, index: usize) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".bad");
+    if index > 0 {
+        name.push(format!(".{index}"));
+    }
+    PathBuf::from(name)
 }
 
 /// Writes pretty JSON that only the current user can read.
@@ -164,14 +209,38 @@ mod tests {
     }
 
     #[test]
-    fn reports_corrupt_json() {
+    fn backs_up_corrupt_json() {
         let dir = temp_dir("corrupt");
         fs::create_dir_all(&dir).expect("create dir");
-        fs::write(dir.join("broken.json"), "{").expect("write");
+        let original = "{";
+        fs::write(dir.join("broken.json"), original).expect("write");
         assert!(matches!(
             load_json::<Vec<String>>(&dir, "broken.json"),
             Err(Error::Json { .. })
         ));
+        assert!(!dir.join("broken.json").exists());
+        assert_eq!(
+            fs::read_to_string(dir.join("broken.json.bad")).expect("read backup"),
+            original
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn keeps_earlier_backups() {
+        let dir = temp_dir("corrupt-again");
+        fs::create_dir_all(&dir).expect("create dir");
+        fs::write(dir.join("broken.json.bad"), "older").expect("write older");
+        fs::write(dir.join("broken.json"), "{").expect("write broken");
+        assert!(load_json::<Vec<String>>(&dir, "broken.json").is_err());
+        assert_eq!(
+            fs::read_to_string(dir.join("broken.json.bad")).expect("read older"),
+            "older"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("broken.json.bad.1")).expect("read newer"),
+            "{"
+        );
         fs::remove_dir_all(&dir).ok();
     }
 
