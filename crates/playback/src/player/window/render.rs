@@ -10,12 +10,13 @@ use rigili_core::FocusMain;
 use super::{INFO_MIN_WINDOW, PlayerWindow};
 use crate::info::InfoTab;
 use crate::shortcuts::{
-    BackComments, CloseCommentThread, CloseTab, ExpandReplies, HistoryBack, HistoryForward,
-    NextComment, NextPage, NextRelated, NextTab, OpenCommentImage, OpenRelatedAuthor, OpenVideoAuthor,
-    PlayRelated, PlayRelatedInNewTab, PreviousComment, PreviousPage, PreviousRelated, PreviousTab,
-    Reload, SeekBack, SpeedDown, SpeedUp, SwitchToMain, ToggleComments, ToggleDanmaku,
-    ToggleFullscreen, ToggleInfo, ToggleMute, TogglePanelNavigation, TogglePlayback,
-    ToggleSubtitles, WriteComment,
+    AddToPlaylist, BackComments, CloseCommentThread, CloseTab, ExpandReplies, NextComment, NextPage,
+    NextPlaylistEntry, NextRelated, NextTab, NextVideo, OpenCommentImage, OpenRelatedAuthor,
+    OpenVideoAuthor, PlayPlaylistEntry, PlayRelated, PlayRelatedInNewTab, PreviousComment,
+    PreviousPage, PreviousPlaylistEntry, PreviousRelated, PreviousTab, PreviousVideo, Reload,
+    RemovePlaylistEntry, Restart, SeekBack, SeekForward, SpeedDown, SpeedUp, SwitchToMain,
+    ToggleComments, ToggleDanmaku, ToggleFullscreen, ToggleInfo, ToggleMute, TogglePanel,
+    TogglePanelNavigation, TogglePlayback, TogglePlaylist, ToggleSubtitles, WriteComment,
 };
 
 impl Render for PlayerWindow {
@@ -28,12 +29,10 @@ impl Render for PlayerWindow {
         let fullscreen = window.is_fullscreen();
         let client_decorated = matches!(window.window_decorations(), Decorations::Client { .. });
         let wide_enough = window.viewport_size().width >= INFO_MIN_WINDOW;
-        let (title, can_go_back, can_go_forward, is_live, loading, error, info) = {
+        let (title, is_live, loading, error, info) = {
             let tab = self.tab();
             (
                 tab.title.clone(),
-                tab.history.can_back(),
-                tab.history.can_forward(),
                 tab.is_live,
                 tab.loading,
                 tab.error.clone(),
@@ -52,6 +51,7 @@ impl Render for PlayerWindow {
             .max_width(px(200.))
             .children(self.tabs.iter().enumerate().map(|(index, tab)| {
                 let audio = tab.background_playing;
+                let queued = tab.info.read(cx).future_len();
                 TabButton::new().label(tab.title.clone()).suffix(
                     h_flex()
                         .items_center()
@@ -61,6 +61,24 @@ impl Render for PlayerWindow {
                                 Icon::new(IconName::AudioLines)
                                     .size(px(14.))
                                     .text_color(primary),
+                            )
+                        })
+                        .when(queued > 0, |this| {
+                            this.child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .child(
+                                        Icon::new(IconName::ListVideo)
+                                            .size(px(12.))
+                                            .text_color(muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(queued.to_string()),
+                                    ),
                             )
                         })
                         .child(
@@ -112,16 +130,22 @@ impl Render for PlayerWindow {
                 }),
             )
             .on_action(cx.listener(|this, _: &TogglePlayback, _, cx| {
-                this.player.update(cx, |player, cx| player.toggle_pause(cx));
+                this.player.update(cx, |player, cx| player.toggle_playback(cx));
             }))
             .on_action(cx.listener(|this, _: &SeekBack, _, cx| {
                 this.player.update(cx, |player, cx| player.seek_by(-5., cx));
             }))
-            .on_action(cx.listener(|this, _: &HistoryBack, window, cx| {
+            .on_action(cx.listener(|this, _: &SeekForward, _, cx| {
+                this.player.update(cx, |player, cx| player.seek_by(5., cx));
+            }))
+            .on_action(cx.listener(|this, _: &Restart, _, cx| {
+                this.player.update(cx, |player, cx| player.restart(cx));
+            }))
+            .on_action(cx.listener(|this, _: &PreviousVideo, window, cx| {
                 if this.close_comment_thread(window, cx) {
                     return;
                 }
-                this.go_back(cx);
+                this.previous_video(cx);
             }))
             .on_action(cx.listener(|this, _: &CloseCommentThread, window, cx| {
                 if this.exit_related(window, cx) {
@@ -129,8 +153,8 @@ impl Render for PlayerWindow {
                 }
                 this.close_comment_thread(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &HistoryForward, _, cx| {
-                this.go_forward(cx);
+            .on_action(cx.listener(|this, _: &NextVideo, _, cx| {
+                this.next_video(cx);
             }))
             .on_action(cx.listener(|this, _: &SpeedDown, _, cx| {
                 this.player
@@ -156,6 +180,9 @@ impl Render for PlayerWindow {
             .on_action(cx.listener(|this, _: &ToggleInfo, _, cx| {
                 this.toggle_panel(InfoTab::Info, cx);
             }))
+            .on_action(cx.listener(|this, _: &TogglePanel, _, cx| {
+                this.toggle_panel_visibility(cx);
+            }))
             .on_action(cx.listener(|this, _: &TogglePanelNavigation, window, cx| {
                 this.toggle_panel_navigation(window, cx);
             }))
@@ -173,6 +200,21 @@ impl Render for PlayerWindow {
             }))
             .on_action(cx.listener(|this, _: &PlayRelatedInNewTab, _, cx| {
                 this.play_related(true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &AddToPlaylist, _, cx| {
+                this.add_related_to_playlist(cx);
+            }))
+            .on_action(cx.listener(|this, _: &PreviousPlaylistEntry, _, cx| {
+                this.step_playlist_selection(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NextPlaylistEntry, _, cx| {
+                this.step_playlist_selection(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PlayPlaylistEntry, _, cx| {
+                this.play_selected_playlist(cx);
+            }))
+            .on_action(cx.listener(|this, _: &RemovePlaylistEntry, _, cx| {
+                this.remove_selected_playlist(cx);
             }))
             .on_action(cx.listener(|this, _: &OpenRelatedAuthor, _, cx| {
                 this.open_related_author(cx);
@@ -197,6 +239,9 @@ impl Render for PlayerWindow {
             }))
             .on_action(cx.listener(|this, _: &ToggleComments, _, cx| {
                 this.toggle_panel(InfoTab::Comments, cx);
+            }))
+            .on_action(cx.listener(|this, _: &TogglePlaylist, _, cx| {
+                this.toggle_panel(InfoTab::Playlist, cx);
             }))
             .on_action(cx.listener(|this, _: &WriteComment, window, cx| {
                 let visible = this.show_info
@@ -250,33 +295,6 @@ impl Render for PlayerWindow {
                             .items_center()
                             .gap_2()
                             .pr_6()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        Button::new("player-back")
-                                            .ghost()
-                                            .icon(IconName::ChevronLeft)
-                                            .accessibility_label("上一个视频")
-                                            .tooltip("上一个视频")
-                                            .disabled(!can_go_back)
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| this.go_back(cx)),
-                                            ),
-                                    )
-                                    .child(
-                                        Button::new("player-forward")
-                                            .ghost()
-                                            .icon(IconName::ChevronRight)
-                                            .accessibility_label("下一个视频")
-                                            .tooltip("下一个视频")
-                                            .disabled(!can_go_forward)
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| this.go_forward(cx)),
-                                            ),
-                                    ),
-                            )
                             .child(div().flex_1().min_w_0().child(tabs))
                             .when(!client_decorated, |this| {
                                 this.child(

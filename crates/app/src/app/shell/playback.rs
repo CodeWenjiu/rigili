@@ -1,7 +1,7 @@
 use gpui_kit::*;
 
 use rigili_core::{FocusMain, OpenSpace};
-use rigili_playback::{PlaybackRequest, PlayerWindow};
+use rigili_playback::{PlaybackRequest, PlaylistAdd, PlayerWindow};
 
 use super::MainView;
 
@@ -49,6 +49,23 @@ impl Playback {
             });
             window.activate_window();
         })
+    }
+
+    pub(super) fn add_to_playlist(
+        &self,
+        request: PlaybackRequest,
+        author: String,
+        duration: String,
+        cx: &mut App,
+    ) -> PlaylistAdd {
+        let view = self.view.clone();
+        let mut outcome = PlaylistAdd::Unavailable;
+        let _ = self.handle.update(cx, |_, _, cx| {
+            view.update(cx, |player_window, cx| {
+                outcome = player_window.add_to_playlist(request, author, duration, cx);
+            });
+        });
+        outcome
     }
 
     pub(super) fn activate(&self, cx: &mut App) {

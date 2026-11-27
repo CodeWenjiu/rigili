@@ -5,6 +5,7 @@ use gpui_kit::*;
 pub(crate) const PLAYER: &str = "Player";
 pub(crate) const RELATED: &str = "RelatedVideos";
 pub(crate) const COMMENTS: &str = "CommentList";
+pub(crate) const PLAYLIST: &str = "Playlist";
 
 actions!(
     player,
@@ -13,10 +14,14 @@ actions!(
         TogglePlayback,
         /// 后退 5 秒
         SeekBack,
-        /// 后退历史
-        HistoryBack,
-        /// 前进历史
-        HistoryForward,
+        /// 前进 5 秒
+        SeekForward,
+        /// 从头播放
+        Restart,
+        /// 上一个视频
+        PreviousVideo,
+        /// 下一个视频
+        NextVideo,
         /// 减速
         SpeedDown,
         /// 加速
@@ -31,8 +36,12 @@ actions!(
         ToggleFullscreen,
         /// 视频信息
         ToggleInfo,
+        /// 开关信息栏
+        TogglePanel,
         /// 评论
         ToggleComments,
+        /// 播放列表
+        TogglePlaylist,
         /// 写评论
         WriteComment,
         /// 弹幕开关
@@ -57,6 +66,16 @@ actions!(
         PlayRelatedInNewTab,
         /// 打开相关推荐 UP 主主页
         OpenRelatedAuthor,
+        /// 加入播放列表
+        AddToPlaylist,
+        /// 上一个播放列表项
+        PreviousPlaylistEntry,
+        /// 下一个播放列表项
+        NextPlaylistEntry,
+        /// 播放选中项
+        PlayPlaylistEntry,
+        /// 移出播放列表
+        RemovePlaylistEntry,
         /// 上一条评论
         PreviousComment,
         /// 下一条评论
@@ -96,6 +115,16 @@ const COMMANDS: &[Command] = &[
         action: || Box::new(SeekBack),
     },
     Command {
+        keys: "right",
+        context: PLAYER,
+        action: || Box::new(SeekForward),
+    },
+    Command {
+        keys: "0",
+        context: PLAYER,
+        action: || Box::new(Restart),
+    },
+    Command {
         keys: "shift-left",
         context: PLAYER,
         action: || Box::new(SpeedDown),
@@ -120,12 +149,12 @@ const COMMANDS: &[Command] = &[
     Command {
         keys: "<",
         context: PLAYER,
-        action: || Box::new(HistoryBack),
+        action: || Box::new(PreviousVideo),
     },
     Command {
         keys: ">",
         context: PLAYER,
-        action: || Box::new(HistoryForward),
+        action: || Box::new(NextVideo),
     },
     Command {
         keys: "m",
@@ -148,6 +177,16 @@ const COMMANDS: &[Command] = &[
         action: || Box::new(ToggleComments),
     },
     Command {
+        keys: "v",
+        context: PLAYER,
+        action: || Box::new(TogglePlaylist),
+    },
+    Command {
+        keys: "z",
+        context: PLAYER,
+        action: || Box::new(TogglePanel),
+    },
+    Command {
         keys: "/",
         context: PLAYER,
         action: || Box::new(WriteComment),
@@ -158,7 +197,7 @@ const COMMANDS: &[Command] = &[
         action: || Box::new(ToggleDanmaku),
     },
     Command {
-        keys: "v",
+        keys: "t",
         context: PLAYER,
         action: || Box::new(ToggleSubtitles),
     },
@@ -206,6 +245,31 @@ const COMMANDS: &[Command] = &[
         keys: "a",
         context: RELATED,
         action: || Box::new(OpenRelatedAuthor),
+    },
+    Command {
+        keys: "n",
+        context: RELATED,
+        action: || Box::new(AddToPlaylist),
+    },
+    Command {
+        keys: "k",
+        context: PLAYLIST,
+        action: || Box::new(PreviousPlaylistEntry),
+    },
+    Command {
+        keys: "j",
+        context: PLAYLIST,
+        action: || Box::new(NextPlaylistEntry),
+    },
+    Command {
+        keys: "o",
+        context: PLAYLIST,
+        action: || Box::new(PlayPlaylistEntry),
+    },
+    Command {
+        keys: "delete",
+        context: PLAYLIST,
+        action: || Box::new(RemovePlaylistEntry),
     },
     Command {
         keys: "k",
@@ -303,7 +367,7 @@ mod tests {
 
     use gpui_kit::{KeyBinding, KeyBindingContextPredicate, KeyContext, Keystroke, Modifiers};
 
-    use super::{COMMANDS, COMMENTS, PLAYER, RELATED, binding_predicate};
+    use super::{COMMANDS, COMMENTS, PLAYLIST, PLAYER, RELATED, binding_predicate};
 
     #[test]
     fn commands_parse_and_do_not_conflict() {
@@ -329,7 +393,10 @@ mod tests {
         }
 
         assert!(COMMANDS.iter().all(|command| {
-            command.context == PLAYER || command.context == RELATED || command.context == COMMENTS
+            command.context == PLAYER
+                || command.context == RELATED
+                || command.context == COMMENTS
+                || command.context == PLAYLIST
         }));
     }
 
@@ -361,6 +428,33 @@ mod tests {
     }
 
     #[test]
+    fn playlist_commands_only_apply_while_the_playlist_is_focused() {
+        let player = KeyContext::parse(PLAYER).expect("player context");
+        let playlist = KeyContext::parse(PLAYLIST).expect("playlist context");
+        let playlist_commands = COMMANDS
+            .iter()
+            .filter(|command| command.context == PLAYLIST)
+            .collect::<Vec<_>>();
+        assert_eq!(playlist_commands.len(), 4);
+
+        for command in playlist_commands {
+            let predicate = binding_predicate(command.context);
+            assert!(
+                predicate.depth_of(std::slice::from_ref(&player)).is_none(),
+                "{} must not reach the player context",
+                command.keys
+            );
+            assert!(
+                predicate
+                    .depth_of(&[player.clone(), playlist.clone()])
+                    .is_some(),
+                "{} must reach the playlist context",
+                command.keys
+            );
+        }
+    }
+
+    #[test]
     fn the_related_author_binding_outranks_the_video_author_binding() {
         let player = KeyContext::parse(PLAYER).expect("player context");
         let related = KeyContext::parse(RELATED).expect("related context");
@@ -385,7 +479,7 @@ mod tests {
             .iter()
             .filter(|command| command.context == RELATED)
             .collect::<Vec<_>>();
-        assert_eq!(related_commands.len(), 5);
+        assert_eq!(related_commands.len(), 6);
 
         for command in related_commands {
             let predicate = binding_predicate(command.context);
@@ -428,6 +522,26 @@ mod tests {
             rows.iter()
                 .all(|(keys, label)| !keys.is_empty() && !label.is_empty())
         );
+    }
+
+    #[gpui_kit::test]
+    fn the_info_tabs_share_the_xcv_row(cx: &mut gpui_kit::TestAppContext) {
+        let documents = cx.update(|cx| cx.action_documentation().clone());
+        let label = |keys: &str| {
+            let command = COMMANDS
+                .iter()
+                .find(|command| command.context == PLAYER && command.keys == keys)
+                .expect("player binding");
+            *documents
+                .get((command.action)().name())
+                .expect("documented action")
+        };
+
+        assert_eq!(label("x"), "视频信息");
+        assert_eq!(label("c"), "评论");
+        assert_eq!(label("v"), "播放列表");
+        assert_eq!(label("t"), "字幕开关");
+        assert_eq!(label("z"), "开关信息栏");
     }
 
     #[gpui_kit::test]

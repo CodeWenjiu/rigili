@@ -178,6 +178,8 @@ pub(crate) trait CardNav: Sized + 'static {
 
     fn open_card_author(&mut self, _cx: &mut Context<Self>) {}
 
+    fn add_card_to_playlist(&mut self, _cx: &mut Context<Self>) {}
+
     fn card_start(&self) -> usize {
         self.cards().start(self.card_columns())
     }

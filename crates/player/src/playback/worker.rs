@@ -443,6 +443,25 @@ impl State {
                     });
                 }
             }
+            Command::Restart => {
+                let restarted = mpv
+                    .command(&["seek", "0.000", "absolute+exact"])
+                    .and_then(|()| mpv.set_property_flag("pause", false));
+                match restarted {
+                    Ok(()) => {
+                        if self.loading {
+                            self.pending_pause = false;
+                        }
+                        mutate_status(status, |status| {
+                            status.paused = false;
+                            status.time_pos = 0.0;
+                        });
+                    }
+                    Err(error) => mutate_status(status, |status| {
+                        status.error = Some(error.to_string());
+                    }),
+                }
+            }
             Command::SetVolume(volume) => {
                 if let Err(error) = mpv.set_property_double("volume", volume) {
                     mutate_status(status, |status| {

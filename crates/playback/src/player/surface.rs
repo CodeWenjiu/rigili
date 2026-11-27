@@ -134,6 +134,7 @@ pub(super) struct PlayerView {
 pub(super) enum PlayerEvent {
     SelectPage(u64),
     RequestSubtitle(usize),
+    Ended,
 }
 
 impl EventEmitter<PlayerEvent> for PlayerView {}
@@ -519,6 +520,28 @@ impl PlayerView {
         self.anchor_clock();
         self.player.toggle_pause();
         self.status.paused = !self.status.paused;
+        cx.notify();
+    }
+
+    pub(super) fn toggle_playback(&mut self, cx: &mut Context<Self>) {
+        if self.status.phase == PlaybackPhase::Ended {
+            self.restart(cx);
+        } else {
+            self.toggle_pause(cx);
+        }
+    }
+
+    pub(super) fn restart(&mut self, cx: &mut Context<Self>) {
+        if self.live || self.status.duration <= 0. {
+            return;
+        }
+        self.anchor_clock();
+        self.seeking = None;
+        self.status.time_pos = 0.;
+        self.status.paused = false;
+        self.play_anchor = Some((0., Instant::now()));
+        self.seek_danmaku(0., cx);
+        self.player.restart();
         cx.notify();
     }
 

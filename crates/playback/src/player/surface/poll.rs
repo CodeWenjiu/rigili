@@ -8,7 +8,7 @@ use image::RgbaImage;
 use rigili_core::cursor;
 use rigili_player::{BufferedRange, PlaybackPhase, PlayerStatus, VideoFrame};
 
-use super::{IDLE_POLL_INTERVAL, PAUSED_POLL_INTERVAL, POLL_INTERVAL, PlayerView};
+use super::{IDLE_POLL_INTERVAL, PAUSED_POLL_INTERVAL, POLL_INTERVAL, PlayerEvent, PlayerView};
 
 impl PlayerView {
     pub(super) fn poll_interval(&self) -> Duration {
@@ -73,9 +73,14 @@ impl PlayerView {
                 });
             }
             changed |= status_render_needed(&self.status, &next);
+            let ended =
+                next.phase == PlaybackPhase::Ended && self.status.phase != PlaybackPhase::Ended;
             self.status = next;
             self.status_source = status;
             self.play_anchor = Some((self.status.time_pos, Instant::now()));
+            if ended && !self.live {
+                cx.emit(PlayerEvent::Ended);
+            }
         }
 
         self.danmaku_demand

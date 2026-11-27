@@ -17,7 +17,7 @@ use gpui_kit::*;
 use rigili_bilibili::{BangumiFollow, Client, FavFolder, NavStat};
 use rigili_core::client;
 use rigili_core::scroll::RevealItem;
-use rigili_core::{OpenSpace, OpenVideo, Refresh};
+use rigili_core::{OpenSpace, OpenVideo, PlaylistVideo, Refresh};
 use serde::{Deserialize, Serialize};
 
 use crate::app::preferences;
@@ -197,6 +197,7 @@ pub struct MineView {
 
 impl EventEmitter<OpenVideo> for MineView {}
 impl EventEmitter<OpenSpace> for MineView {}
+impl EventEmitter<PlaylistVideo> for MineView {}
 
 impl crate::shared::browse::list::ListWidth for MineView {
     fn list_width(&self) -> Pixels {
@@ -488,6 +489,24 @@ impl CardNav for MineView {
             mid,
             name: card.author().to_owned(),
         });
+    }
+
+    fn add_card_to_playlist(&mut self, cx: &mut Context<Self>) {
+        let Some(displayed) = self.cards.index() else {
+            return;
+        };
+        let Some(CardGridSource::Videos(tab)) = self.card_grid() else {
+            return;
+        };
+        let needle = self.card_needle(tab);
+        let Some(index) = card_item_index(&self.state(tab).items, needle.as_deref(), displayed)
+        else {
+            return;
+        };
+        let Some(card) = self.state(tab).items.get(index) else {
+            return;
+        };
+        cx.emit(PlaylistVideo::from_card(card));
     }
 }
 

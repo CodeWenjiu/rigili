@@ -21,6 +21,7 @@ use super::favorite::FavoriteDialog;
 use super::{
     InfoEvent, InfoPanel, RELATED_THUMB_HEIGHT, RELATED_THUMB_WIDTH, VideoDetails, dialog,
 };
+use crate::request::PlaybackSource;
 
 const LIKE_TAP: Duration = Duration::from_millis(300);
 const TRIPLE_HOLD: Duration = Duration::from_millis(2_000);
@@ -357,13 +358,21 @@ impl InfoPanel {
                     let title = video.title.clone();
                     let owner_mid = video.owner.mid;
                     let owner_name = video.owner.name.clone();
+                    let queued = self.playlist_position(&PlaybackSource::Video {
+                        bvid: video.bvid.clone(),
+                        cid: Some(video.cid),
+                        episode: None,
+                    });
                     let play_weak = weak.clone();
                     let space_weak = weak.clone();
                     related_row(
                         index,
                         video,
-                        related_selection == Some(index),
-                        related_active,
+                        RelatedRowView {
+                            selected: related_selection == Some(index),
+                            active: related_active,
+                            queued,
+                        },
                         cx,
                         move |event, _, cx| {
                             let _ = play_weak.update(cx, |_, cx| {
@@ -945,15 +954,26 @@ fn action_button(
         .child(div().text_xs().text_color(color).child(label))
 }
 
+#[derive(Clone, Copy)]
+struct RelatedRowView {
+    selected: bool,
+    active: bool,
+    queued: Option<usize>,
+}
+
 fn related_row(
     index: usize,
     video: &RecommendVideo,
-    selected: bool,
-    active: bool,
+    view: RelatedRowView,
     cx: &App,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_author_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let RelatedRowView {
+        selected,
+        active,
+        queued,
+    } = view;
     let theme = cx.theme();
     let radius = theme.radius;
     let muted = theme.muted_foreground;
@@ -1040,7 +1060,28 @@ fn related_row(
                                 .text_size(px(9.))
                                 .child("UP"),
                         )
-                        .child(author_meta),
+                        .child(author_meta)
+                        .when_some(queued, |this, position| {
+                            this.child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .px(px(3.))
+                                    .rounded(px(3.))
+                                    .bg(muted.opacity(0.12))
+                                    .child(
+                                        Icon::new(IconName::ListVideo)
+                                            .size(px(10.))
+                                            .text_color(muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(muted)
+                                            .child(position.to_string()),
+                                    ),
+                            )
+                        }),
                 )
                 .child(
                     h_flex()

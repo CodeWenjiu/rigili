@@ -19,7 +19,7 @@ use rigili_core::runtime::spawn_api;
 use rigili_core::scroll::RevealItem;
 use rigili_core::toast;
 use rigili_core::{
-    OpenLive, OpenSpace, OpenVideo, Refresh, api_error_message, api_task_error_message,
+    OpenLive, OpenSpace, OpenVideo, PlaylistVideo, Refresh, api_error_message, api_task_error_message,
 };
 
 use crate::pages::account::login;
@@ -196,6 +196,7 @@ pub struct SearchView {
 impl EventEmitter<OpenVideo> for SearchView {}
 impl EventEmitter<OpenLive> for SearchView {}
 impl EventEmitter<OpenSpace> for SearchView {}
+impl EventEmitter<PlaylistVideo> for SearchView {}
 impl OpenTargets for SearchView {}
 
 impl crate::shared::browse::list::ListWidth for SearchView {
@@ -663,6 +664,31 @@ impl CardNav for SearchView {
             name: video.author().to_owned(),
         });
     }
+
+    fn add_card_to_playlist(&mut self, cx: &mut Context<Self>) {
+        match self.header_focus {
+            Some(HeaderFocus::Owner) => {}
+            Some(HeaderFocus::Preview(index)) => {
+                if let Some(video) = self
+                    .state(SearchTab::All)
+                    .users
+                    .first()
+                    .and_then(|user| user.preview.get(index))
+                {
+                    cx.emit(PlaylistVideo::from_card(video));
+                }
+            }
+            None => {
+                let Some(index) = self.cards.index() else {
+                    return;
+                };
+                let Some(SearchItem::Video(video)) = self.state(self.tab).items.get(index) else {
+                    return;
+                };
+                cx.emit(PlaylistVideo::from_card(video));
+            }
+        }
+    }
 }
 
 impl Refresh for SearchView {
@@ -858,7 +884,7 @@ mod tests {
         use std::rc::Rc;
 
         use gpui_kit::{AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
-        use rigili_core::{OpenSpace, OpenVideo};
+        use rigili_core::{OpenSpace, OpenVideo, PlaylistVideo};
 
         use crate::shared::browse::grid::VideoCard;
         use crate::shared::browse::selection::CardNav;
@@ -942,6 +968,13 @@ mod tests {
                 opened_video.borrow_mut().push(event.bvid.clone());
             })
         });
+        let queued = Rc::new(RefCell::new(Vec::new()));
+        let queued_video = queued.clone();
+        let _queue_sub = cx.update(|cx| {
+            cx.subscribe(&view, move |_, event: &PlaylistVideo, _| {
+                queued_video.borrow_mut().push(event.bvid.clone());
+            })
+        });
 
         view.update(cx, |view, cx| view.ensure_card(cx));
         draw(cx, window);
@@ -1015,6 +1048,23 @@ mod tests {
         });
         view.update(cx, |view, cx| view.open_card_author(cx));
         assert_eq!(spaces.borrow().as_slice(), &[42, 42, 42, 1000]);
+
+        view.update(cx, |view, cx| view.add_card_to_playlist(cx));
+        assert_eq!(queued.borrow().as_slice(), &["BV0000"]);
+
+        view.update(cx, |view, cx| {
+            view.step_card(CardMotion::Up, cx);
+            view.step_card(CardMotion::Up, cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.header_focus, Some(HeaderFocus::Owner));
+        });
+        view.update(cx, |view, cx| view.add_card_to_playlist(cx));
+        assert_eq!(queued.borrow().as_slice(), &["BV0000"]);
+
+        view.update(cx, |view, cx| view.step_card(CardMotion::Down, cx));
+        view.update(cx, |view, cx| view.add_card_to_playlist(cx));
+        assert_eq!(queued.borrow().as_slice(), &["BV0000", "BV0000"]);
 
         fn draw(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle) {
             cx.update_window(window, |_, window, cx| {

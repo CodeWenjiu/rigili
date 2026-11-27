@@ -12,16 +12,23 @@ impl Render for InfoPanel {
         self.related_focus.apply_pending(window, cx);
         self.comments_focus.observe(window, cx);
         self.comments_focus.apply_pending(window, cx);
+        self.observe_playlist(window, cx);
 
         let theme = cx.theme();
         let background = theme.background;
         let foreground = theme.foreground;
         let details = self.details.clone();
 
-        let content = match (details.as_ref(), self.tab) {
-            (Some(details), InfoTab::Info) => self.render_info_tab(details, window, cx),
-            (Some(_), InfoTab::Comments) => self.render_comments_tab(window, cx),
-            (None, _) => self.render_placeholder(cx),
+        let content = if self.tab == InfoTab::Playlist {
+            self.render_playlist_tab(window, cx)
+        } else {
+            match details.as_ref() {
+                Some(details) if self.tab == InfoTab::Info => {
+                    self.render_info_tab(details, window, cx)
+                }
+                Some(_) => self.render_comments_tab(window, cx),
+                None => self.render_placeholder(cx),
+            }
         };
 
         v_flex()

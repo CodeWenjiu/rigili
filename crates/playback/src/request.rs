@@ -58,10 +58,6 @@ impl PlaybackRequest {
             source: PlaybackSource::Live { room_id },
         }
     }
-
-    pub fn from_source(title: String, source: PlaybackSource) -> Self {
-        Self { title, source }
-    }
 }
 
 impl PlaybackSource {

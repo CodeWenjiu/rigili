@@ -11,7 +11,7 @@ use rigili_bilibili::{Client, DynamicItem, SeasonMeta, SeriesMeta, SpaceProfile}
 
 use rigili_core::client;
 use rigili_core::scroll::RevealItem;
-use rigili_core::{OpenSpace, OpenVideo, Refresh};
+use rigili_core::{OpenSpace, OpenVideo, PlaylistVideo, Refresh};
 
 use super::comment;
 use crate::shared::browse::filter;
@@ -72,6 +72,7 @@ pub struct SpaceView {
 
 impl EventEmitter<OpenVideo> for SpaceView {}
 impl EventEmitter<OpenSpace> for SpaceView {}
+impl EventEmitter<PlaylistVideo> for SpaceView {}
 impl EventEmitter<CloseSpace> for SpaceView {}
 
 impl crate::shared::browse::list::ListWidth for SpaceView {
@@ -347,6 +348,16 @@ impl CardNav for SpaceView {
             mid,
             name: card.author().to_owned(),
         });
+    }
+
+    fn add_card_to_playlist(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.cards.index() else {
+            return;
+        };
+        let Some(card) = self.space_videos.items.get(index) else {
+            return;
+        };
+        cx.emit(PlaylistVideo::from_card(card));
     }
 }
 

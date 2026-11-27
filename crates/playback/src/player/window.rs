@@ -8,7 +8,6 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rigili_player::{PlaybackPhase, Player, PlayerStatus};
 
-use super::history::History;
 use super::surface::{PlayerEvent, PlayerView};
 use crate::info::{InfoEvent, InfoPanel, InfoSelections, InfoTab};
 use crate::request::{
@@ -18,6 +17,7 @@ use rigili_bilibili::{
     Chapter, Client, EpisodeId, PgcEpisode, SubtitleFile, SubtitleTrack, VideoPage,
 };
 use rigili_core::client;
+use rigili_core::format_duration;
 use rigili_core::runtime::{ApiTaskError, spawn_api};
 use rigili_core::{FocusMain, OpenSpace};
 use rigili_core::{api_error_message, api_task_error_message};
@@ -32,6 +32,13 @@ const STREAMS_TTL: Duration = Duration::from_secs(600);
 // switch at the cost of one decoder and demuxer cache per tab.
 const WARM_TTL: Duration = Duration::from_secs(600);
 const MAX_WARM_TABS: usize = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaylistAdd {
+    Added,
+    AlreadyPresent,
+    Unavailable,
+}
 
 pub struct PlayerWindow {
     player: Entity<PlayerView>,
@@ -53,7 +60,6 @@ pub struct PlayerWindow {
 struct Tab {
     id: u64,
     request: PlaybackRequest,
-    history: History,
     title: SharedString,
     is_live: bool,
     loaded: bool,
@@ -113,10 +119,15 @@ impl EventEmitter<FocusMain> for PlayerWindow {}
 impl PlayerWindow {
     fn new(window: &mut Window, cx: &mut Context<Self>, request: PlaybackRequest) -> Self {
         let player = cx.new(|cx| PlayerView::new(window, cx));
-        let player_sub = cx.subscribe(&player, |this, _, event: &PlayerEvent, cx| match event {
-            PlayerEvent::SelectPage(cid) => this.select_page(*cid, cx),
-            PlayerEvent::RequestSubtitle(index) => this.request_subtitle(*index, cx),
-        });
+        let player_sub = cx.subscribe_in(
+            &player,
+            window,
+            |this, _, event: &PlayerEvent, window, cx| match event {
+                PlayerEvent::SelectPage(cid) => this.select_page(*cid, cx),
+                PlayerEvent::RequestSubtitle(index) => this.request_subtitle(*index, cx),
+                PlayerEvent::Ended => this.schedule_playlist_advance(window, cx),
+            },
+        );
         // Key bindings are looked up along the focused node's context stack, so
         // once the focused element unmounts (the auto-hiding bar, a comment row
         // scrolled away) the stack is empty and every player shortcut silently
@@ -144,7 +155,6 @@ impl PlayerWindow {
             _focus_sub: focus_sub,
         };
         let mut tab = view.make_tab(window, cx, request.clone());
-        tab.history.open(request.source.clone());
         tab.error = error;
         view.tabs.push(tab);
         if view.client.is_some() {
@@ -172,9 +182,9 @@ impl PlayerWindow {
             },
         );
         let is_live = matches!(request.source, PlaybackSource::Live { .. });
+        info.update(cx, |info, cx| info.start_playlist(request.clone(), cx));
         Tab {
             id,
-            history: History::default(),
             title: if request.title.is_empty() {
                 "加载中…".into()
             } else {
@@ -236,6 +246,10 @@ impl PlayerWindow {
                 mid: *mid,
                 name: name.clone(),
             }),
+            InfoEvent::PlayPlaylistEntry(request) => {
+                self.start_active(request.clone(), cx);
+            }
+            InfoEvent::PlaylistChanged => cx.notify(),
             InfoEvent::Reload => self.refresh_info(cx),
         }
     }
@@ -307,7 +321,6 @@ impl PlayerWindow {
         let index = (previous + 1).min(self.tabs.len());
         self.tabs.insert(index, tab);
         self.active = index;
-        self.tabs[index].history.open(request.source.clone());
         self.start_active(request, cx);
         self.evict_warm();
         cx.notify();
@@ -540,37 +553,31 @@ impl PlayerWindow {
     }
 
     fn navigate(&mut self, request: PlaybackRequest, cx: &mut Context<Self>) {
-        self.tab_mut().history.open(request.source.clone());
-        self.start_active(request, cx);
-    }
-
-    fn go_back(&mut self, cx: &mut Context<Self>) {
-        if self.client.is_none() {
+        let info = self.tab().info.clone();
+        let Some(request) = info.update(cx, |info, cx| info.play_now(request, cx)) else {
             return;
-        }
-        let source = self.tab_mut().history.back();
-        if let Some(source) = source {
-            self.start_source(source, cx);
-        }
-    }
-
-    fn go_forward(&mut self, cx: &mut Context<Self>) {
-        if self.client.is_none() {
-            return;
-        }
-        let source = self.tab_mut().history.forward();
-        if let Some(source) = source {
-            self.start_source(source, cx);
-        }
-    }
-
-    fn start_source(&mut self, source: PlaybackSource, cx: &mut Context<Self>) {
-        let title = match &source {
-            PlaybackSource::Live { room_id } => format!("直播间 {room_id}"),
-            PlaybackSource::Video { .. } => String::new(),
         };
-        let request = PlaybackRequest::from_source(title, source);
         self.start_active(request, cx);
+    }
+
+    fn previous_video(&mut self, cx: &mut Context<Self>) {
+        if self.client.is_none() {
+            return;
+        }
+        let info = self.tab().info.clone();
+        if let Some(request) = info.update(cx, |info, cx| info.previous_video(cx)) {
+            self.start_active(request, cx);
+        }
+    }
+
+    fn next_video(&mut self, cx: &mut Context<Self>) {
+        if self.client.is_none() {
+            return;
+        }
+        let info = self.tab().info.clone();
+        if let Some(request) = info.update(cx, |info, cx| info.next_video(cx)) {
+            self.start_active(request, cx);
+        }
     }
 
     pub(crate) fn toggle_panel(&mut self, tab: InfoTab, cx: &mut Context<Self>) {
@@ -581,6 +588,11 @@ impl PlayerWindow {
                 .info
                 .update(cx, |info, cx| info.show_tab(tab, cx));
         }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_panel_visibility(&mut self, cx: &mut Context<Self>) {
+        self.show_info = !self.show_info;
         cx.notify();
     }
 
@@ -598,7 +610,10 @@ impl PlayerWindow {
 
     fn toggle_panel_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let info = self.tab().info.clone();
-        if info.read(cx).related_focused(window) || info.read(cx).comments_focused(window) {
+        if info.read(cx).related_focused(window)
+            || info.read(cx).comments_focused(window)
+            || info.read(cx).playlist_focused(window)
+        {
             self.player
                 .update(cx, |player, cx| player.focus_player(window, cx));
             return;
@@ -615,6 +630,9 @@ impl PlayerWindow {
             }
             InfoTab::Comments => {
                 info.update(cx, |info, cx| info.focus_comments(cx));
+            }
+            InfoTab::Playlist => {
+                info.update(cx, |info, cx| info.focus_playlist(cx));
             }
         }
     }
@@ -645,6 +663,70 @@ impl PlayerWindow {
     fn play_related(&mut self, new_tab: bool, cx: &mut Context<Self>) {
         let info = self.tab().info.clone();
         info.update(cx, |info, cx| info.play_related(new_tab, cx));
+    }
+
+    fn add_related_to_playlist(&mut self, cx: &mut Context<Self>) {
+        let info = self.tab().info.clone();
+        info.update(cx, |info, cx| {
+            info.add_selected_related_to_playlist(cx);
+        });
+    }
+
+    pub fn add_to_playlist(
+        &mut self,
+        request: PlaybackRequest,
+        author: String,
+        duration: String,
+        cx: &mut Context<Self>,
+    ) -> PlaylistAdd {
+        if self.tab().is_live {
+            return PlaylistAdd::Unavailable;
+        }
+        let info = self.tab().info.clone();
+        let added = info.update(cx, |info, cx| {
+            info.add_to_playlist(request, author, duration, cx)
+        });
+        cx.notify();
+        if added {
+            PlaylistAdd::Added
+        } else {
+            PlaylistAdd::AlreadyPresent
+        }
+    }
+
+    fn step_playlist_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let info = self.tab().info.clone();
+        info.update(cx, |info, cx| info.step_playlist_selection(delta, cx));
+    }
+
+    fn play_selected_playlist(&mut self, cx: &mut Context<Self>) {
+        let info = self.tab().info.clone();
+        info.update(cx, |info, cx| info.play_selected_playlist(cx));
+    }
+
+    fn remove_selected_playlist(&mut self, cx: &mut Context<Self>) {
+        let info = self.tab().info.clone();
+        info.update(cx, |info, cx| info.remove_selected_playlist(cx));
+    }
+
+    fn schedule_playlist_advance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab_id = self.tab().id;
+        let generation = self.tab().generation;
+        let weak = cx.entity().downgrade();
+        window.defer(cx, move |_, cx| {
+            let _ = weak.update(cx, |this, cx| this.advance_playlist(tab_id, generation, cx));
+        });
+    }
+
+    fn advance_playlist(&mut self, tab_id: u64, generation: u64, cx: &mut Context<Self>) {
+        if !self.is_active(tab_id, generation) || self.tab().is_live {
+            return;
+        }
+        let info = self.tab().info.clone();
+        let Some(request) = info.update(cx, |info, cx| info.next_video(cx)) else {
+            return;
+        };
+        self.start_active(request, cx);
     }
 
     fn open_related_author(&mut self, cx: &mut Context<Self>) {
@@ -1058,7 +1140,6 @@ impl PlayerWindow {
                 cid: Some(cid),
                 episode,
             };
-            tab.history.remember_source(tab.request.source.clone());
             tab.pages = pages.clone();
             tab.episodes = episodes;
             tab.chapters = chapters.clone();
@@ -1072,8 +1153,12 @@ impl PlayerWindow {
                 at: Instant::now(),
             });
             tab.is_live = false;
+            let source = tab.request.source.clone();
+            let author = video.owner.name.clone();
+            let duration = format_duration(duration);
             tab.info.update(cx, |info, cx| {
                 info.set(video, cid, cx);
+                info.remember_resolved(source, &title, &author, &duration, cx);
                 info.set_owner_counts(followers, owner_likes, cx);
                 info.set_related(related, cx);
             });
@@ -1229,7 +1314,7 @@ impl PlayerWindow {
                             tab.chapters = chapters.clone();
                             tab.subtitles = subtitles;
                             tab.subtitle = subtitle;
-                            tab.history.remember_cid(cid);
+                            tab.info.update(cx, |info, _| info.remember_cid(cid));
                             tab.streams = Some(CachedStreams {
                                 streams: streams.clone(),
                                 at: Instant::now(),
@@ -1285,9 +1370,10 @@ impl PlayerWindow {
                 season_id,
             },
         );
-        self.tab_mut()
-            .history
-            .remember_source(request.source.clone());
+        let source = request.source.clone();
+        self.tab()
+            .info
+            .update(cx, |info, _| info.remember_source(source));
         self.start_active(request, cx);
     }
 

@@ -12,15 +12,18 @@ use super::{InfoEvent, InfoPanel, InfoTab};
 
 impl InfoPanel {
     fn select_tab(&mut self, index: usize, cx: &mut Context<Self>) {
-        let tab = if index == 1 {
-            InfoTab::Comments
-        } else {
-            InfoTab::Info
+        let tab = match index {
+            1 => InfoTab::Comments,
+            2 => InfoTab::Playlist,
+            _ => InfoTab::Info,
         };
         if self.tab == tab {
             return;
         }
         self.tab = tab;
+        if tab == InfoTab::Playlist {
+            self.show_playlist();
+        }
         cx.notify();
         if tab == InfoTab::Comments && !self.comments_loaded && !self.comments_loading {
             self.load_comments(cx);
@@ -28,11 +31,7 @@ impl InfoPanel {
     }
 
     pub(crate) fn show_tab(&mut self, tab: InfoTab, cx: &mut Context<Self>) {
-        let index = match tab {
-            InfoTab::Info => 0,
-            InfoTab::Comments => 1,
-        };
-        self.select_tab(index, cx);
+        self.select_tab(tab.index(), cx);
     }
 
     pub(crate) fn tab(&self) -> InfoTab {
@@ -55,6 +54,7 @@ impl InfoPanel {
                 cx.emit(InfoEvent::Reload);
             }
             InfoTab::Comments => self.load_comments(cx),
+            InfoTab::Playlist => {}
         }
     }
 
@@ -101,6 +101,7 @@ impl InfoPanel {
         let muted = cx.theme().muted_foreground;
         let primary = cx.theme().primary;
         let count: SharedString = format_count(self.comment_count).into();
+        let queued: SharedString = format_count(self.future_len() as u64).into();
         let watch_later = self.watch_later.active;
         let later_label: SharedString = if watch_later {
             "已加入稍后再看"
@@ -138,7 +139,7 @@ impl InfoPanel {
                     .underline()
                     .small()
                     .px_4()
-                    .selected_index(if self.tab == InfoTab::Comments { 1 } else { 0 })
+                    .selected_index(self.tab.index())
                     .child(Tab::new().label("简介"))
                     .child({
                         let comment_tab = Tab::new().label("评论");
@@ -148,13 +149,23 @@ impl InfoPanel {
                             comment_tab
                         }
                     })
+                    .child({
+                        let queue_tab = Tab::new().label("播放列表");
+                        if self.future_len() > 0 {
+                            queue_tab.suffix(div().text_xs().text_color(muted).child(queued))
+                        } else {
+                            queue_tab
+                        }
+                    })
                     .on_click(cx.listener(|this, index, _, cx| this.select_tab(*index, cx)))
                     .suffix(
                         h_flex()
                             .items_center()
                             .gap_1()
                             .child(watch_later_button)
-                            .child(reload_button),
+                            .when(self.tab != InfoTab::Playlist, |this| {
+                                this.child(reload_button)
+                            }),
                     ),
             )
             .into_any_element()

@@ -49,6 +49,8 @@ actions!(
         OpenSelectedCardInNewTab,
         /// 打开 UP 主主页
         OpenCardAuthor,
+        /// 加入播放列表
+        AddSelectedToPlaylist,
     ]
 );
 
@@ -146,6 +148,11 @@ const COMMANDS: &[Command] = &[
         keys: "a",
         context: CARD,
         action: || Box::new(OpenCardAuthor),
+    },
+    Command {
+        keys: "n",
+        context: CARD,
+        action: || Box::new(AddSelectedToPlaylist),
     },
     Command {
         keys: "e",
@@ -253,7 +260,7 @@ mod tests {
             keys,
             BTreeSet::from([
                 "1", "2", "r", "s", "e", "!", "@", "[", "]", "{", "}", "?", "/", "i", "h", "j", "k", "l",
-                "o", "shift-o", "a"
+                "o", "shift-o", "a", "n"
             ])
         );
     }
@@ -290,7 +297,7 @@ mod tests {
             .iter()
             .filter(|command| command.context == CARD)
             .collect::<Vec<_>>();
-        assert_eq!(card_commands.len(), 7);
+        assert_eq!(card_commands.len(), 8);
 
         for command in card_commands {
             let predicate = binding_predicate(command.context);

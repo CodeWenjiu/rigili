@@ -54,6 +54,7 @@ pub(super) enum Command {
     },
     Stop,
     Seek(f64),
+    Restart,
     SetVolume(f64),
     SetMute(bool),
     SetSpeed(f64),
@@ -160,6 +161,11 @@ impl Player {
 
     pub fn seek(&self, seconds: f64) {
         self.send(Command::Seek(seconds.max(0.0)));
+    }
+
+    /// Returns an ended file to the start and resumes playback.
+    pub fn restart(&self) {
+        self.send(Command::Restart);
     }
 
     pub fn set_volume(&self, volume: f64) {

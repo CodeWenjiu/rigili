@@ -7,6 +7,7 @@ rigili_macro::mod_prv!(
     header,
     interaction,
     nav,
+    playlist,
     render,
     triple
 );
@@ -27,6 +28,8 @@ use comments::CommentThread;
 use details::LikePress;
 use interaction::{CoinState, FlagState, ToggleState};
 use nav::{FocusNav, clamp_selection, stepped_selection};
+use self::playlist::PlaylistView;
+use crate::request::PlaybackRequest;
 
 pub(crate) use details::short_label;
 
@@ -59,6 +62,8 @@ pub(super) enum InfoEvent {
         mid: u64,
         name: String,
     },
+    PlayPlaylistEntry(PlaybackRequest),
+    PlaylistChanged,
     Reload,
 }
 
@@ -67,6 +72,17 @@ pub(super) enum InfoTab {
     #[default]
     Info,
     Comments,
+    Playlist,
+}
+
+impl InfoTab {
+    pub(super) fn index(self) -> usize {
+        match self {
+            Self::Info => 0,
+            Self::Comments => 1,
+            Self::Playlist => 2,
+        }
+    }
 }
 
 struct VideoDetails {
@@ -139,6 +155,7 @@ pub(super) struct InfoPanel {
     like_press_generation: u64,
     share_count: u64,
     tab: InfoTab,
+    playlist_view: PlaylistView,
     comment_count: u64,
     comments: Vec<Comment>,
     comments_selection: Option<usize>,
@@ -270,6 +287,7 @@ impl InfoPanel {
             like_press_generation: 0,
             share_count: 0,
             tab: InfoTab::Info,
+            playlist_view: PlaylistView::new(cx),
             comment_count: 0,
             comments: Vec::new(),
             comments_selection: None,
@@ -305,8 +323,10 @@ impl InfoPanel {
 
     pub(super) fn clear(&mut self, cx: &mut Context<Self>) {
         let tab = self.tab;
+        let playlist_view = self.take_playlist_view(cx);
         *self = Self::new(self.selections.clone(), cx);
         self.tab = tab;
+        self.restore_playlist_view(playlist_view);
         cx.notify();
     }
 

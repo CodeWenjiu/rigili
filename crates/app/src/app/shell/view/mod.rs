@@ -2,18 +2,19 @@ rigili_macro::mod_prv!(chrome, search_box);
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::*;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::*;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use rigili_core::{OpenLive, OpenSpace, OpenVideo, Refresh};
+use rigili_core::{OpenLive, OpenSpace, OpenVideo, PlaylistVideo, Refresh, toast};
 
 use super::playback::Playback;
 use crate::app::preferences;
 use crate::app::shortcuts::{
-    Back, CARD, FocusPlayer, FocusSearch, MAIN, NextContentTab, NextSubTab, OpenCardAuthor,
-    OpenSelectedCard, OpenSelectedCardInNewTab, PreviousContentTab, PreviousSubTab, ReloadPage,
-    SelectCardDown, SelectCardLeft, SelectCardRight, SelectCardUp, ShowHome, ShowMine,
+    AddSelectedToPlaylist, Back, CARD, FocusPlayer, FocusSearch, MAIN, NextContentTab, NextSubTab,
+    OpenCardAuthor, OpenSelectedCard, OpenSelectedCardInNewTab, PreviousContentTab, PreviousSubTab,
+    ReloadPage, SelectCardDown, SelectCardLeft, SelectCardRight, SelectCardUp, ShowHome, ShowMine,
     ToggleCardFocus, ToggleMessages, ToggleMySpace, open_help,
 };
 use crate::pages::account::login;
@@ -27,7 +28,7 @@ use crate::shared::media::preview;
 use crate::shared::ui::tabs::{SubTabNav, TabNav};
 use rigili_core::ShowShortcuts;
 use rigili_core::image_cache;
-use rigili_playback::PlaybackRequest;
+use rigili_playback::{PlaybackRequest, PlaylistAdd};
 use search_box::SearchBox;
 
 pub struct MainView {
@@ -127,6 +128,9 @@ impl MainView {
         Self::forward_events(cx, &home, window, |this, event: &OpenSpace, window, cx| {
             this.open_space(event.clone(), window, cx);
         });
+        Self::forward_events(cx, &home, window, |this, event: &PlaylistVideo, window, cx| {
+            this.add_video_to_playlist(event.clone(), window, cx);
+        });
         Self::forward_events(cx, &search, window, |this, event: &OpenVideo, _, cx| {
             this.play(event.clone(), cx);
         });
@@ -141,6 +145,9 @@ impl MainView {
                 this.open_space(event.clone(), window, cx);
             },
         );
+        Self::forward_events(cx, &search, window, |this, event: &PlaylistVideo, window, cx| {
+            this.add_video_to_playlist(event.clone(), window, cx);
+        });
         Self::forward_events(
             cx,
             &messages,
@@ -155,11 +162,17 @@ impl MainView {
         Self::forward_events(cx, &mine, window, |this, event: &OpenSpace, window, cx| {
             this.open_space(event.clone(), window, cx);
         });
+        Self::forward_events(cx, &mine, window, |this, event: &PlaylistVideo, window, cx| {
+            this.add_video_to_playlist(event.clone(), window, cx);
+        });
         Self::forward_events(cx, &space, window, |this, event: &OpenVideo, _, cx| {
             this.play(event.clone(), cx);
         });
         Self::forward_events(cx, &space, window, |this, event: &OpenSpace, window, cx| {
             this.open_space(event.clone(), window, cx);
+        });
+        Self::forward_events(cx, &space, window, |this, event: &PlaylistVideo, window, cx| {
+            this.add_video_to_playlist(event.clone(), window, cx);
         });
         Self::forward_events(cx, &space, window, |this, _: &CloseSpace, window, cx| {
             this.close_space(window, cx);
@@ -497,6 +510,51 @@ impl MainView {
         }
     }
 
+    fn add_card_to_playlist(&mut self, cx: &mut Context<Self>) {
+        if self.messages_open {
+            return;
+        }
+        if self.spaces.is_empty() {
+            match self.page {
+                Page::Home => self
+                    .home
+                    .update(cx, |home, cx| home.add_card_to_playlist(cx)),
+                Page::Search => self
+                    .search
+                    .update(cx, |search, cx| search.add_card_to_playlist(cx)),
+                Page::Mine => self
+                    .mine
+                    .update(cx, |mine, cx| mine.add_card_to_playlist(cx)),
+            }
+        } else {
+            self.space
+                .update(cx, |space, cx| space.add_card_to_playlist(cx));
+        }
+    }
+
+    fn add_video_to_playlist(
+        &mut self,
+        video: PlaylistVideo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(playback) = self.playback.as_ref() else {
+            toast::push(
+                window,
+                cx,
+                Notification::info("先播放一个视频，再添加到播放列表"),
+            );
+            return;
+        };
+        let request = PlaybackRequest::video(video.title, video.bvid, video.cid);
+        let note = match playback.add_to_playlist(request, video.author, video.duration, cx) {
+            PlaylistAdd::Added => Notification::success("已加入播放列表"),
+            PlaylistAdd::AlreadyPresent => Notification::info("已在播放列表中"),
+            PlaylistAdd::Unavailable => Notification::warning("当前播放页无法加入播放列表"),
+        };
+        toast::push(window, cx, note);
+    }
+
     fn focus_player(&mut self, cx: &mut Context<Self>) {
         if let Some(playback) = &self.playback {
             playback.activate(cx);
@@ -659,6 +717,9 @@ impl Render for MainView {
             }))
             .on_action(cx.listener(|this, _: &OpenCardAuthor, _, cx| {
                 this.open_card_author(cx);
+            }))
+            .on_action(cx.listener(|this, _: &AddSelectedToPlaylist, _, cx| {
+                this.add_card_to_playlist(cx);
             }))
             .on_action(cx.listener(|this, _: &Back, window, cx| {
                 this.back(window, cx);

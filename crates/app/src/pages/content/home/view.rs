@@ -16,7 +16,7 @@ use crate::shared::browse::selection::{CardCursor, CardNav};
 use crate::shared::ui::tabs::TabNav;
 use rigili_core::client;
 use rigili_core::scroll::RevealItem;
-use rigili_core::{OpenLive, OpenSpace, OpenVideo, Refresh, api_error_message};
+use rigili_core::{OpenLive, OpenSpace, OpenVideo, PlaylistVideo, Refresh, api_error_message};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum HomeTab {
@@ -139,6 +139,7 @@ pub struct HomeView {
 impl EventEmitter<OpenVideo> for HomeView {}
 impl EventEmitter<OpenLive> for HomeView {}
 impl EventEmitter<OpenSpace> for HomeView {}
+impl EventEmitter<PlaylistVideo> for HomeView {}
 impl OpenTargets for HomeView {}
 
 impl crate::shared::browse::list::ListWidth for HomeView {
@@ -283,6 +284,16 @@ impl CardNav for HomeView {
             mid,
             name: video.author().to_owned(),
         });
+    }
+
+    fn add_card_to_playlist(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.cards.index() else {
+            return;
+        };
+        let Some(HomeItem::Video(video)) = self.state(self.tab).items.get(index) else {
+            return;
+        };
+        cx.emit(PlaylistVideo::from_card(video));
     }
 }
 
