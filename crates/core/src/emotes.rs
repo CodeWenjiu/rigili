@@ -1,16 +1,15 @@
 use std::{
-    fs, io,
     path::{Path, PathBuf},
     rc::Rc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use gpui_kit::*;
-use rigili_bilibili::{EmotePackage, EmotePanel, data_dir};
+use rigili_bilibili::store;
+use rigili_bilibili::{EmotePackage, EmotePanel};
 use serde::{Deserialize, Serialize};
 
 const FILE_NAME: &str = "emotes.json";
-const TMP_FILE_NAME: &str = "emotes.json.tmp";
 const MAX_AGE: u64 = 24 * 60 * 60;
 const CACHE_VERSION: u32 = 2;
 
@@ -41,7 +40,7 @@ struct Cache {
 
 /// Restores the packages cached by a previous run.
 pub fn init(cx: &mut App) {
-    let Some(dir) = data_dir() else {
+    let Some(dir) = store::data_dir() else {
         return;
     };
     let (packages, loaded) = restore(&dir);
@@ -123,7 +122,10 @@ fn fresh(fetched_at: u64) -> bool {
 }
 
 fn restore(dir: &Path) -> (Vec<EmotePackage>, bool) {
-    let cache = read(&dir.join(FILE_NAME)).filter(|cache| cache.version == CACHE_VERSION);
+    let cache = store::load_json::<Cache>(dir, FILE_NAME)
+        .ok()
+        .flatten()
+        .filter(|cache| cache.version == CACHE_VERSION);
     let loaded = cache.as_ref().is_some_and(|cache| fresh(cache.fetched_at));
     let packages = cache.map(|cache| cache.packages).unwrap_or_default();
     (packages, loaded)
@@ -135,22 +137,16 @@ fn now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-fn read(path: &Path) -> Option<Cache> {
-    let text = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&text).ok()
-}
-
-fn write(dir: &Path, packages: &[EmotePackage]) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    let bytes = serde_json::to_vec(&Cache {
-        version: CACHE_VERSION,
-        fetched_at: now(),
-        packages: packages.to_vec(),
-    })
-    .map_err(io::Error::other)?;
-    let tmp = dir.join(TMP_FILE_NAME);
-    fs::write(&tmp, bytes)?;
-    fs::rename(tmp, dir.join(FILE_NAME))
+fn write(dir: &Path, packages: &[EmotePackage]) -> Result<(), store::Error> {
+    store::save_cache(
+        dir,
+        FILE_NAME,
+        &Cache {
+            version: CACHE_VERSION,
+            fetched_at: now(),
+            packages: packages.to_vec(),
+        },
+    )
 }
 
 #[cfg(test)]
@@ -158,10 +154,11 @@ mod tests {
     use std::{fs, path::PathBuf};
 
     use super::{
-        CACHE_VERSION, Cache, FILE_NAME, fail, fresh, loading, packages, read, restore, start,
-        succeed, write,
+        CACHE_VERSION, Cache, FILE_NAME, fail, fresh, loading, packages, restore, start, succeed,
+        write,
     };
     use gpui_kit::TestAppContext;
+    use rigili_bilibili::store;
     use rigili_bilibili::{EmoteItem, EmotePackage, EmotePanel};
 
     fn package(text: &str, url: &str) -> EmotePackage {
@@ -230,7 +227,9 @@ mod tests {
         let packages = vec![package("[doge]", "//i0.hdslb.com/bfs/emote/doge.png")];
 
         write(&dir, &packages).expect("write cache");
-        let cache = read(&dir.join(FILE_NAME)).expect("read cache");
+        let cache = store::load_json::<Cache>(&dir, FILE_NAME)
+            .expect("read cache")
+            .expect("cache exists");
         assert_eq!(cache.packages, packages);
         assert!(fresh(cache.fetched_at));
         assert!(!fresh(0));

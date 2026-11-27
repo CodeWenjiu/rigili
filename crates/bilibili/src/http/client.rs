@@ -14,7 +14,8 @@ use serde::{Deserialize, de::DeserializeOwned};
 use tokio::sync::{Mutex, OnceCell, Semaphore};
 
 use super::error::ApiError;
-use super::session::{self, Session, SessionError};
+use super::session::{Session, SessionError};
+use crate::store;
 use super::wbi::WbiSigner;
 
 pub(crate) const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -43,7 +44,7 @@ pub struct Client {
 
 impl Client {
     pub fn new() -> Result<Self, ApiError> {
-        Self::with_data_dir(session::data_dir())
+        Self::with_data_dir(store::data_dir())
     }
 
     pub fn with_data_dir(session_dir: Option<PathBuf>) -> Result<Self, ApiError> {

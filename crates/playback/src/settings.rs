@@ -1,17 +1,12 @@
-use std::{
-    fs,
-    io::{self, Write},
-    path::Path,
-};
+use std::path::Path;
 
 use gpui_kit::*;
-use rigili_bilibili::data_dir;
+use rigili_bilibili::store;
 use serde::{Deserialize, Serialize};
 
 use crate::request::AudioKind;
 
 const FILE_NAME: &str = "playback.json";
-const TMP_FILE_NAME: &str = "playback.json.tmp";
 const DEFAULT_SCROLL_SECONDS: f64 = 8.0;
 const DEFAULT_AREA_RATIO: f32 = 0.72;
 const DEFAULT_SUBTITLE_X: f32 = 0.5;
@@ -138,7 +133,7 @@ pub(crate) fn update(cx: &mut App, update: impl FnOnce(&mut PlaybackSettings)) {
 }
 
 fn load() -> PlaybackSettings {
-    match data_dir() {
+    match store::data_dir() {
         Some(dir) => PlaybackSettings::load_from(&dir),
         None => PlaybackSettings::default(),
     }
@@ -156,49 +151,29 @@ impl PlaybackSettings {
     }
 
     fn load_from(dir: &Path) -> Self {
-        let Ok(text) = fs::read_to_string(dir.join(FILE_NAME)) else {
-            return Self::default();
-        };
-        let Ok(mut settings) = serde_json::from_str::<Self>(&text) else {
-            return Self::default();
-        };
-        settings.normalize();
-        settings
+        match store::load_json::<Self>(dir, FILE_NAME) {
+            Ok(Some(mut settings)) => {
+                settings.normalize();
+                settings
+            }
+            _ => Self::default(),
+        }
     }
 
-    fn save(&self) -> io::Result<()> {
-        let Some(dir) = data_dir() else {
+    fn save(&self) -> Result<(), store::Error> {
+        let Some(dir) = store::data_dir() else {
             return Ok(());
         };
         self.save_to(&dir)
     }
 
-    fn save_to(&self, dir: &Path) -> io::Result<()> {
-        fs::create_dir_all(dir)?;
-        let bytes = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
-        let tmp = dir.join(TMP_FILE_NAME);
-        {
-            let mut file = fs::File::create(&tmp)?;
-            restrict_permissions(&file)?;
-            file.write_all(&bytes)?;
-        }
-        fs::rename(tmp, dir.join(FILE_NAME))
+    fn save_to(&self, dir: &Path) -> Result<(), store::Error> {
+        store::save_private(dir, FILE_NAME, self)
     }
 }
 
 fn finite_or(value: f32, fallback: f32) -> f32 {
     if value.is_finite() { value } else { fallback }
-}
-
-#[cfg(unix)]
-fn restrict_permissions(file: &fs::File) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    file.set_permissions(fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(not(unix))]
-fn restrict_permissions(_: &fs::File) -> io::Result<()> {
-    Ok(())
 }
 
 #[cfg(test)]

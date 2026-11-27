@@ -1,16 +1,16 @@
 use std::{
     collections::BTreeMap,
-    fs,
-    io::{self, Write},
-    path::{Path, PathBuf},
+    io,
+    path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::store;
+
 const FILE_NAME: &str = "session.json";
-const TMP_FILE_NAME: &str = "session.json.tmp";
 const VERSION: u32 = 1;
 
 #[derive(Debug, Error)]
@@ -44,62 +44,27 @@ impl Session {
     }
 
     pub fn load(dir: &Path) -> Result<Option<Self>, SessionError> {
-        let path = dir.join(FILE_NAME);
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(SessionError::Read(error)),
-        };
-        Ok(Some(serde_json::from_slice(&bytes)?))
+        store::load_json(dir, FILE_NAME).map_err(SessionError::from)
     }
 
     pub fn save(&self, dir: &Path) -> Result<(), SessionError> {
-        fs::create_dir_all(dir).map_err(SessionError::Write)?;
-        let bytes = serde_json::to_vec_pretty(self)?;
-        let tmp = dir.join(TMP_FILE_NAME);
-        {
-            let mut file = fs::File::create(&tmp).map_err(SessionError::Write)?;
-            restrict_permissions(&file)?;
-            file.write_all(&bytes).map_err(SessionError::Write)?;
-            file.sync_all().map_err(SessionError::Write)?;
-        }
-        fs::rename(&tmp, dir.join(FILE_NAME)).map_err(SessionError::Write)
+        store::save_private(dir, FILE_NAME, self).map_err(SessionError::from)
     }
 
     pub fn clear(dir: &Path) -> Result<(), SessionError> {
-        match fs::remove_file(dir.join(FILE_NAME)) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(SessionError::Write(error)),
+        store::remove_file(dir, FILE_NAME).map_err(SessionError::from)
+    }
+}
+
+impl From<store::Error> for SessionError {
+    fn from(error: store::Error) -> Self {
+        match error {
+            store::Error::Read { source, .. } => Self::Read(source),
+            store::Error::Write { source, .. } => Self::Write(source),
+            store::Error::Json { source, .. } => Self::Format(source),
+            store::Error::Remove { source, .. } => Self::Write(source),
         }
     }
-}
-
-pub fn data_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("RIGILI_DATA_DIR") {
-        return Some(PathBuf::from(dir));
-    }
-
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
-        })?;
-
-    Some(base.join("rigili"))
-}
-
-#[cfg(unix)]
-fn restrict_permissions(file: &fs::File) -> Result<(), SessionError> {
-    use std::os::unix::fs::PermissionsExt;
-    file.set_permissions(fs::Permissions::from_mode(0o600))
-        .map_err(SessionError::Write)
-}
-
-#[cfg(not(unix))]
-fn restrict_permissions(_: &fs::File) -> Result<(), SessionError> {
-    Ok(())
 }
 
 fn unix_timestamp() -> u64 {

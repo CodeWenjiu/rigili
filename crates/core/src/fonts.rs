@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use rigili_bilibili::data_dir;
+use rigili_bilibili::store::data_dir;
 
 const FILE: &str = "LXGWNeoXiHei.ttf";
 

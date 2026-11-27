@@ -30,7 +30,7 @@ fn tune_allocator() {
 fn monitor_log() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     use tracing_subscriber::{Layer as _, filter::LevelFilter, layer::SubscriberExt as _};
 
-    let dir = rigili_bilibili::data_dir().unwrap_or_else(std::env::temp_dir);
+    let dir = rigili_bilibili::store::data_dir().unwrap_or_else(std::env::temp_dir);
     if let Err(error) = std::fs::create_dir_all(&dir) {
         eprintln!("cannot create {}: {error}", dir.display());
         return None;
