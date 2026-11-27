@@ -41,6 +41,7 @@ impl MainView {
             .w(width)
             .max_h(px(560.))
             .overflow_y_scroll()
+            .track_scroll(&self.search_box.panel_scroll)
             .when(has_content, |this| this.popover_style(cx).p_4())
             .when(!has_content, |this| this.h(px(0.)))
             .child(v_flex().id("search-content").w_full().child(content))
@@ -62,15 +63,12 @@ impl MainView {
 
     fn render_history(&self, weak: &WeakEntity<Self>, cx: &App) -> AnyElement {
         let muted = cx.theme().muted_foreground;
-        let history = preferences::search_history(cx);
-        let total = history.len();
-        let visible = if self.search_box.history_expanded {
-            total
-        } else {
-            total.min(HISTORY_COLLAPSED)
-        };
-        let keywords = history[..visible].to_vec();
+        let history = self.visible_history(cx);
+        let total = preferences::search_history(cx).len();
+        let keywords = history.to_vec();
         let expanded = self.search_box.history_expanded;
+        let selection = self.search_box.history_selection;
+        let bounds = self.search_box.history_bounds.clone();
 
         v_flex()
             .gap_3()
@@ -96,6 +94,7 @@ impl MainView {
                                     let _ = weak.update(cx, |this, cx| {
                                         preferences::clear_search_history(cx);
                                         this.search_box.history_expanded = false;
+                                        this.search_box.history_selection = None;
                                         cx.notify();
                                     });
                                 }
@@ -106,17 +105,21 @@ impl MainView {
                 h_flex()
                     .flex_wrap()
                     .gap_2()
+                    .on_children_prepainted(move |prepared, _, _| {
+                        *bounds.borrow_mut() = prepared;
+                    })
                     .children(keywords.into_iter().enumerate().map(|(index, keyword)| {
                         let term = keyword.clone();
                         let remove_term = keyword;
                         let search = weak.clone();
                         let remove = weak.clone();
+                        let selected = selection == Some(index);
                         h_flex()
                             .items_center()
                             .gap_1()
                             .child(
                                 Button::new(("history-chip", index))
-                                    .custom(history_chip(cx))
+                                    .custom(history_chip(cx, selected))
                                     .small()
                                     .label(term.clone())
                                     .on_click(move |_, window, cx| {
@@ -136,6 +139,7 @@ impl MainView {
                                     .on_click(move |_, _, cx| {
                                         let _ = remove.update(cx, |this, cx| {
                                             preferences::remove_search(cx, &remove_term);
+                                            this.search_box.history_selection = None;
                                             if preferences::search_history(cx).len()
                                                 <= HISTORY_COLLAPSED
                                             {
@@ -160,6 +164,7 @@ impl MainView {
                                     let _ = weak.update(cx, |this, cx| {
                                         this.search_box.history_expanded =
                                             !this.search_box.history_expanded;
+                                        this.search_box.history_selection = None;
                                         cx.notify();
                                     });
                                 }
@@ -325,13 +330,21 @@ impl MainView {
             .into_any_element()
     }
 }
-fn history_chip(cx: &App) -> ButtonCustomVariant {
+fn history_chip(cx: &App, selected: bool) -> ButtonCustomVariant {
     let theme = cx.theme();
-    ButtonCustomVariant::new(cx)
-        .color(theme.accent)
-        .foreground(theme.accent_foreground)
-        .hover(theme.accent.mix_oklab(theme.foreground, 0.08))
-        .active(theme.accent.mix_oklab(theme.foreground, 0.14))
+    if selected {
+        ButtonCustomVariant::new(cx)
+            .color(theme.primary)
+            .foreground(theme.primary_foreground)
+            .hover(theme.primary.mix_oklab(theme.foreground, 0.08))
+            .active(theme.primary.mix_oklab(theme.foreground, 0.14))
+    } else {
+        ButtonCustomVariant::new(cx)
+            .color(theme.accent)
+            .foreground(theme.accent_foreground)
+            .hover(theme.accent.mix_oklab(theme.foreground, 0.08))
+            .active(theme.accent.mix_oklab(theme.foreground, 0.14))
+    }
 }
 
 fn hot_badge(badge: HotBadge, cx: &App) -> AnyElement {

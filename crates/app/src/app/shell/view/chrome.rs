@@ -9,6 +9,7 @@ use gpui_kit::component::*;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+use super::search_box::SearchMotion;
 use super::{MainView, Page, SIDEBAR_WIDTH, SearchHost, TOP_BAR_HEIGHT};
 use crate::pages::account::login;
 use crate::pages::content::home::{HomeTab, HomeView};
@@ -347,19 +348,29 @@ impl MainView {
             .key_context(rigili_core::TEXT_INPUT_CONTEXT)
             .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 let global = host == SearchHost::Global;
+                let history = global && this.history_selection_active();
                 let handled = match event.keystroke.key.as_str() {
                     "escape" => {
                         if global {
-                            this.dismiss_search_box(window, cx);
-                            this.focus.focus(window, cx);
+                            if !this.clear_history_selection(cx) {
+                                this.dismiss_search_box(window, cx);
+                                this.focus.focus(window, cx);
+                            }
                         } else {
                             this.blur_search(window, cx);
                         }
                         true
                     }
-                    "down" if global => this.move_suggestion_selection(true, cx),
-                    "up" if global => this.move_suggestion_selection(false, cx),
-                    "enter" if global => this.pick_active_suggestion(window, cx),
+                    "down" if global => this.move_search_selection(SearchMotion::Down, cx),
+                    "up" if global => this.move_search_selection(SearchMotion::Up, cx),
+                    "left" if history => this.move_search_selection(SearchMotion::Left, cx),
+                    "right" if history => this.move_search_selection(SearchMotion::Right, cx),
+                    "j" if history => this.move_search_selection(SearchMotion::Down, cx),
+                    "k" if history => this.move_search_selection(SearchMotion::Up, cx),
+                    "h" if history => this.move_search_selection(SearchMotion::Left, cx),
+                    "l" if history => this.move_search_selection(SearchMotion::Right, cx),
+                    "o" if history => this.pick_search_selection(window, cx),
+                    "enter" if global => this.pick_search_selection(window, cx),
                     _ => false,
                 };
                 if handled {
