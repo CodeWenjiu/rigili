@@ -10,13 +10,14 @@ use rigili_core::FocusMain;
 use super::{INFO_MIN_WINDOW, PlayerWindow};
 use crate::info::InfoTab;
 use crate::shortcuts::{
-    AddToPlaylist, BackComments, CloseCommentThread, CloseTab, ExpandReplies, NextComment, NextPage,
-    NextPlaylistEntry, NextRelated, NextTab, NextVideo, OpenCommentImage, OpenRelatedAuthor,
-    OpenVideoAuthor, PlayPlaylistEntry, PlayRelated, PlayRelatedInNewTab, PreviousComment,
-    PreviousPage, PreviousPlaylistEntry, PreviousRelated, PreviousTab, PreviousVideo, Reload,
-    RemovePlaylistEntry, Restart, SeekBack, SpeedDown, SpeedUp, SwitchToMain,
-    ToggleComments, ToggleDanmaku, ToggleFullscreen, ToggleInfo, ToggleMute, TogglePanel,
-    TogglePanelNavigation, TogglePlayback, TogglePlaylist, ToggleSubtitles, WriteComment,
+    AddToPlaylist, BackComments, CloseCommentThread, CloseTab, ExpandReplies, INFO, NextComment,
+    NextPage, NextPlaylistEntry, NextRelated, NextTab, NextVideo, OpenCommentImage,
+    OpenRelatedAuthor, OpenVideoAuthor, PlayPlaylistEntry, PlayRelated, PlayRelatedInNewTab,
+    PreviousComment, PreviousPage, PreviousPlaylistEntry, PreviousRelated, PreviousTab,
+    PreviousVideo, Reload, RemovePlaylistEntry, Restart, SeekBack, SpeedDown, SpeedUp, SwitchToMain,
+    ToggleComments, ToggleDanmaku, ToggleDescription, ToggleFullscreen, ToggleInfo, ToggleMute,
+    TogglePanel, TogglePanelNavigation, TogglePlayback, TogglePlaylist, ToggleSubtitles,
+    WriteComment,
 };
 
 impl Render for PlayerWindow {
@@ -40,6 +41,7 @@ impl Render for PlayerWindow {
             )
         };
         let show_info = self.show_info && !is_live && (fullscreen || wide_enough);
+        let show_info_tab = show_info && info.read(cx).tab() == InfoTab::Info;
         let weak = cx.entity().downgrade();
 
         if window.window_title() != title.as_ref() {
@@ -114,6 +116,15 @@ impl Render for PlayerWindow {
                     cx.stop_propagation();
                 }
             }))
+            .capture_key_up(cx.listener(|this, event: &KeyUpEvent, window, cx| {
+                if event.keystroke.key != "u" {
+                    return;
+                }
+                let info = this.tab().info.clone();
+                if info.update(cx, |info, cx| info.finish_like_hold(window, cx)) {
+                    cx.stop_propagation();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -176,6 +187,14 @@ impl Render for PlayerWindow {
             }))
             .on_action(cx.listener(|this, _: &ToggleInfo, _, cx| {
                 this.toggle_panel(InfoTab::Info, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleDescription, _, cx| {
+                let info = this.tab().info.clone();
+                info.update(cx, |info, cx| info.toggle_description(cx));
+            }))
+            .on_action(cx.listener(|this, _: &LikeVideo, window, cx| {
+                let info = this.tab().info.clone();
+                info.update(cx, |info, cx| info.begin_like_press(window, cx));
             }))
             .on_action(cx.listener(|this, _: &TogglePanel, _, cx| {
                 this.toggle_panel_visibility(cx);
@@ -317,6 +336,9 @@ impl Render for PlayerWindow {
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
+                            .when(show_info_tab, |this| {
+                                this.key_context(INFO)
+                            })
                             .child(self.player.clone())
                             .when(loading, |this| {
                                 this.child(overlay(

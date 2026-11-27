@@ -5,6 +5,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::{INFO_WIDTH, InfoPanel, InfoTab};
+use crate::shortcuts::INFO;
 
 impl Render for InfoPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -40,6 +41,7 @@ impl Render for InfoPanel {
             .flex_shrink_0()
             .bg(background)
             .text_color(foreground)
+            .when(self.tab == InfoTab::Info, |this| this.key_context(INFO))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 this.clear_spanning_selection(window, cx);
                 if event.pressed_button == Some(MouseButton::Left)

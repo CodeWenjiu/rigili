@@ -250,6 +250,7 @@ impl PlayerWindow {
                 self.start_active(request.clone(), cx);
             }
             InfoEvent::PlaylistChanged => cx.notify(),
+            InfoEvent::TabChanged => cx.notify(),
             InfoEvent::Reload => self.refresh_info(cx),
         }
     }

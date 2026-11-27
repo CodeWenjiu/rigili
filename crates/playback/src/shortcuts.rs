@@ -3,6 +3,7 @@ use std::rc::Rc;
 use gpui_kit::*;
 
 pub(crate) const PLAYER: &str = "Player";
+pub(crate) const INFO: &str = "Info";
 pub(crate) const RELATED: &str = "RelatedVideos";
 pub(crate) const COMMENTS: &str = "CommentList";
 pub(crate) const PLAYLIST: &str = "Playlist";
@@ -34,6 +35,10 @@ actions!(
         ToggleFullscreen,
         /// 视频信息
         ToggleInfo,
+        /// 展开 / 收起简介
+        ToggleDescription,
+        /// 点赞 / 长按一键三连
+        LikeVideo,
         /// 开关信息栏
         TogglePanel,
         /// 评论
@@ -163,6 +168,16 @@ const COMMANDS: &[Command] = &[
         keys: "x",
         context: PLAYER,
         action: || Box::new(ToggleInfo),
+    },
+    Command {
+        keys: "e",
+        context: INFO,
+        action: || Box::new(ToggleDescription),
+    },
+    Command {
+        keys: "u",
+        context: INFO,
+        action: || Box::new(LikeVideo),
     },
     Command {
         keys: "c",
@@ -360,7 +375,7 @@ mod tests {
 
     use gpui_kit::{KeyBinding, KeyBindingContextPredicate, KeyContext, Keystroke, Modifiers};
 
-    use super::{COMMANDS, COMMENTS, PLAYLIST, PLAYER, RELATED, binding_predicate};
+    use super::{COMMANDS, COMMENTS, INFO, PLAYLIST, PLAYER, RELATED, binding_predicate};
 
     #[test]
     fn commands_parse_and_do_not_conflict() {
@@ -387,6 +402,7 @@ mod tests {
 
         assert!(COMMANDS.iter().all(|command| {
             command.context == PLAYER
+                || command.context == INFO
                 || command.context == RELATED
                 || command.context == COMMENTS
                 || command.context == PLAYLIST
@@ -462,6 +478,23 @@ mod tests {
         };
 
         assert!(depth("a", RELATED) > depth("a", PLAYER));
+    }
+
+    #[test]
+    fn the_info_description_binding_outranks_the_player_binding() {
+        let player = KeyContext::parse(PLAYER).expect("player context");
+        let info = KeyContext::parse(INFO).expect("info context");
+        let stack = [player, info];
+        let depth = |keys: &str, context: &str| {
+            COMMANDS
+                .iter()
+                .find(|command| command.keys == keys && command.context == context)
+                .map(|command| binding_predicate(command.context).depth_of(&stack))
+                .expect("binding")
+                .expect("context depth")
+        };
+
+        assert!(depth("e", INFO) > depth("e", PLAYER));
     }
 
     #[test]

@@ -25,6 +25,7 @@ impl InfoPanel {
             self.show_playlist();
         }
         cx.notify();
+        cx.emit(InfoEvent::TabChanged);
         if tab == InfoTab::Comments && !self.comments_loaded && !self.comments_loading {
             self.load_comments(cx);
         }

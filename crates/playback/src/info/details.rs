@@ -70,7 +70,10 @@ fn triple_pop_scale(delta: f32) -> f32 {
 }
 
 impl InfoPanel {
-    fn begin_like_press(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn begin_like_press(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.like_press.is_some() || self.details.is_none() {
+            return;
+        }
         self.like_press = None;
         if self.like.busy
             || self.triple_busy
@@ -102,6 +105,25 @@ impl InfoPanel {
                 this.triple(window, cx);
             });
         }));
+    }
+
+    pub(crate) fn finish_like_hold(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.like_press.is_none() {
+            return false;
+        }
+        let Some(details) = self.details.clone() else {
+            self.like_press = None;
+            self.like_hold = None;
+            cx.notify();
+            return false;
+        };
+        let like = !self.like.active;
+        self.finish_like_press(details.aid, like, window, cx);
+        true
     }
 
     fn finish_like_press(
@@ -158,7 +180,7 @@ impl InfoPanel {
         cx.emit(InfoEvent::ToggleLike { aid, like });
     }
 
-    fn toggle_description(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_description(&mut self, cx: &mut Context<Self>) {
         self.description_expanded = !self.description_expanded;
         cx.notify();
     }
@@ -1144,6 +1166,7 @@ mod tests {
         TestSupportExt as _, Window, WindowBounds, WindowOptions, div, point, px, size,
     };
     use rigili_bilibili::VideoPage;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     const BVID: &str = "BV1TgWp6MEHJ";
@@ -1171,6 +1194,69 @@ mod tests {
             LikeClick::Triple
         );
         assert_eq!(like_click(Some(&press(true)), now), LikeClick::Ignore);
+    }
+
+    #[gpui_kit::test]
+    fn a_short_keyboard_press_requests_the_opposite_like_state(cx: &mut TestAppContext) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use crate::info::{InfoEvent, InfoPanel, InfoSelections, VideoDetails};
+        use rigili_bilibili::VideoInfo;
+
+        cx.update(gpui_kit::init);
+        cx.update(rigili_core::image_cache::init);
+        let info = VideoInfo {
+            bvid: "BV1".into(),
+            aid: 7,
+            ..Default::default()
+        };
+        let (window, panel) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            size(px(500.), px(500.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    |window, cx| {
+                        let selections = InfoSelections::new(window, cx);
+                        cx.new(|cx| {
+                            let mut panel = InfoPanel::new(selections, cx);
+                            panel.details = Some(Arc::new(VideoDetails::new(info)));
+                            panel
+                        })
+                    },
+                )
+            })
+            .expect("open info panel window");
+
+        let likes = Rc::new(RefCell::new(Vec::new()));
+        let sink = likes.clone();
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&panel, move |_, event: &InfoEvent, _| {
+                if let InfoEvent::ToggleLike { like, .. } = event {
+                    sink.borrow_mut().push(*like);
+                }
+            })
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.like.active = false;
+                panel.like_press = Some(LikePress {
+                    at: Instant::now(),
+                    fired: false,
+                });
+                panel.finish_like_hold(window, cx);
+            });
+        })
+        .expect("finish keyboard press");
+
+        assert_eq!(likes.borrow().as_slice(), &[true]);
     }
 
     #[test]

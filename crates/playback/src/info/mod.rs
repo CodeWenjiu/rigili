@@ -64,6 +64,7 @@ pub(super) enum InfoEvent {
     },
     PlayPlaylistEntry(PlaybackRequest),
     PlaylistChanged,
+    TabChanged,
     Reload,
 }
 
