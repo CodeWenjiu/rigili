@@ -52,7 +52,7 @@ const SPEEDS: [f64; 10] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0];
 const WHEEL_VOLUME_STEP: f32 = 5.0;
 const PRECISE_VOLUME_STEP: f32 = 2.0;
 const HOLD_SPEED: f64 = 4.0;
-const HOLD_TAP_MAX: Duration = Duration::from_millis(250);
+const HOLD_DELAY: Duration = Duration::from_millis(250);
 const SEEK_STEP: f64 = 5.0;
 
 #[derive(Clone, Copy)]
@@ -63,7 +63,7 @@ enum Notice {
 
 struct SpeedHold {
     previous: f64,
-    started: Instant,
+    active: bool,
 }
 
 pub(super) struct PlayerView {
@@ -115,6 +115,7 @@ pub(super) struct PlayerView {
     progress_bounds: Option<Bounds<Pixels>>,
     focus: FocusHandle,
     speed_hold: Option<SpeedHold>,
+    speed_hold_generation: u64,
     pub(super) danmaku_layer: danmaku::DanmakuLayer,
     pub(super) danmaku_input: Entity<gpui_kit::component::input::InputState>,
     pub(super) danmaku_source: Option<danmaku::DanmakuSource>,
@@ -273,6 +274,7 @@ impl PlayerView {
             progress_bounds: None,
             focus,
             speed_hold: None,
+            speed_hold_generation: 0,
             danmaku_layer,
             danmaku_input,
             danmaku_source: None,
@@ -671,25 +673,46 @@ impl PlayerView {
         if self.live || self.status.duration <= 0. || self.speed_hold.is_some() {
             return;
         }
+        let generation = self.speed_hold_generation.wrapping_add(1);
+        self.speed_hold_generation = generation;
         self.speed_hold = Some(SpeedHold {
             previous: self.status.speed,
-            started: Instant::now(),
+            active: false,
         });
-        self.apply_speed(HOLD_SPEED, false, cx);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(HOLD_DELAY).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.speed_hold_generation != generation {
+                    return;
+                }
+                let Some(hold) = this.speed_hold.as_mut() else {
+                    return;
+                };
+                if hold.active {
+                    return;
+                }
+                hold.active = true;
+                this.apply_speed(HOLD_SPEED, false, cx);
+            });
+        })
+        .detach();
     }
 
     pub(super) fn end_speed_hold(&mut self, cx: &mut Context<Self>) {
         let Some(hold) = self.speed_hold.take() else {
             return;
         };
-        self.apply_speed(hold.previous, false, cx);
-        if hold.started.elapsed() < HOLD_TAP_MAX {
+        if hold.active {
+            self.apply_speed(hold.previous, false, cx);
+        } else {
             self.seek_by(SEEK_STEP, cx);
         }
     }
 
     fn cancel_speed_hold(&mut self, cx: &mut Context<Self>) {
-        if let Some(hold) = self.speed_hold.take() {
+        if let Some(hold) = self.speed_hold.take()
+            && hold.active
+        {
             self.apply_speed(hold.previous, false, cx);
         }
     }

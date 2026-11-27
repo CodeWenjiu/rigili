@@ -14,8 +14,6 @@ actions!(
         TogglePlayback,
         /// 后退 5 秒
         SeekBack,
-        /// 前进 5 秒
-        SeekForward,
         /// 从头播放
         Restart,
         /// 上一个视频
@@ -113,11 +111,6 @@ const COMMANDS: &[Command] = &[
         keys: "left",
         context: PLAYER,
         action: || Box::new(SeekBack),
-    },
-    Command {
-        keys: "right",
-        context: PLAYER,
-        action: || Box::new(SeekForward),
     },
     Command {
         keys: "0",
@@ -522,6 +515,13 @@ mod tests {
             rows.iter()
                 .all(|(keys, label)| !keys.is_empty() && !label.is_empty())
         );
+    }
+
+    #[test]
+    fn right_arrow_stays_with_the_video_surface() {
+        assert!(!COMMANDS
+            .iter()
+            .any(|command| command.keys == "right" && command.context == PLAYER));
     }
 
     #[gpui_kit::test]
