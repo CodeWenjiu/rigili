@@ -575,6 +575,30 @@ impl InfoPanel {
         rigili_core::comment_picture::open(pictures, 0, window, cx);
     }
 
+    pub(crate) fn toggle_selected_comment_like(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(aid) = self.aid() else {
+            return;
+        };
+        if !client::get(cx).is_ok_and(|client| client.has_session()) {
+            return;
+        }
+        let Some(comment) = selected_comment(
+            self.thread.as_ref(),
+            self.thread_selection,
+            &self.comments,
+            self.comments_selection,
+        ) else {
+            return;
+        };
+        let rpid = comment.rpid;
+        let like = !comment.liked();
+        self.toggle_comment_like(rpid, aid, like, window, cx);
+    }
+
     fn clamp_comments_selection(&mut self) {
         self.comments_selection = clamp_selection(self.comments_selection, self.comments.len());
     }
@@ -655,22 +679,31 @@ impl InfoPanel {
     }
 }
 
+fn selected_comment<'a>(
+    thread: Option<&'a CommentThread>,
+    thread_selection: Option<usize>,
+    comments: &'a [Comment],
+    comments_selection: Option<usize>,
+) -> Option<&'a Comment> {
+    if let Some(thread) = thread {
+        let index = thread_selection?;
+        if index == 0 {
+            Some(&thread.root)
+        } else {
+            thread.replies.get(index - 1)
+        }
+    } else {
+        comments.get(comments_selection?)
+    }
+}
+
 fn selected_comment_pictures<'a>(
     thread: Option<&'a CommentThread>,
     thread_selection: Option<usize>,
     comments: &'a [Comment],
     comments_selection: Option<usize>,
 ) -> Option<&'a [CommentPicture]> {
-    let comment = if let Some(thread) = thread {
-        let index = thread_selection?;
-        if index == 0 {
-            &thread.root
-        } else {
-            thread.replies.get(index - 1)?
-        }
-    } else {
-        comments.get(comments_selection?)?
-    };
+    let comment = selected_comment(thread, thread_selection, comments, comments_selection)?;
     (!comment.content.pictures.is_empty()).then_some(comment.content.pictures.as_slice())
 }
 
@@ -721,7 +754,7 @@ fn drain_back_pages(pages: &mut VecDeque<usize>) -> (u32, usize) {
 mod tests {
     use super::list::has_hidden_replies;
     use super::{
-        COMMENT_RETAIN_PAGES, CommentThread, drain_back_pages, drain_front_pages,
+        COMMENT_RETAIN_PAGES, CommentThread, drain_back_pages, drain_front_pages, selected_comment,
         selected_comment_pictures,
     };
     use crate::info::{InfoPanel, InfoSelections, InfoTab, LIST_PADDING};
@@ -749,6 +782,35 @@ mod tests {
             rpid,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn finds_the_selected_comment() {
+        let list = [plain(1), plain(2)];
+        assert_eq!(
+            selected_comment(None, None, &list, Some(1)).map(|comment| comment.rpid),
+            Some(2)
+        );
+        assert!(selected_comment(None, None, &list, None).is_none());
+
+        let thread = CommentThread {
+            root: plain(1),
+            replies: vec![plain(2), plain(3)],
+            page: 1,
+            total: 2,
+            loading: false,
+            error: None,
+        };
+        assert_eq!(
+            selected_comment(Some(&thread), Some(0), &list, None).map(|comment| comment.rpid),
+            Some(1)
+        );
+        assert_eq!(
+            selected_comment(Some(&thread), Some(2), &list, None).map(|comment| comment.rpid),
+            Some(3)
+        );
+        assert!(selected_comment(Some(&thread), Some(3), &list, None).is_none());
+        assert!(selected_comment(Some(&thread), None, &list, Some(1)).is_none());
     }
 
     #[test]

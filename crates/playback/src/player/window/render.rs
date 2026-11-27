@@ -10,14 +10,14 @@ use rigili_core::FocusMain;
 use super::{INFO_MIN_WINDOW, PlayerWindow};
 use crate::info::InfoTab;
 use crate::shortcuts::{
-    AddToPlaylist, BackComments, CloseCommentThread, CloseTab, ExpandReplies, INFO, NextComment,
-    NextPage, NextPlaylistEntry, NextRelated, NextTab, NextVideo, OpenCommentImage,
-    OpenRelatedAuthor, OpenVideoAuthor, PlayPlaylistEntry, PlayRelated, PlayRelatedInNewTab,
-    PreviousComment, PreviousPage, PreviousPlaylistEntry, PreviousRelated, PreviousTab,
-    PreviousVideo, Reload, RemovePlaylistEntry, Restart, SeekBack, SpeedDown, SpeedUp, SwitchToMain,
-    ToggleComments, ToggleDanmaku, ToggleDescription, ToggleFullscreen, ToggleInfo, ToggleMute,
-    TogglePanel, TogglePanelNavigation, TogglePlayback, TogglePlaylist, ToggleSubtitles,
-    WriteComment,
+    AddToPlaylist, BackComments, CloseCommentThread, CloseTab, ExpandReplies, INFO, LikeComment,
+    LikeVideo, NextComment, NextPage, NextPlaylistEntry, NextRelated, NextTab, NextVideo,
+    OpenCommentImage, OpenRelatedAuthor, OpenVideoAuthor, PlayPlaylistEntry, PlayRelated,
+    PlayRelatedInNewTab, PreviousComment, PreviousPage, PreviousPlaylistEntry, PreviousRelated,
+    PreviousTab, PreviousVideo, Reload, RemovePlaylistEntry, Restart, SeekBack, SpeedDown, SpeedUp,
+    SwitchToMain, ToggleComments, ToggleDanmaku, ToggleDescription, ToggleFullscreen, ToggleInfo,
+    ToggleMute, TogglePanel, TogglePanelNavigation, TogglePlayback, TogglePlaylist,
+    ToggleSubtitles, WriteComment,
 };
 
 impl Render for PlayerWindow {
@@ -243,6 +243,9 @@ impl Render for PlayerWindow {
             }))
             .on_action(cx.listener(|this, _: &ExpandReplies, window, cx| {
                 this.expand_comment(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &LikeComment, window, cx| {
+                this.like_comment(window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenCommentImage, window, cx| {
                 let info = this.tab().info.clone();

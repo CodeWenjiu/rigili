@@ -648,6 +648,13 @@ impl PlayerWindow {
         info.update(cx, |info, cx| info.open_selected_thread(window, cx));
     }
 
+    fn like_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let info = self.tab().info.clone();
+        info.update(cx, |info, cx| {
+            info.toggle_selected_comment_like(window, cx)
+        });
+    }
+
     fn back_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let info = self.tab().info.clone();
         if !info.update(cx, |info, cx| info.back_in_comments(window, cx)) {

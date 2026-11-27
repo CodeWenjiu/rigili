@@ -85,6 +85,8 @@ actions!(
         NextComment,
         /// 展开回复
         ExpandReplies,
+        /// 点赞评论
+        LikeComment,
         /// 打开评论图片
         OpenCommentImage,
         /// 返回评论列表
@@ -295,6 +297,11 @@ const COMMANDS: &[Command] = &[
         action: || Box::new(ExpandReplies),
     },
     Command {
+        keys: "u",
+        context: COMMENTS,
+        action: || Box::new(LikeComment),
+    },
+    Command {
         keys: "o",
         context: COMMENTS,
         action: || Box::new(OpenCommentImage),
@@ -410,6 +417,15 @@ mod tests {
     }
 
     #[test]
+    fn like_comment_is_bound_to_u_in_the_comment_list() {
+        let command = COMMANDS
+            .iter()
+            .find(|command| command.context == COMMENTS && command.keys == "u")
+            .expect("u is bound to the comment list");
+        assert_eq!((command.action)().name(), "player::LikeComment");
+    }
+
+    #[test]
     fn comment_commands_only_apply_while_the_comment_list_is_focused() {
         let player = KeyContext::parse(PLAYER).expect("player context");
         let comments = KeyContext::parse(COMMENTS).expect("comments context");
@@ -417,7 +433,7 @@ mod tests {
             .iter()
             .filter(|command| command.context == COMMENTS)
             .collect::<Vec<_>>();
-        assert_eq!(comment_commands.len(), 5);
+        assert_eq!(comment_commands.len(), 6);
 
         for command in comment_commands {
             let predicate = binding_predicate(command.context);
