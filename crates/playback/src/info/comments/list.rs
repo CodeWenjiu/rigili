@@ -23,6 +23,7 @@ impl InfoPanel {
         if self.thread.is_some() {
             return self.render_thread_tab(window, cx);
         }
+        self.list_viewport = self.comments_list.viewport_bounds();
         self.maybe_load_earlier_comments(window, cx);
         let composer = self.render_composer(window, cx);
         let comments_active = self.comments_focus.focused(window);
@@ -68,7 +69,7 @@ impl InfoPanel {
         };
         let selected = self.comments_selection == Some(index);
         let active = self.comments_focus.focused(window);
-        div()
+        let row = div()
             .relative()
             .w_full()
             .pb_4()
@@ -83,7 +84,8 @@ impl InfoPanel {
             ))
             .when(selected, |this| {
                 this.child(selection_outline(primary, radius, active))
-            })
+            });
+        self.reveal_on_prepaint(row, index, selected, cx)
             .into_any_element()
     }
 

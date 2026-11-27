@@ -175,6 +175,7 @@ impl InfoPanel {
     }
 
     pub(super) fn render_thread_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.list_viewport = self.thread_list.viewport_bounds();
         let composer = self.render_composer(window, cx);
         let header = self.render_thread_header(cx);
         let comments_active = self.comments_focus.focused(window);
@@ -247,7 +248,7 @@ impl InfoPanel {
         };
         if index == 0 {
             let border = cx.theme().border;
-            return div()
+            let row = div()
                 .relative()
                 .w_full()
                 .pb_4()
@@ -262,11 +263,13 @@ impl InfoPanel {
                 ))
                 .when(selected, |this| {
                     this.child(selection_outline(primary, radius, active))
-                })
+                });
+            return self
+                .reveal_on_prepaint(row, index, selected, cx)
                 .into_any_element();
         }
         if let Some(reply) = thread.replies.get(index - 1) {
-            return div()
+            let row = div()
                 .relative()
                 .w_full()
                 .pb_2()
@@ -279,7 +282,9 @@ impl InfoPanel {
                 ))
                 .when(selected, |this| {
                     this.child(selection_outline(primary, radius, active))
-                })
+                });
+            return self
+                .reveal_on_prepaint(row, index, selected, cx)
                 .into_any_element();
         }
         self.render_thread_tail(window, cx)

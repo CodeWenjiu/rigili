@@ -2,6 +2,7 @@ rigili_macro::mod_prv!(composer, list, thread);
 
 use std::collections::VecDeque;
 
+use gpui_kit::base::ElementExt;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -10,13 +11,13 @@ use rigili_bilibili::api::comment::CommentSort;
 use rigili_bilibili::{Comment, CommentPicture};
 use rigili_core::client;
 use rigili_core::runtime::spawn_api;
-use rigili_core::scroll::RevealItem;
+use rigili_core::scroll::{list_item_is_visible, reveal_list_item};
 use rigili_core::toast;
 use rigili_core::{api_error_message, api_task_error_message};
 
 pub(super) use self::thread::CommentThread;
 use super::nav::{clamp_selection, stepped_selection};
-use super::{InfoPanel, InfoTab};
+use super::{InfoPanel, InfoTab, LIST_PADDING};
 
 const COMMENT_RETAIN_PAGES: usize = 12;
 const PREVIEW_REPLIES: usize = 2;
@@ -39,6 +40,7 @@ impl InfoPanel {
     pub(super) fn reset_comments(&mut self) {
         self.comments.clear();
         self.comments_selection = None;
+        self.pending_reveal = None;
         self.comments_loading = false;
         self.comments_loaded = false;
         self.comments_more = false;
@@ -130,6 +132,7 @@ impl InfoPanel {
         self.comments_more_error = None;
         self.comments.clear();
         self.comments_selection = None;
+        self.pending_reveal = None;
         self.comments_more = false;
         self.comments_pages.clear();
         self.comments_first_page = 1;
@@ -382,6 +385,7 @@ impl InfoPanel {
         self.reply_target = target;
         self.composer_error = None;
         self.emote_open = false;
+        self.pending_reveal = None;
         self.thread = Some(CommentThread::new(root));
         self.thread_selection = Some(0);
         self.thread_list.reset(2);
@@ -419,6 +423,7 @@ impl InfoPanel {
         self.thread_selection = None;
         self.reply_target = None;
         self.composer_error = None;
+        self.pending_reveal = None;
         self.close_emote_picker();
         self.thread_list.reset(1);
         if let Some(draft) = &self.draft {
@@ -445,13 +450,14 @@ impl InfoPanel {
         if self.tab != InfoTab::Comments || self.comments.is_empty() {
             return;
         }
+        self.pending_reveal = None;
         let visible = self.comments_list.logical_scroll_top().item_ix;
         self.comments_selection = clamp_selection(
             self.comments_selection.or(Some(visible)),
             self.comments.len(),
         );
         if let Some(index) = self.comments_selection {
-            self.comments_list.reveal_item(index);
+            reveal_list_item(&self.comments_list, index, LIST_PADDING);
         }
         self.comments_focus.request_focus();
         cx.notify();
@@ -468,7 +474,8 @@ impl InfoPanel {
         }
         self.comments_selection = next;
         if let Some(index) = next {
-            self.comments_list.reveal_item(index);
+            let list = self.comments_list.clone();
+            self.reveal_comment_row(&list, index, delta > 0);
         }
         cx.notify();
     }
@@ -484,9 +491,62 @@ impl InfoPanel {
         }
         self.thread_selection = next;
         if let Some(index) = next {
-            self.thread_list.reveal_item(index);
+            let list = self.thread_list.clone();
+            self.reveal_comment_row(&list, index, delta > 0);
         }
         cx.notify();
+    }
+
+    /// A downward step may land on a row the list has not measured, or one it
+    /// measured before its content settled. Scrolling lands it below the
+    /// viewport for this frame; the row then asks the list to reveal it once
+    /// its height is exact, which keeps its bottom and replies in view.
+    fn reveal_comment_row(&mut self, list: &ListState, index: usize, downward: bool) {
+        self.pending_reveal = None;
+        if !downward {
+            reveal_list_item(list, index, LIST_PADDING);
+            return;
+        }
+        if list_item_is_visible(list, index, LIST_PADDING) == Some(true) {
+            return;
+        }
+        self.pending_reveal = Some(index);
+        reveal_list_item(list, index, LIST_PADDING);
+    }
+
+    fn reveal_on_prepaint(
+        &self,
+        row: Div,
+        index: usize,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        if !selected || self.pending_reveal != Some(index) {
+            return row;
+        }
+        let viewport_top = self.list_viewport.top();
+        let panel = cx.entity().downgrade();
+        row.on_prepaint(move |bounds, window, cx| {
+            let reveal = panel
+                .update(cx, |panel, _| {
+                    if panel.pending_reveal == Some(index) {
+                        panel.pending_reveal = None;
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if reveal {
+                // A row taller than the viewport can be revealed by its
+                // bottom alone; keeping its clipped top out of the request
+                // stops the list from scrolling back up to show it.
+                window.request_autoscroll(Bounds::from_corners(
+                    point(bounds.left(), bounds.top().max(viewport_top)),
+                    point(bounds.right(), bounds.bottom()),
+                ));
+            }
+        })
     }
 
     pub(crate) fn open_selected_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -664,13 +724,14 @@ mod tests {
         COMMENT_RETAIN_PAGES, CommentThread, drain_back_pages, drain_front_pages,
         selected_comment_pictures,
     };
-    use crate::info::{InfoPanel, InfoSelections, InfoTab};
+    use crate::info::{InfoPanel, InfoSelections, InfoTab, LIST_PADDING};
     use gpui_kit::TestSupportExt as _;
     use gpui_kit::base::v_flex;
     use gpui_kit::prelude::*;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{
-        Bounds, Entity, TestAppContext, Window, WindowBounds, WindowOptions, div, px, size,
+        Bounds, Entity, ListState, Pixels, TestAppContext, Window, WindowBounds, WindowOptions, div,
+        point, px, size,
     };
     use rigili_bilibili::{Comment, CommentPicture, EmoteItem, EmotePackage, EmotePanel};
     use std::collections::VecDeque;
@@ -1218,6 +1279,238 @@ mod tests {
         }
     }
 
+    #[gpui_kit::test]
+    fn stepping_through_tall_comments_keeps_their_bottom_visible(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(rigili_core::image_cache::init);
+        cx.update(rigili_core::client::init);
+        let (window, panel) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(500.), px(750.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    let selections = InfoSelections::new(window, cx);
+                    cx.new(|cx| InfoPanel::new(selections, cx))
+                },
+            )
+            .expect("open info panel window")
+        });
+
+        panel.update(cx, |panel, cx| {
+            panel.details = Some(std::sync::Arc::new(crate::info::VideoDetails::new(
+                Default::default(),
+            )));
+            panel.tab = InfoTab::Comments;
+            panel.comments = (1..=12u64)
+                .map(|rpid| {
+                    let mut comment = long_comment(rpid);
+                    comment.replies = Some(vec![plain(rpid * 100)]);
+                    comment.rcount = 1;
+                    comment
+                })
+                .collect();
+            panel.comments_list.reset(13);
+            panel.comments_loaded = true;
+            panel.comments_selection = Some(0);
+            cx.notify();
+        });
+        draw(cx, window);
+
+        for step in 1..8 {
+            panel.update(cx, |panel, cx| panel.step_comment_selection(1, cx));
+            draw(cx, window);
+            panel.read_with(cx, |panel, _| {
+                let index = panel.comments_selection.expect("a comment is selected");
+                assert_row_bottom_visible(&panel.comments_list, index, &format!("step {step}"));
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn stepping_through_tall_thread_replies_keeps_their_bottom_visible(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.update(rigili_core::image_cache::init);
+        cx.update(rigili_core::client::init);
+        let (window, panel) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(500.), px(750.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    let selections = InfoSelections::new(window, cx);
+                    cx.new(|cx| InfoPanel::new(selections, cx))
+                },
+            )
+            .expect("open info panel window")
+        });
+
+        panel.update(cx, |panel, cx| {
+            panel.details = Some(std::sync::Arc::new(crate::info::VideoDetails::new(
+                Default::default(),
+            )));
+            panel.tab = InfoTab::Comments;
+            panel.thread = Some(CommentThread {
+                root: long_comment(1),
+                replies: (2..=4u64).map(long_comment).collect(),
+                page: 1,
+                total: 3,
+                loading: false,
+                error: None,
+            });
+            panel.thread_selection = Some(0);
+            panel.thread_list.reset(5);
+            cx.notify();
+        });
+        draw(cx, window);
+
+        for step in 1..4 {
+            panel.update(cx, |panel, cx| panel.step_comment_selection(1, cx));
+            draw(cx, window);
+            panel.read_with(cx, |panel, _| {
+                let index = panel.thread_selection.expect("a thread row is selected");
+                assert_row_bottom_visible(&panel.thread_list, index, &format!("step {step}"));
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn stepping_to_a_comment_remeasured_taller_keeps_its_bottom_visible(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.update(rigili_core::image_cache::init);
+        cx.update(rigili_core::client::init);
+        let (window, panel) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(500.), px(750.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    let selections = InfoSelections::new(window, cx);
+                    cx.new(|cx| InfoPanel::new(selections, cx))
+                },
+            )
+            .expect("open info panel window")
+        });
+
+        panel.update(cx, |panel, cx| {
+            panel.details = Some(std::sync::Arc::new(crate::info::VideoDetails::new(
+                Default::default(),
+            )));
+            panel.tab = InfoTab::Comments;
+            panel.comments = (1..=40u64)
+                .map(|rpid| {
+                    let mut comment = plain(rpid);
+                    comment.content.message = "第 1 行\n第 2 行".into();
+                    comment
+                })
+                .collect();
+            panel.comments_list.reset(41);
+            panel.comments_loaded = true;
+            panel.comments_selection = Some(0);
+            cx.notify();
+        });
+        draw(cx, window);
+
+        panel.update(cx, |panel, _| {
+            panel.comments[5].content.message = (0..48)
+                .map(|line| format!("第 {line} 行评论内容"))
+                .collect::<Vec<_>>()
+                .join("\n");
+        });
+
+        for _ in 0..5 {
+            step_and_check(cx, window, &panel, 1);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn stepping_to_a_picture_comment_keeps_its_bottom_border_visible(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.update(rigili_core::image_cache::init);
+        cx.update(rigili_core::client::init);
+        let (window, panel) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(500.), px(750.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    let selections = InfoSelections::new(window, cx);
+                    cx.new(|cx| InfoPanel::new(selections, cx))
+                },
+            )
+            .expect("open info panel window")
+        });
+
+        panel.update(cx, |panel, cx| {
+            panel.details = Some(std::sync::Arc::new(crate::info::VideoDetails::new(
+                Default::default(),
+            )));
+            panel.tab = InfoTab::Comments;
+            panel.comments = (1..=20u64)
+                .map(|rpid| {
+                    let mut comment = plain(rpid);
+                    if rpid == 3 {
+                        comment.content.message = "看图".into();
+                        comment.content.pictures = vec![CommentPicture {
+                            img_src: "//i0.hdslb.com/bfs/new_dyn/picture.png".into(),
+                            img_width: 800,
+                            img_height: 1200,
+                        }];
+                        comment.replies = Some(vec![plain(31), plain(32)]);
+                        comment.rcount = 2;
+                    } else {
+                        comment.content.message = "第 1 行\n第 2 行".into();
+                    }
+                    comment
+                })
+                .collect();
+            panel.comments_list.reset(21);
+            panel.comments_loaded = true;
+            panel.comments_selection = Some(0);
+            cx.notify();
+        });
+        draw(cx, window);
+
+        for _ in 0..3 {
+            step_and_check(cx, window, &panel, 1);
+        }
+    }
+
+    fn long_comment(rpid: u64) -> Comment {
+        let mut comment = plain(rpid);
+        comment.content.message = (0..48)
+            .map(|line| format!("第 {line} 行评论内容"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        comment
+    }
+
     fn tall_comment(rpid: u64) -> Comment {
         let mut comment = plain(rpid);
         comment.content.message = (0..24)
@@ -1237,9 +1530,10 @@ mod tests {
             let target = panel.comments_selection.map_or(0, |index| {
                 (index as isize + delta).clamp(0, panel.comments.len() as isize - 1) as usize
             });
-            let visible = panel.comments_list.bounds_for_item(target).map(|bounds| {
-                let viewport = panel.comments_list.viewport_bounds();
-                bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom()
+            let viewport = panel.comments_list.viewport_bounds();
+            let visible = painted_row(&panel.comments_list, target).map(|row| {
+                row.top() >= viewport.top() + LIST_PADDING.top
+                    && row.bottom() <= viewport.bottom() - LIST_PADDING.bottom
             });
             (panel.comments_list.logical_scroll_top(), visible)
         });
@@ -1256,17 +1550,36 @@ mod tests {
                 );
             }
             let index = panel.comments_selection.expect("a comment is selected");
-            let bounds = panel
-                .comments_list
-                .bounds_for_item(index)
+            let bounds = painted_row(&panel.comments_list, index)
                 .expect("the selected comment must be rendered");
             let viewport = panel.comments_list.viewport_bounds();
+            let fits =
+                bounds.size.height <= viewport.size.height - LIST_PADDING.top - LIST_PADDING.bottom;
             assert!(
-                bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom(),
+                bounds.bottom() <= viewport.bottom() - LIST_PADDING.bottom + px(1.)
+                    && (!fits || bounds.top() >= viewport.top() + LIST_PADDING.top),
                 "selected {index} at {bounds:?} in {viewport:?} with scroll {:?}",
                 panel.comments_list.logical_scroll_top()
             );
         });
+    }
+
+    fn painted_row(list: &ListState, index: usize) -> Option<Bounds<Pixels>> {
+        let row = list.bounds_for_item(index)?;
+        Some(Bounds::new(
+            row.origin + point(px(0.), LIST_PADDING.top),
+            row.size,
+        ))
+    }
+
+    fn assert_row_bottom_visible(list: &ListState, index: usize, what: &str) {
+        let bounds = painted_row(list, index).expect("the selected row must be rendered");
+        let viewport = list.viewport_bounds();
+        assert!(
+            bounds.bottom() <= viewport.bottom() - LIST_PADDING.bottom + px(1.),
+            "{what} selected {index} at {bounds:?} in {viewport:?} with scroll {:?}",
+            list.logical_scroll_top()
+        );
     }
 
     fn draw(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle) {

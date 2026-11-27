@@ -42,6 +42,16 @@ const NESTED_COMMENT_AVATAR: Pixels = px(20.);
 const COMMENT_MAX_LEN: usize = 1000;
 const COMMENT_LIST_OVERDRAW: Pixels = px(480.);
 
+/// The padding of the comment, reply, and playlist lists. `ListState` draws its
+/// rows below the top padding but reports their bounds from the list's own top
+/// edge, so scrolling to a row needs the padding as well.
+pub(super) const LIST_PADDING: Edges<Pixels> = Edges {
+    top: px(16.),
+    right: px(16.),
+    bottom: px(24.),
+    left: px(16.),
+};
+
 pub(super) enum InfoEvent {
     SelectPage(u64),
     PlayRelated {
@@ -162,6 +172,8 @@ pub(super) struct InfoPanel {
     comments_selection: Option<usize>,
     comments_focus: FocusNav,
     comments_list: ListState,
+    pending_reveal: Option<usize>,
+    list_viewport: Bounds<Pixels>,
     thread: Option<CommentThread>,
     thread_selection: Option<usize>,
     thread_list: ListState,
@@ -294,6 +306,8 @@ impl InfoPanel {
             comments_selection: None,
             comments_focus: FocusNav::new(cx),
             comments_list: ListState::new(1, ListAlignment::Top, COMMENT_LIST_OVERDRAW),
+            pending_reveal: None,
+            list_viewport: Bounds::default(),
             thread: None,
             thread_selection: None,
             thread_list: ListState::new(1, ListAlignment::Top, COMMENT_LIST_OVERDRAW),

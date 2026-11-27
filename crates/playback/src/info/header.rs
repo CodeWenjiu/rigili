@@ -21,6 +21,7 @@ impl InfoPanel {
             return;
         }
         self.tab = tab;
+        self.pending_reveal = None;
         if tab == InfoTab::Playlist {
             self.show_playlist();
         }

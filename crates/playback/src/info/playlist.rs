@@ -6,11 +6,11 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rigili_bilibili::RecommendVideo;
 use rigili_core::format_duration;
-use rigili_core::scroll::RevealItem;
+use rigili_core::scroll::reveal_list_item;
 use rigili_core::video::video_title;
 
 use super::nav::{FocusNav, clamp_selection, stepped_selection};
-use super::{InfoEvent, InfoPanel, InfoTab};
+use super::{InfoEvent, InfoPanel, InfoTab, LIST_PADDING};
 use crate::request::{PlaybackRequest, PlaybackSource};
 use crate::shortcuts::PLAYLIST;
 
@@ -379,7 +379,7 @@ impl InfoPanel {
         if self.tab == InfoTab::Playlist {
             let current = self.playlist_view.playlist.current_index();
             self.playlist_view.selection = Some(current);
-            self.playlist_view.list.reveal_item(current);
+            reveal_list_item(&self.playlist_view.list, current, LIST_PADDING);
         }
         cx.emit(InfoEvent::PlaylistChanged);
         cx.notify();
@@ -447,7 +447,7 @@ impl InfoPanel {
         }
         let current = self.playlist_view.playlist.current_index();
         self.playlist_view.selection = Some(current);
-        self.playlist_view.list.reveal_item(current);
+        reveal_list_item(&self.playlist_view.list, current, LIST_PADDING);
         self.playlist_view.focus.request_focus();
         cx.notify();
     }
@@ -455,7 +455,7 @@ impl InfoPanel {
     pub(super) fn show_playlist(&mut self) {
         let current = self.playlist_view.playlist.current_index();
         self.playlist_view.selection = Some(current);
-        self.playlist_view.list.reveal_item(current);
+        reveal_list_item(&self.playlist_view.list, current, LIST_PADDING);
     }
 
     pub(crate) fn step_playlist_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -469,7 +469,7 @@ impl InfoPanel {
         }
         self.playlist_view.selection = next;
         if let Some(index) = next {
-            self.playlist_view.list.reveal_item(index);
+            reveal_list_item(&self.playlist_view.list, index, LIST_PADDING);
         }
         cx.notify();
     }
