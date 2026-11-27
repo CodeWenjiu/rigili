@@ -1,4 +1,7 @@
-use std::path::Path;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use gpui_kit::*;
 use rigili_bilibili::store;
@@ -12,6 +15,7 @@ const DEFAULT_AREA_RATIO: f32 = 0.72;
 const DEFAULT_SUBTITLE_X: f32 = 0.5;
 const DEFAULT_SUBTITLE_Y: f32 = 0.8;
 pub(crate) const DEFAULT_VOLUME: f64 = 100.0;
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -84,6 +88,10 @@ pub(crate) struct PlaybackSettings {
     pub(crate) preferred_audio: AudioKind,
     #[serde(skip)]
     dirty: bool,
+    #[serde(skip)]
+    save_generation: u64,
+    #[serde(skip)]
+    dir: Option<PathBuf>,
 }
 
 impl Default for PlaybackSettings {
@@ -95,6 +103,8 @@ impl Default for PlaybackSettings {
             preferred_quality: None,
             preferred_audio: AudioKind::Regular,
             dirty: false,
+            save_generation: 0,
+            dir: None,
         }
     }
 }
@@ -125,11 +135,36 @@ pub(crate) fn update(cx: &mut App, update: impl FnOnce(&mut PlaybackSettings)) {
     if !cx.has_global::<PlaybackSettings>() {
         return;
     }
-    cx.update_global::<PlaybackSettings, _>(|settings, _| {
+    let generation = cx.update_global::<PlaybackSettings, _>(|settings, _| {
         update(settings);
         settings.normalize();
         settings.dirty = true;
+        settings.save_generation = settings.save_generation.wrapping_add(1);
+        settings.save_generation
     });
+    schedule_save(cx, generation);
+}
+
+fn schedule_save(cx: &mut App, generation: u64) {
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(SAVE_DEBOUNCE).await;
+        cx.update(|cx| {
+            let pending = cx
+                .try_global::<PlaybackSettings>()
+                .is_some_and(|settings| settings.dirty && settings.save_generation == generation);
+            if !pending {
+                return;
+            }
+            let saved = cx.global::<PlaybackSettings>().save();
+            match saved {
+                Ok(()) => cx.update_global::<PlaybackSettings, _>(|settings, _| {
+                    settings.dirty = false;
+                }),
+                Err(error) => eprintln!("failed to save playback settings: {error}"),
+            }
+        });
+    })
+    .detach();
 }
 
 fn load() -> PlaybackSettings {
@@ -153,18 +188,22 @@ impl PlaybackSettings {
     fn load_from(dir: &Path) -> Self {
         match store::load_json::<Self>(dir, FILE_NAME) {
             Ok(Some(mut settings)) => {
+                settings.dir = Some(dir.to_owned());
                 settings.normalize();
                 settings
             }
-            _ => Self::default(),
+            _ => Self {
+                dir: Some(dir.to_owned()),
+                ..Self::default()
+            },
         }
     }
 
     fn save(&self) -> Result<(), store::Error> {
-        let Some(dir) = store::data_dir() else {
-            return Ok(());
-        };
-        self.save_to(&dir)
+        match &self.dir {
+            Some(dir) => self.save_to(dir),
+            None => Ok(()),
+        }
     }
 
     fn save_to(&self, dir: &Path) -> Result<(), store::Error> {
@@ -178,9 +217,13 @@ fn finite_or(value: f32, fallback: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{fs, time::Duration};
 
-    use super::{DanmakuSettings, PlaybackSettings, SubtitleSettings};
+    use gpui_kit::TestAppContext;
+
+    use super::{
+        DanmakuSettings, FILE_NAME, PlaybackSettings, SAVE_DEBOUNCE, SubtitleSettings, update,
+    };
     use crate::request::AudioKind;
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -213,6 +256,8 @@ mod tests {
             preferred_quality: Some(80),
             preferred_audio: AudioKind::Dolby,
             dirty: false,
+            save_generation: 0,
+            dir: Some(dir.clone()),
         };
         settings.save_to(&dir).expect("save");
 
@@ -260,7 +305,13 @@ mod tests {
         fs::write(dir.join(super::FILE_NAME), r#"{"volume":42.0,"mute":true}"#).expect("write");
 
         let loaded = PlaybackSettings::load_from(&dir);
-        assert_eq!(loaded, PlaybackSettings::default());
+        assert_eq!(
+            loaded,
+            PlaybackSettings {
+                dir: Some(dir.clone()),
+                ..PlaybackSettings::default()
+            }
+        );
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -270,8 +321,36 @@ mod tests {
         fs::write(dir.join(super::FILE_NAME), "{not json").expect("write");
         assert_eq!(
             PlaybackSettings::load_from(&dir),
-            PlaybackSettings::default()
+            PlaybackSettings {
+                dir: Some(dir.clone()),
+                ..PlaybackSettings::default()
+            }
         );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui_kit::test]
+    fn saves_once_after_changes_settle(cx: &mut TestAppContext) {
+        let dir = temp_dir("debounce");
+        cx.update(|cx| {
+            cx.set_global(PlaybackSettings {
+                dir: Some(dir.clone()),
+                ..PlaybackSettings::default()
+            });
+            update(cx, |settings| settings.speed = 2.0);
+            update(cx, |settings| settings.preferred_quality = Some(80));
+        });
+
+        assert!(!dir.join(FILE_NAME).exists(), "nothing before the delay");
+
+        cx.background_executor
+            .advance_clock(SAVE_DEBOUNCE + Duration::from_millis(1));
+        cx.run_until_parked();
+
+        let loaded = PlaybackSettings::load_from(&dir);
+        assert_eq!(loaded.speed, 2.0);
+        assert_eq!(loaded.preferred_quality, Some(80));
+        cx.update(|cx| assert!(!cx.global::<PlaybackSettings>().dirty));
         fs::remove_dir_all(&dir).ok();
     }
 }

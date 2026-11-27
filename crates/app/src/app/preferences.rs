@@ -1,6 +1,7 @@
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
+    time::Duration,
 };
 
 use gpui_kit::*;
@@ -12,6 +13,7 @@ use crate::pages::account::mine::MineTab;
 const FILE_NAME: &str = "preferences.json";
 const LEGACY_HISTORY_FILE: &str = "search_history.txt";
 const HISTORY_LIMIT: usize = 20;
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -20,6 +22,10 @@ struct Preferences {
     search_history: Vec<String>,
     #[serde(skip)]
     dirty: bool,
+    #[serde(skip)]
+    save_generation: u64,
+    #[serde(skip)]
+    dir: Option<PathBuf>,
 }
 
 impl Global for Preferences {}
@@ -45,10 +51,11 @@ pub(crate) fn mine_tab(cx: &App) -> MineTab {
 
 pub(crate) fn set_mine_tab(cx: &mut App, tab: MineTab) {
     update(cx, |preferences| {
-        if preferences.mine_tab != tab {
-            preferences.mine_tab = tab;
-            preferences.dirty = true;
+        if preferences.mine_tab == tab {
+            return false;
         }
+        preferences.mine_tab = tab;
+        true
     });
 }
 
@@ -59,34 +66,62 @@ pub(crate) fn search_history(cx: &App) -> &[String] {
 }
 
 pub(crate) fn record_search(cx: &mut App, keyword: &str) {
-    update(cx, |preferences| {
-        if preferences.insert_search(keyword) {
-            preferences.dirty = true;
-        }
-    });
+    update(cx, |preferences| preferences.insert_search(keyword));
 }
 
 pub(crate) fn clear_search_history(cx: &mut App) {
     update(cx, |preferences| {
-        if !preferences.search_history.is_empty() {
-            preferences.search_history.clear();
-            preferences.dirty = true;
+        if preferences.search_history.is_empty() {
+            return false;
         }
+        preferences.search_history.clear();
+        true
     });
 }
 
 pub(crate) fn remove_search(cx: &mut App, keyword: &str) {
-    update(cx, |preferences| {
-        if preferences.remove_search(keyword) {
-            preferences.dirty = true;
-        }
-    });
+    update(cx, |preferences| preferences.remove_search(keyword));
 }
 
-fn update(cx: &mut App, apply: impl FnOnce(&mut Preferences)) {
-    if cx.has_global::<Preferences>() {
-        cx.update_global::<Preferences, _>(|preferences, _| apply(preferences));
+fn update(cx: &mut App, apply: impl FnOnce(&mut Preferences) -> bool) {
+    if !cx.has_global::<Preferences>() {
+        return;
     }
+    let generation = cx.update_global::<Preferences, _>(|preferences, _| {
+        if !apply(preferences) {
+            return None;
+        }
+        preferences.dirty = true;
+        preferences.save_generation = preferences.save_generation.wrapping_add(1);
+        Some(preferences.save_generation)
+    });
+    if let Some(generation) = generation {
+        schedule_save(cx, generation);
+    }
+}
+
+fn schedule_save(cx: &mut App, generation: u64) {
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(SAVE_DEBOUNCE).await;
+        cx.update(|cx| {
+            let pending = cx
+                .try_global::<Preferences>()
+                .is_some_and(|preferences| {
+                    preferences.dirty && preferences.save_generation == generation
+                });
+            if !pending {
+                return;
+            }
+            let saved = cx.global::<Preferences>().save();
+            match saved {
+                Ok(()) => cx.update_global::<Preferences, _>(|preferences, _| {
+                    preferences.dirty = false;
+                }),
+                Err(error) => eprintln!("failed to save preferences: {error}"),
+            }
+        });
+    })
+    .detach();
 }
 
 fn load() -> Preferences {
@@ -147,11 +182,15 @@ impl Preferences {
 
     fn load_from(dir: &Path) -> Self {
         if let Ok(Some(mut preferences)) = store::load_json::<Self>(dir, FILE_NAME) {
+            preferences.dir = Some(dir.to_owned());
             preferences.normalize();
             return preferences;
         }
 
-        let mut preferences = Self::default();
+        let mut preferences = Self {
+            dir: Some(dir.to_owned()),
+            ..Self::default()
+        };
         if let Ok(text) = fs::read_to_string(dir.join(LEGACY_HISTORY_FILE)) {
             for keyword in text.lines() {
                 preferences.insert_search(keyword);
@@ -162,10 +201,10 @@ impl Preferences {
     }
 
     fn save(&self) -> Result<(), store::Error> {
-        let Some(dir) = store::data_dir() else {
-            return Ok(());
-        };
-        self.save_to(&dir)
+        match &self.dir {
+            Some(dir) => self.save_to(dir),
+            None => Ok(()),
+        }
     }
 
     fn save_to(&self, dir: &Path) -> Result<(), store::Error> {
@@ -177,9 +216,14 @@ impl Preferences {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{fs, time::Duration};
 
-    use super::{HISTORY_LIMIT, LEGACY_HISTORY_FILE, MineTab, Preferences};
+    use gpui_kit::TestAppContext;
+
+    use super::{
+        FILE_NAME, HISTORY_LIMIT, LEGACY_HISTORY_FILE, MineTab, Preferences, SAVE_DEBOUNCE,
+        record_search,
+    };
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
         let dir =
@@ -254,6 +298,32 @@ mod tests {
             ["first", "second"]
         );
 
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui_kit::test]
+    fn saves_once_after_changes_settle(cx: &mut TestAppContext) {
+        let dir = temp_dir("debounce");
+        cx.update(|cx| {
+            cx.set_global(Preferences {
+                dir: Some(dir.clone()),
+                ..Default::default()
+            });
+            record_search(cx, "first");
+            record_search(cx, "second");
+        });
+
+        assert!(!dir.join(FILE_NAME).exists(), "nothing before the delay");
+
+        cx.background_executor
+            .advance_clock(SAVE_DEBOUNCE + Duration::from_millis(1));
+        cx.run_until_parked();
+
+        assert_eq!(
+            Preferences::load_from(&dir).search_history,
+            ["second", "first"]
+        );
+        cx.update(|cx| assert!(!cx.global::<Preferences>().dirty));
         fs::remove_dir_all(&dir).ok();
     }
 }
