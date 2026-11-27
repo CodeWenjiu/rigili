@@ -571,7 +571,12 @@ impl MainView {
             self.focus.focus(window, cx);
             cx.notify();
         } else if !self.spaces.is_empty() {
-            self.close_space(window, cx);
+            let closed_collection = self
+                .space
+                .update(cx, |space, cx| space.close_collection(cx));
+            if !closed_collection {
+                self.close_space(window, cx);
+            }
             self.focus.focus(window, cx);
         }
     }

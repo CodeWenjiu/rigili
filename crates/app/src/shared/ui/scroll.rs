@@ -190,6 +190,10 @@ impl ScrollArea {
         }
     }
 
+    pub(crate) fn scroll_to_item(&self, index: usize) {
+        self.handle.scroll_to_item(index);
+    }
+
     pub(crate) fn listener<V: Render + 'static>(
         &self,
         cx: &Context<V>,

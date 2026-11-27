@@ -4,7 +4,8 @@ use gpui_kit::component::*;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rigili_bilibili::{
-    FavItem, HistoryItem, PopularVideo, RecommendVideo, SearchVideo, SpaceVideo, WatchLaterItem,
+    CollectionArchive, FavItem, HistoryItem, PopularVideo, RecommendVideo, SearchVideo, SpaceVideo,
+    WatchLaterItem,
 };
 
 use crate::{OpenVideo, format_count, format_date, format_duration, format_ymd};
@@ -85,6 +86,33 @@ impl VideoCard {
             title: self.title.clone(),
             new_tab: false,
             episode: None,
+        }
+    }
+
+    pub fn from_collection_archive(
+        archive: CollectionArchive,
+        author: &str,
+        author_mid: u64,
+    ) -> Self {
+        let id = SharedString::from(archive.bvid.as_str());
+
+        Self {
+            id,
+            bvid: archive.bvid,
+            cid: None,
+            cover: archive.pic,
+            title: archive.title,
+            author: author.to_owned(),
+            author_mid: (author_mid != 0).then_some(author_mid),
+            meta: format!("{author} · {}", format_date(archive.pubdate)),
+            duration: format_duration(archive.duration),
+            views: format_count(archive.stat.view),
+            danmaku: if archive.stat.danmaku != 0 {
+                format_count(archive.stat.danmaku)
+            } else {
+                String::new()
+            },
+            like: String::new(),
         }
     }
 }
@@ -316,8 +344,8 @@ pub fn video_meta(
 mod tests {
     use super::VideoCard;
     use rigili_bilibili::{
-        FavCounts, FavItem, FavUpper, HistoryItem, HistoryRef, Owner, RecommendVideo, SearchVideo,
-        SpaceVideo, Stat,
+        CollectionArchive, CollectionArchiveStat, FavCounts, FavItem, FavUpper, HistoryItem,
+        HistoryRef, Owner, RecommendVideo, SearchVideo, SpaceVideo, Stat,
     };
 
     #[test]
@@ -384,6 +412,34 @@ mod tests {
         assert_eq!(card.duration(), "02:46");
         assert_eq!(card.views(), "1.2万");
         assert_eq!(card.danmaku(), "678");
+    }
+
+    #[test]
+    fn formats_collection_archive_cards() {
+        let card = VideoCard::from_collection_archive(
+            CollectionArchive {
+                bvid: "BV1".into(),
+                title: "第一集".into(),
+                pic: "https://example.invalid/cover.jpg".into(),
+                duration: 3_661,
+                pubdate: 1_762_646_400,
+                stat: CollectionArchiveStat {
+                    view: 12_345,
+                    danmaku: 0,
+                },
+            },
+            "UP主",
+            7,
+        );
+
+        assert_eq!(card.bvid(), "BV1");
+        assert_eq!(card.title(), "第一集");
+        assert_eq!(card.author(), "UP主");
+        assert_eq!(card.author_mid(), Some(7));
+        assert_eq!(card.meta(), "UP主 · 11-9");
+        assert_eq!(card.duration(), "1:01:01");
+        assert_eq!(card.views(), "1.2万");
+        assert!(card.danmaku().is_empty());
     }
 
     #[test]

@@ -14,8 +14,9 @@ use rigili_core::scroll::RevealItem;
 use rigili_core::{OpenSpace, OpenVideo, PlaylistVideo, Refresh};
 
 use super::comment;
+use self::collections::CollectionState;
 use crate::shared::browse::filter;
-use crate::shared::browse::grid::{CardGrid, VideoCard, VideoCards};
+use crate::shared::browse::grid::{CardGrid, FolderCards, VideoCard, VideoCards};
 use crate::shared::browse::paging::Paged;
 use crate::shared::browse::selection::{CardCursor, CardNav};
 use crate::shared::ui::scroll;
@@ -63,6 +64,7 @@ pub struct SpaceView {
     space_videos: Paged<VideoCard, VideoMeta>,
     space_order: SpaceVideoOrder,
     collections: CollectionsState,
+    collection: CollectionState,
     dynamics_scroll: scroll::ScrollArea,
     collections_scroll: scroll::ScrollArea,
     list_width: Pixels,
@@ -113,6 +115,7 @@ impl SpaceView {
             space_videos: Paged::new(),
             space_order: SpaceVideoOrder::default(),
             collections: CollectionsState::new(),
+            collection: CollectionState::new(),
             dynamics_scroll: scroll::ScrollArea::new(),
             collections_scroll: scroll::ScrollArea::new(),
             list_width: px(0.),
@@ -143,6 +146,7 @@ impl SpaceView {
         self.space_videos = Paged::new();
         self.space_order = SpaceVideoOrder::default();
         self.collections = CollectionsState::new();
+        self.collection = CollectionState::new();
         self.list_width = px(0.);
         self.cards.clear();
         self.search.clear(window, cx);
@@ -179,6 +183,10 @@ impl SpaceView {
 
     fn reload_tab(&mut self, cx: &mut Context<Self>) {
         self.cards.clear();
+        if self.collection.route.is_some() {
+            self.load_collection(cx);
+            return;
+        }
         match self.tab {
             SpaceTab::Dynamics => self.load_dynamics(cx),
             SpaceTab::Videos => self.load_space_videos(cx),
@@ -190,6 +198,7 @@ impl SpaceView {
         if self.tab == tab {
             return;
         }
+        self.reset_collection();
         self.tab = tab;
         self.cards.clear();
         self.load_if_needed(cx);
@@ -202,6 +211,7 @@ impl SpaceView {
         }
         self.expanded_comments = None;
         self.comment_trigger_key = None;
+        self.reset_collection();
         self.cards.clear();
         if self.tab == SpaceTab::Videos {
             self.load_space_videos(cx);
@@ -236,6 +246,9 @@ impl SpaceView {
     }
 
     fn render_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.collection.route.is_some() {
+            return self.render_collection_detail(window, cx);
+        }
         match self.tab {
             SpaceTab::Dynamics => self.render_dynamics(cx),
             SpaceTab::Videos => self.render_space_videos_content(window, cx),
@@ -306,26 +319,56 @@ impl CardNav for SpaceView {
     }
 
     fn card_count(&self) -> usize {
-        if self.tab == SpaceTab::Videos {
-            self.space_videos.items.len()
-        } else {
-            0
+        if self.collection.route.is_some() {
+            return self.collection.videos.items.len();
+        }
+        match self.tab {
+            SpaceTab::Videos => self.space_videos.items.len(),
+            SpaceTab::Collections => {
+                let (seasons, series) = self.filtered_collections();
+                seasons.len() + series.len()
+            }
+            SpaceTab::Dynamics => 0,
         }
     }
 
     fn card_columns(&self) -> usize {
-        VideoCards::columns(self.list_width)
+        if self.collection.route.is_some() || self.tab != SpaceTab::Collections {
+            VideoCards::columns(self.list_width)
+        } else {
+            FolderCards::columns(self.list_width)
+        }
     }
 
     fn reveal_card(&self, index: usize) {
-        let columns = self.card_columns().max(1);
-        self.space_videos.scroll.reveal_item(index / columns);
+        if self.collection.route.is_some() {
+            let columns = VideoCards::columns(self.list_width).max(1);
+            self.collection.videos.scroll.reveal_item(index / columns);
+        } else if self.tab == SpaceTab::Collections {
+            self.reveal_collection(index);
+        } else {
+            let columns = VideoCards::columns(self.list_width).max(1);
+            self.space_videos.scroll.reveal_item(index / columns);
+        }
     }
 
     fn open_card(&mut self, new_tab: bool, cx: &mut Context<Self>) {
         let Some(index) = self.cards.index() else {
             return;
         };
+        if self.collection.route.is_some() {
+            let Some(card) = self.collection.videos.items.get(index) else {
+                return;
+            };
+            let mut open = card.open();
+            open.new_tab = new_tab;
+            cx.emit(open);
+            return;
+        }
+        if self.tab == SpaceTab::Collections {
+            self.open_collection(index, cx);
+            return;
+        }
         let Some(card) = self.space_videos.items.get(index) else {
             return;
         };
@@ -335,6 +378,9 @@ impl CardNav for SpaceView {
     }
 
     fn open_card_author(&mut self, cx: &mut Context<Self>) {
+        if self.collection.route.is_some() || self.tab != SpaceTab::Videos {
+            return;
+        }
         let Some(index) = self.cards.index() else {
             return;
         };
@@ -354,6 +400,15 @@ impl CardNav for SpaceView {
         let Some(index) = self.cards.index() else {
             return;
         };
+        if self.collection.route.is_some() {
+            if let Some(card) = self.collection.videos.items.get(index) {
+                cx.emit(PlaylistVideo::from_card(card));
+            }
+            return;
+        }
+        if self.tab != SpaceTab::Videos {
+            return;
+        }
         let Some(card) = self.space_videos.items.get(index) else {
             return;
         };
@@ -381,7 +436,10 @@ impl Render for SpaceView {
         let background = cx.theme().background;
         let foreground = cx.theme().foreground;
         let profile = self.render_profile(cx);
-        let toolbar = (self.tab == SpaceTab::Videos).then(|| self.render_toolbar(cx));
+        let collection_open = self.collection.route.is_some();
+        let tabs = (!collection_open).then(|| self.render_tabs(cx));
+        let toolbar =
+            (self.tab == SpaceTab::Videos && !collection_open).then(|| self.render_toolbar(cx));
 
         v_flex()
             .size_full()
@@ -392,7 +450,7 @@ impl Render for SpaceView {
             .bg(background)
             .text_color(foreground)
             .child(profile)
-            .child(self.render_tabs(cx))
+            .when_some(tabs, |this, tabs| this.child(tabs))
             .when_some(toolbar, |this, toolbar| this.child(toolbar))
             .child(self.render_body(window, cx))
             .into_any_element()

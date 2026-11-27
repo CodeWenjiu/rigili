@@ -1,13 +1,16 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    ApiError, Client, Dynamics, SpaceCollections, SpaceProfile, SpaceRelation, SpaceRelationStatus,
-    SpaceUpStat, SpaceUser, SpaceVideos,
+    ApiError, Client, CollectionArchives, Dynamics, RawArchives, SpaceCollections, SpaceProfile,
+    SpaceRelation, SpaceRelationStatus, SpaceUpStat, SpaceUser, SpaceVideos,
 };
 
 const INFO_URL: &str = "https://api.bilibili.com/x/space/wbi/acc/info";
 const DYNAMICS_URL: &str = "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space";
 const VIDEOS_URL: &str = "https://api.bilibili.com/x/space/wbi/arc/search";
+const SEASON_ARCHIVES_URL: &str =
+    "https://api.bilibili.com/x/polymer/web-space/seasons_archives_list";
+const SERIES_ARCHIVES_URL: &str = "https://api.bilibili.com/x/series/archives";
 const RELATION_URL: &str = "https://api.bilibili.com/x/relation/stat";
 const RELATION_STATUS_URL: &str = "https://api.bilibili.com/x/relation";
 const RELATION_STATUSES_URL: &str = "https://api.bilibili.com/x/relation/relations";
@@ -16,6 +19,7 @@ const UPSTAT_URL: &str = "https://api.bilibili.com/x/space/upstat";
 const COLLECTIONS_URL: &str = "https://api.bilibili.com/x/polymer/web-space/seasons_series_list";
 const VIDEO_PAGE_SIZE: u32 = 30;
 const COLLECTION_PAGE_SIZE: u32 = 20;
+const ARCHIVE_PAGE_SIZE: u32 = 30;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SpaceVideoOrder {
@@ -132,6 +136,50 @@ impl Client {
             ],
         )
         .await
+    }
+
+    pub async fn season_archives(
+        &self,
+        mid: u64,
+        season_id: u64,
+        page: u32,
+    ) -> Result<CollectionArchives, ApiError> {
+        let archives: RawArchives = self
+            .get_json(
+                SEASON_ARCHIVES_URL,
+                &[
+                    ("mid", mid.to_string()),
+                    ("season_id", season_id.to_string()),
+                    ("sort_reverse", "true".into()),
+                    ("page_num", page.max(1).to_string()),
+                    ("page_size", ARCHIVE_PAGE_SIZE.to_string()),
+                    ("web_location", "333.999".into()),
+                ],
+            )
+            .await?;
+        Ok(archives.into_collection())
+    }
+
+    pub async fn series_archives(
+        &self,
+        mid: u64,
+        series_id: u64,
+        page: u32,
+    ) -> Result<CollectionArchives, ApiError> {
+        let archives: RawArchives = self
+            .get_json(
+                SERIES_ARCHIVES_URL,
+                &[
+                    ("mid", mid.to_string()),
+                    ("series_id", series_id.to_string()),
+                    ("only_normal", "true".into()),
+                    ("sort", "desc".into()),
+                    ("pn", page.max(1).to_string()),
+                    ("ps", ARCHIVE_PAGE_SIZE.to_string()),
+                ],
+            )
+            .await?;
+        Ok(archives.into_collection())
     }
 
     async fn space_user_info(&self, mid: u64) -> Result<SpaceUser, ApiError> {
