@@ -90,6 +90,8 @@ const CHAPTER_GAP: f32 = 0.003;
 const PROGRESS_OVERHANG: Pixels = px(12.);
 const PROGRESS_HIT_HEIGHT: Pixels = px(24.);
 const PROGRESS_THUMB: Pixels = px(20.);
+pub(super) const PROGRESS_HEIGHT: Pixels = px(2.);
+const PROGRESS_HEIGHT_ACTIVE: Pixels = px(4.);
 
 const THUMB_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 22 22"><path d="M16.118 3.667h.382a3.667 3.667 0 0 1 3.667 3.667v7.333a3.667 3.667 0 0 1-3.667 3.667h-11a3.667 3.667 0 0 1-3.667-3.667V7.333A3.667 3.667 0 0 1 5.5 3.666h.382L4.95 2.053a1.1 1.1 0 0 1 1.906-1.1l1.567 2.714h5.156L15.146.953a1.101 1.101 0 0 1 1.906 1.1l-.934 1.614z" fill="#333"/><path d="M5.561 5.194h10.878a2.2 2.2 0 0 1 2.2 2.2v7.211a2.2 2.2 0 0 1-2.2 2.2H5.561a2.2 2.2 0 0 1-2.2-2.2V7.394a2.2 2.2 0 0 1 2.2-2.2z" fill="#fff"/><path d="M6.967 8.556a1.1 1.1 0 0 1 1.1 1.1v2.689a1.1 1.1 0 1 1-2.2 0V9.656a1.1 1.1 0 0 1 1.1-1.1zM15.033 8.556a1.1 1.1 0 0 1 1.1 1.1v2.689a1.1 1.1 0 1 1-2.2 0V9.656a1.1 1.1 0 0 1 1.1-1.1z" fill="#333"/></svg>"##;
 
@@ -113,7 +115,11 @@ fn progress_bar(
 ) -> impl IntoElement {
     let theme = cx.theme();
     let percentage = state.read(cx).percentage();
-    let height = if active { px(4.) } else { px(2.) };
+    let height = if active {
+        PROGRESS_HEIGHT_ACTIVE
+    } else {
+        PROGRESS_HEIGHT
+    };
     let track = theme.foreground.opacity(if active { 0.3 } else { 0.2 });
     let buffered_color = theme.foreground.opacity(if active { 0.5 } else { 0.32 });
     let played_from = f64::from(percentage.start) * duration;

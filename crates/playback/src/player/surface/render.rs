@@ -8,7 +8,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rigili_player::{PlaybackPhase, VideoSize};
 
-use super::super::controls::{Transport, speed_label};
+use super::super::controls::{PROGRESS_HEIGHT, Transport, speed_label};
 use super::{
     HOLD_SPEED, Notice, OVERLAY_FOREGROUND, OVERLAY_SCRIM, OVERLAY_SCRIM_STRONG, PlayerView, SPEEDS,
 };
@@ -105,6 +105,9 @@ impl Render for PlayerView {
             );
         } else {
             self.controls_bounds.set(None);
+        }
+        if let Some(progress) = self.mini_progress(cx) {
+            overlays.push(progress);
         }
         if buffering {
             overlays.push(
@@ -348,6 +351,27 @@ impl Render for PlayerView {
 }
 
 impl PlayerView {
+    fn mini_progress(&self, cx: &App) -> Option<AnyElement> {
+        if self.controls_visible
+            || self.subtitle_drag.is_some()
+            || self.live
+            || self.status.error.is_some()
+        {
+            return None;
+        }
+        let fraction = progress_fraction(self.playback_time(), self.status.duration)?;
+        Some(
+            div()
+                .absolute()
+                .left_0()
+                .right(relative(1. - fraction))
+                .bottom_0()
+                .h(PROGRESS_HEIGHT)
+                .bg(cx.theme().primary)
+                .into_any_element(),
+        )
+    }
+
     fn subtitle_element(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let cue = self.active_subtitle_index()?;
         let file = self.subtitle_files.get(self.subtitle)?.as_ref()?;
@@ -441,9 +465,13 @@ fn subtitle_top(
     (controls_top - box_height - SUBTITLE_MARGIN).clamp(SUBTITLE_MARGIN, max_top)
 }
 
+fn progress_fraction(time: f64, duration: f64) -> Option<f32> {
+    (duration > 0.0).then(|| (time / duration).clamp(0.0, 1.0) as f32)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::subtitle_top;
+    use super::{progress_fraction, subtitle_top};
 
     #[test]
     fn keeps_a_subtitle_clear_of_the_controls() {
@@ -468,5 +496,13 @@ mod tests {
     #[test]
     fn places_a_subtitle_without_measuring_the_controls() {
         assert_eq!(subtitle_top(700.0, 40.0, 720.0, None), 672.0);
+    }
+
+    #[test]
+    fn tracks_the_played_fraction() {
+        assert_eq!(progress_fraction(30.0, 120.0), Some(0.25));
+        assert_eq!(progress_fraction(-5.0, 120.0), Some(0.0));
+        assert_eq!(progress_fraction(500.0, 120.0), Some(1.0));
+        assert_eq!(progress_fraction(0.0, 0.0), None);
     }
 }
