@@ -248,6 +248,7 @@ mod tests {
         assert_eq!(items[0].content.pictures[0].img_width, 800);
         assert_eq!(items[0].content.pictures[0].img_height, 600);
         assert_eq!(items[0].reply_control.time_desc, "1天前发布");
+        assert_eq!(items[0].reply_control.location, "IP属地：北京");
         assert_eq!(items[0].replies().len(), 1);
         assert_eq!(items[0].replies()[0].rpid, 2);
         assert_eq!(items[0].replies()[0].content.message, "回复内容");

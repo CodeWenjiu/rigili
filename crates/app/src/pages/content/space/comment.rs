@@ -1,18 +1,16 @@
 use std::sync::Arc;
 
-use gpui_kit::assets::IconName;
-use gpui_kit::component::avatar::Avatar;
 use gpui_kit::component::button::*;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::text::TextView;
 use gpui_kit::component::*;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rigili_bilibili::api::comment::CommentSort;
-use rigili_bilibili::{Client, Comment, CommentPage, DynamicItem, avatar};
+use rigili_bilibili::{Client, Comment, CommentPage, DynamicItem};
 use rigili_core::client;
-use rigili_core::{format_comment_time, format_count, message_markdown};
+use rigili_core::comment_card::CommentCard;
+use rigili_core::format_count;
 
 use crate::shared::browse::paging::{Page, Paged, spawn_first, spawn_more};
 
@@ -223,114 +221,25 @@ impl CommentsView {
     }
 
     fn render_comment(&self, comment: &Comment, depth: usize, cx: &App) -> AnyElement {
-        let primary = cx.theme().primary;
-        let foreground = cx.theme().foreground;
-        let muted = cx.theme().muted_foreground;
-        let member = &comment.member;
-        let level = member.level_info.current_level;
-        let time = format_comment_time(comment.ctime, &comment.reply_control.time_desc);
-        let nested = comment.replies();
-        let nested_views = nested
+        let nested_views = comment
+            .replies()
             .iter()
             .take(2)
             .map(|reply| self.render_comment(reply, depth + 1, cx))
             .collect::<Vec<_>>();
-        let avatar_size = if depth == 0 { 32. } else { 24. };
-        let has_emotes = comment
-            .content
-            .emote
-            .as_ref()
-            .is_some_and(|emotes| !emotes.is_empty());
-        let message = if has_emotes {
-            TextView::markdown(
-                ("comment-message", comment.rpid),
-                message_markdown(&comment.content),
-            )
-            .text_sm()
-            .line_height(relative(1.5))
-            .text_color(foreground)
-            .selectable(false)
-            .into_any_element()
+        let card = CommentCard::new(comment)
+            .avatar_size(if depth == 0 { px(32.) } else { px(24.) });
+        let card = if comment.rcount > 0 {
+            card.footer(div().child(format!("{} 条回复", format_count(comment.rcount))))
         } else {
-            div()
-                .text_sm()
-                .line_height(relative(1.5))
-                .child(comment.content.message.clone())
-                .into_any_element()
+            card
         };
 
         v_flex()
             .gap_2()
-            .child(
-                h_flex()
-                    .items_start()
-                    .gap_3()
-                    .child(
-                        Avatar::new()
-                            .src(avatar(&member.avatar, 64))
-                            .name(member.uname.clone())
-                            .size(px(avatar_size)),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(primary)
-                                            .child(member.uname.clone()),
-                                    )
-                                    .when(level > 0, |this| {
-                                        this.child(
-                                            div()
-                                                .px_1()
-                                                .rounded(px(3.))
-                                                .bg(primary.opacity(0.12))
-                                                .text_color(primary)
-                                                .text_xs()
-                                                .child(format!("LV{level}")),
-                                        )
-                                    })
-                                    .child(div().text_xs().text_color(muted).child(time)),
-                            )
-                            .child(message)
-                            .when(!comment.content.pictures.is_empty(), |this| {
-                                this.child(rigili_core::comment_picture::grid(
-                                    comment.rpid,
-                                    &comment.content.pictures,
-                                    cx,
-                                ))
-                            })
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(Icon::new(IconName::ThumbsUp).with_size(px(12.)))
-                                            .child(format_count(comment.like)),
-                                    )
-                                    .when(comment.rcount > 0, |this| {
-                                        this.child(format!(
-                                            "{} 条回复",
-                                            format_count(comment.rcount)
-                                        ))
-                                    }),
-                            ),
-                    ),
-            )
+            .child(card.render(cx))
             .when(!nested_views.is_empty(), |this| {
-                this.child(v_flex().gap_2().pl(px(44.)).children(nested_views))
+                this.child(v_flex().gap_2().pl(px(40.)).children(nested_views))
             })
             .into_any_element()
     }

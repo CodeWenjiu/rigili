@@ -1,4 +1,4 @@
-rigili_macro::mod_pub!(animated_image, comment_picture, cursor, scroll, toast, user, video);
+rigili_macro::mod_pub!(animated_image, comment_card, comment_picture, cursor, scroll, toast, user, video);
 rigili_macro::mod_flat!(event, refresh, shortcut);
 
 /// Key context carried by text inputs so global shortcuts stand down while typing.
