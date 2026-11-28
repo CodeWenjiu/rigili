@@ -132,6 +132,7 @@ impl DanmakuState {
             return changed;
         };
         item.frozen = Some(time);
+        rigili_monitor::monitor!("danmaku", "pin {} at {time:.3}s", item.id);
         // The lane stays blocked while the danmaku hangs in place, otherwise a
         // new comment would fly straight through it.
         if let Some(slot) = self.lanes.get_mut(item.lane) {
@@ -151,6 +152,11 @@ impl DanmakuState {
             return false;
         };
         let shift = (time - frozen_at).max(0.);
+        rigili_monitor::monitor!(
+            "danmaku",
+            "unpin {} after {shift:.3}s",
+            item.id
+        );
         item.start += shift;
         item.expires += shift;
         let free_at = lane_free_at(item, speed, width);
@@ -287,7 +293,7 @@ impl DanmakuState {
         let before = active.len();
         active.retain(|item| item.frozen.is_some() || time < item.expires);
         changed |= active.len() != before;
-        if previous.is_some_and(|last| time > last)
+        if previous.is_some_and(|last| (time - last).abs() >= TIME_EPSILON)
             && active
                 .iter()
                 .any(|item| item.scroll && item.frozen.is_none())
@@ -632,6 +638,13 @@ mod tests {
         assert_eq!(state.active_count(), 0, "past danmaku must not replay");
         state.update(6.0, 640., 360.);
         assert_eq!(state.active_count(), 1, "upcoming danmaku resumes");
+    }
+
+    #[test]
+    fn a_backward_clock_step_redraws_scrolling_danmaku() {
+        let mut state = state_with_one_danmaku();
+        state.update(1.0, 640., 360.);
+        assert!(state.update(0.5, 640., 360.));
     }
 
     #[test]

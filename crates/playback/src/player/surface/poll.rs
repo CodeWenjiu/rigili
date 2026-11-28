@@ -19,6 +19,30 @@ impl PlayerView {
         let entered = Instant::now();
         let interval = entered.saturating_duration_since(self.last_pump);
         self.last_pump = entered;
+        if rigili_monitor::enabled() {
+            self.pump_ticks = self.pump_ticks.saturating_add(1);
+            if self.pump_since.elapsed() >= Duration::from_secs(5) {
+                let gap = self.pump_since.elapsed();
+                let ticks = std::mem::take(&mut self.pump_ticks);
+                let bounds = self.video_bounds.get().map(|bounds| {
+                    (
+                        f32::from(bounds.size.width),
+                        f32::from(bounds.size.height),
+                    )
+                });
+                rigili_monitor::monitor!(
+                    "ui",
+                    "pump {ticks} ticks in {gap:?} (last {interval:?}, phase {:?}, paused {}, status {:.3}s, danmaku {:.3}s, active {}, enabled {}, bounds {bounds:?})",
+                    self.status.phase,
+                    self.status.paused,
+                    self.status.time_pos,
+                    self.playback_time(),
+                    self.danmaku_layer.active_count(),
+                    self.danmaku_layer.settings().enabled
+                );
+                self.pump_since = Instant::now();
+            }
+        }
         if self.status.phase == PlaybackPhase::Playing
             && !self.status.paused
             && interval > POLL_INTERVAL + Duration::from_millis(14)

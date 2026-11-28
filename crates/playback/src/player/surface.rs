@@ -156,6 +156,8 @@ pub(super) struct PlayerView {
     pub(super) danmaku_pin: Option<danmaku::DanmakuPin>,
     pub(super) danmaku_like_generation: u64,
     last_pump: Instant,
+    pump_ticks: u32,
+    pump_since: Instant,
     play_anchor: Option<(f64, Instant)>,
     notice: Option<(Notice, Instant)>,
     _progress_sub: Option<Subscription>,
@@ -231,15 +233,27 @@ impl PlayerView {
 
         let poll_task = cx.spawn_in(window, async move |weak, async_cx| {
             let mut interval = POLL_INTERVAL;
+            let mut failures = 0u32;
             loop {
                 async_cx.background_executor().timer(interval).await;
-                let next = weak.update_in(async_cx, |this, window, cx| {
+                match weak.update_in(async_cx, |this, window, cx| {
                     this.pump(window, cx);
                     this.poll_interval()
-                });
-                match next {
-                    Ok(next) => interval = next,
-                    Err(_) => break,
+                }) {
+                    Ok(next) => {
+                        failures = 0;
+                        interval = next;
+                    }
+                    Err(error) => {
+                        if weak.update(async_cx, |_, _| ()).is_err() {
+                            break;
+                        }
+                        failures = failures.saturating_add(1);
+                        if failures == 1 || failures.is_multiple_of(100) {
+                            rigili_monitor::monitor!("ui", "pump retry {failures}: {error}");
+                        }
+                        interval = IDLE_POLL_INTERVAL;
+                    }
                 }
             }
         });
@@ -327,6 +341,8 @@ impl PlayerView {
             danmaku_pin: None,
             danmaku_like_generation: 0,
             last_pump: Instant::now(),
+            pump_ticks: 0,
+            pump_since: Instant::now(),
             play_anchor: None,
             notice: None,
             _progress_sub: progress_sub,
