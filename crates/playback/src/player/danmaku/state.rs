@@ -165,7 +165,19 @@ impl DanmakuState {
         if self.settings == settings {
             return;
         }
+        let enabled_only = DanmakuSettings {
+            enabled: self.settings.enabled,
+            ..settings
+        } == self.settings;
         self.settings = settings;
+        if enabled_only {
+            self.last_time = Some(time);
+            if settings.enabled {
+                self.cursor = self.items.partition_point(|item| item.time < time);
+            }
+            self.dirty = true;
+            return;
+        }
         self.active.clear();
         self.apply_metrics();
         self.reset_at(time);
@@ -264,6 +276,7 @@ impl DanmakuState {
         self.last_time = Some(time);
 
         let mut spawned = 0;
+        let enabled = self.settings.enabled;
         for item in active.iter_mut() {
             if item.scroll && item.frozen.is_none() {
                 let elapsed = (time - item.start).max(0.) as f32;
@@ -287,7 +300,8 @@ impl DanmakuState {
                 break;
             }
             self.cursor += 1;
-            if item.time < time - SPAWN_GRACE
+            if !enabled
+                || item.time < time - SPAWN_GRACE
                 || !matches!(
                     item.mode,
                     DanmakuMode::Scroll
@@ -528,15 +542,96 @@ mod tests {
     }
 
     #[test]
-    fn disabling_clears_the_active_layer() {
-        let mut state = DanmakuState::default();
+    fn disabling_keeps_the_active_layer_hidden() {
+        let mut state = state_with_one_danmaku();
         let settings = DanmakuSettings {
             enabled: false,
-            ..DanmakuSettings::default()
+            ..state.settings()
         };
-        state.update_settings(settings, 5.0);
-        assert!(state.active.is_empty());
+        state.update_settings(settings, 0.0);
+        assert_eq!(state.active_count(), 1);
         assert!(!state.settings.enabled);
+    }
+
+    #[test]
+    fn hidden_danmaku_finish_their_run_and_disappear() {
+        let mut state = state_with_one_danmaku();
+        let settings = DanmakuSettings {
+            enabled: false,
+            ..state.settings()
+        };
+        state.update_settings(settings, 0.0);
+
+        for step in 1..=8 {
+            state.update(f64::from(step) * 0.5, 640., 360.);
+        }
+        assert_eq!(state.active_count(), 1, "still running while hidden");
+
+        for step in 9..=18 {
+            state.update(f64::from(step) * 0.5, 640., 360.);
+        }
+        assert_eq!(state.active_count(), 0, "expired while hidden");
+    }
+
+    #[test]
+    fn disabled_danmaku_do_not_spawn() {
+        let item = |time| Danmaku {
+            id: 0,
+            time,
+            mode: DanmakuMode::Scroll,
+            font_size: 25,
+            color: 0x00ff_ffff,
+            text: "hello".into(),
+        };
+        let mut state = DanmakuState {
+            area: Some((640., 360.)),
+            ..DanmakuState::default()
+        };
+        state.apply_metrics();
+        state.set_sorted(Arc::new(vec![item(1.0), item(2.0)]));
+        let settings = DanmakuSettings {
+            enabled: false,
+            ..state.settings()
+        };
+        state.update_settings(settings, 0.0);
+
+        state.update(2.0, 640., 360.);
+        assert_eq!(state.active_count(), 0);
+        assert_eq!(state.cursor, 2);
+    }
+
+    #[test]
+    fn re_enabling_resumes_from_the_current_time() {
+        let item = |time| Danmaku {
+            id: 0,
+            time,
+            mode: DanmakuMode::Scroll,
+            font_size: 25,
+            color: 0x00ff_ffff,
+            text: "hello".into(),
+        };
+        let mut state = DanmakuState {
+            area: Some((640., 360.)),
+            ..DanmakuState::default()
+        };
+        state.apply_metrics();
+        state.set_sorted(Arc::new(vec![item(1.0), item(6.0)]));
+        let disabled = DanmakuSettings {
+            enabled: false,
+            ..state.settings()
+        };
+        state.update_settings(disabled, 0.0);
+
+        let enabled = DanmakuSettings {
+            enabled: true,
+            ..state.settings()
+        };
+        state.update_settings(enabled, 5.0);
+        assert_eq!(state.active_count(), 0);
+        state.update(5.5, 640., 360.);
+        assert_eq!(state.active_count(), 0, "past danmaku must not replay");
+        state.update(6.0, 640., 360.);
+        assert_eq!(state.active_count(), 1, "upcoming danmaku resumes");
     }
 
     #[test]

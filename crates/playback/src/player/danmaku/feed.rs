@@ -58,7 +58,10 @@ impl Feed {
             }
             if !self.demand.should_load() {
                 if tasks.is_empty() {
-                    tokio::time::sleep(IDLE).await;
+                    tokio::select! {
+                        _ = sender.closed() => break,
+                        _ = self.demand.wait_for_load() => {}
+                    }
                     continue;
                 }
             } else {

@@ -5,6 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use tokio::sync::Notify;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::Icon;
@@ -36,6 +38,7 @@ pub(crate) struct DanmakuDemand {
     enabled: AtomicBool,
     playing: AtomicBool,
     position: AtomicU64,
+    changed: Notify,
 }
 
 impl DanmakuDemand {
@@ -44,19 +47,28 @@ impl DanmakuDemand {
             enabled: AtomicBool::new(enabled),
             playing: AtomicBool::new(false),
             position: AtomicU64::new(0),
+            changed: Notify::new(),
         }
     }
 
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn should_load(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed) && self.playing.load(Ordering::Relaxed)
+        self.enabled() && self.playing.load(Ordering::Relaxed)
     }
 
     pub(crate) fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Relaxed);
+        if self.enabled.swap(enabled, Ordering::Relaxed) != enabled {
+            self.changed.notify_one();
+        }
     }
 
     pub(crate) fn set_playing(&self, playing: bool) {
-        self.playing.store(playing, Ordering::Relaxed);
+        if self.playing.swap(playing, Ordering::Relaxed) != playing {
+            self.changed.notify_one();
+        }
     }
 
     pub(crate) fn set_position(&self, time: f64) {
@@ -66,6 +78,24 @@ impl DanmakuDemand {
 
     pub(crate) fn position(&self) -> f64 {
         self.position.load(Ordering::Relaxed) as f64 / 1000.
+    }
+
+    pub(crate) async fn wait_for_load(&self) {
+        while !self.should_load() {
+            self.changed.notified().await;
+        }
+    }
+
+    pub(crate) async fn wait_for_enabled(&self) {
+        while !self.enabled() {
+            self.changed.notified().await;
+        }
+    }
+
+    pub(crate) async fn wait_for_disabled(&self) {
+        while self.enabled() {
+            self.changed.notified().await;
+        }
     }
 }
 
@@ -96,10 +126,13 @@ impl DanmakuLayer {
     }
 
     pub(super) fn update(&mut self, time: f64, width: f32, height: f32) -> bool {
-        if !self.state.settings().enabled {
-            return false;
+        if self.state.settings().enabled {
+            return self.state.update(time, width, height);
         }
-        self.state.update(time, width, height)
+        if self.state.active_count() > 0 {
+            self.state.update(time, width, height);
+        }
+        false
     }
 
     pub(super) fn ass(&self, device_scale: f32) -> String {
@@ -193,6 +226,11 @@ impl PlayerView {
     ) {
         let time = self.playback_time();
         self.danmaku_demand.set_enabled(settings.enabled);
+        if !settings.enabled {
+            self.danmaku_layer.unpin(time);
+            self.danmaku_pin = None;
+            self.danmaku_like_generation = self.danmaku_like_generation.wrapping_add(1);
+        }
         self.danmaku_layer.set_settings(settings, time);
         if !settings.enabled {
             self.set_danmaku_overlay(None);
@@ -526,7 +564,7 @@ impl PlayerView {
 
 #[cfg(test)]
 mod tests {
-    use super::DanmakuDemand;
+    use super::{DanmakuDemand, DanmakuLayer};
 
     #[test]
     fn loads_only_while_playing_and_enabled() {
@@ -542,5 +580,40 @@ mod tests {
         demand.set_enabled(true);
         demand.set_playing(false);
         assert!(!demand.should_load());
+    }
+
+    #[test]
+    fn a_disabled_layer_keeps_its_danmaku_hidden_until_they_expire() {
+        use std::sync::Arc;
+
+        use rigili_bilibili::{Danmaku, DanmakuMode};
+
+        use crate::settings::DanmakuSettings;
+
+        let mut layer = DanmakuLayer::new(DanmakuSettings::default(), "sans".into());
+        layer.set_sorted(Arc::new(vec![Danmaku {
+            id: 1,
+            time: 0.0,
+            mode: DanmakuMode::Scroll,
+            font_size: 25,
+            color: 0x00ff_ffff,
+            text: "hello".into(),
+        }]));
+        assert!(layer.update(0.0, 640., 360.));
+        assert_eq!(layer.active_count(), 1);
+
+        let settings = DanmakuSettings {
+            enabled: false,
+            ..layer.settings()
+        };
+        layer.set_settings(settings, 0.0);
+        assert_eq!(layer.active_count(), 1);
+        assert!(!layer.update(0.5, 640., 360.), "a hidden layer draws nothing");
+        assert_eq!(layer.active_count(), 1);
+
+        for step in 1..=18 {
+            layer.update(f64::from(step) * 0.5, 640., 360.);
+        }
+        assert_eq!(layer.active_count(), 0, "hidden danmaku still expire");
     }
 }

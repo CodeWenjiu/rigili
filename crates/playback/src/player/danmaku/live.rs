@@ -33,46 +33,61 @@ impl Feed {
         self,
         sender: UnboundedSender<Arc<Vec<Danmaku>>>,
     ) -> Result<(), ApiError> {
-        let (live_sender, mut live_receiver) = tokio::sync::mpsc::unbounded_channel();
-        let watch = self
-            .client
-            .clone()
-            .watch_live_danmaku(self.room_id, live_sender);
-        tokio::pin!(watch);
         let mut items: Vec<Danmaku> = Vec::new();
-        let mut flush = tokio::time::interval(FLUSH_INTERVAL);
-        flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
         loop {
-            tokio::select! {
-                result = &mut watch => return result,
-                batch = live_receiver.recv() => {
-                    let Some(batch) = batch else {
-                        return Ok(());
-                    };
-                    let time = self.demand.position() + LIVE_DELAY;
-                    items.extend(batch.into_iter().map(|item| Danmaku {
-                        id: 0,
-                        time,
-                        mode: item.mode,
-                        font_size: item.font_size,
-                        color: item.color,
-                        text: item.text,
-                    }));
-                    if items.len() > MAX_ITEMS {
-                        items.drain(..items.len() - MAX_ITEMS);
-                    }
+            if sender.is_closed() {
+                return Ok(());
+            }
+            if !self.demand.enabled() {
+                items.clear();
+                tokio::select! {
+                    _ = sender.closed() => return Ok(()),
+                    _ = self.demand.wait_for_enabled() => {}
                 }
-                _ = flush.tick() => {
-                    let position = self.demand.position();
-                    items.retain(|item| item.time >= position - RETAIN_BEHIND);
-                    if items.is_empty() {
-                        continue;
+                continue;
+            }
+
+            let (live_sender, mut live_receiver) = tokio::sync::mpsc::unbounded_channel();
+            let watch = self
+                .client
+                .clone()
+                .watch_live_danmaku(self.room_id, live_sender);
+            tokio::pin!(watch);
+            let mut flush = tokio::time::interval(FLUSH_INTERVAL);
+            flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            loop {
+                tokio::select! {
+                    result = &mut watch => return result,
+                    _ = self.demand.wait_for_disabled() => break,
+                    batch = live_receiver.recv() => {
+                        let Some(batch) = batch else {
+                            return Ok(());
+                        };
+                        let time = self.demand.position() + LIVE_DELAY;
+                        items.extend(batch.into_iter().map(|item| Danmaku {
+                            id: 0,
+                            time,
+                            mode: item.mode,
+                            font_size: item.font_size,
+                            color: item.color,
+                            text: item.text,
+                        }));
+                        if items.len() > MAX_ITEMS {
+                            items.drain(..items.len() - MAX_ITEMS);
+                        }
                     }
-                    let mut sorted = items.clone();
-                    sorted.sort_by(|a, b| a.time.total_cmp(&b.time));
-                    if sender.send(Arc::new(sorted)).is_err() {
-                        return Ok(());
+                    _ = flush.tick() => {
+                        let position = self.demand.position();
+                        items.retain(|item| item.time >= position - RETAIN_BEHIND);
+                        if items.is_empty() {
+                            continue;
+                        }
+                        let mut sorted = items.clone();
+                        sorted.sort_by(|a, b| a.time.total_cmp(&b.time));
+                        if sender.send(Arc::new(sorted)).is_err() {
+                            return Ok(());
+                        }
                     }
                 }
             }
