@@ -248,6 +248,13 @@ impl LruImageCache {
         }
     }
 
+    /// Returns an image that has finished decoding, without starting a load.
+    pub fn get(&self, uri: &str) -> Option<Arc<RenderImage>> {
+        let resource = Resource::Uri(SharedUri::from(uri.to_owned()));
+        let key = hash(&resource);
+        self.entries.get(&key)?.item.get()?.ok()
+    }
+
     fn room(&mut self) -> usize {
         self.account_pending();
         if self.bytes > self.budget_bytes {

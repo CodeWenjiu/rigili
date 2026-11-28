@@ -44,6 +44,11 @@ pub fn scaled_png(url: &str, width: u32) -> String {
     resized(url, width, "png")
 }
 
+/// Builds a width-only GIF URL that keeps every animation frame.
+pub fn scaled_gif(url: &str, width: u32) -> String {
+    resized(url, width, "gif")
+}
+
 fn resized(url: &str, width: u32, format: &str) -> String {
     let (prefix, rest) = image_parts(url);
     let mut out = String::with_capacity(prefix.len() + rest.len() + 24);
@@ -75,7 +80,9 @@ fn image_parts(url: &str) -> (&'static str, &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{avatar, banner, normalize_url, scaled, scaled_png, square, thumbnail};
+    use super::{
+        avatar, banner, normalize_url, scaled, scaled_gif, scaled_png, square, thumbnail,
+    };
 
     #[test]
     fn normalizes_protocol_relative_urls() {
@@ -144,6 +151,10 @@ mod tests {
         assert_eq!(
             scaled_png("//i0.hdslb.com/bfs/new_dyn/a.png@320w_1c.webp", 800),
             "https://i0.hdslb.com/bfs/new_dyn/a.png@800w.png"
+        );
+        assert_eq!(
+            scaled_gif("//i0.hdslb.com/bfs/new_dyn/a.gif@160w.webp", 800),
+            "https://i0.hdslb.com/bfs/new_dyn/a.gif@800w.gif"
         );
     }
 }

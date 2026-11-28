@@ -1,7 +1,10 @@
 use std::{
+    fs,
     io::Write,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use futures::AsyncReadExt;
@@ -12,7 +15,7 @@ use gpui_kit::component::*;
 use gpui_kit::http_client::{AsyncBody, HttpClient, http};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use rigili_bilibili::{CommentPicture, normalize_url, scaled, scaled_png};
+use rigili_bilibili::{CommentPicture, normalize_url, scaled, scaled_gif, scaled_png};
 
 use super::animated_image::AnimatedImage;
 
@@ -110,13 +113,22 @@ fn thumbnail_url(src: &str, width: f32, native: u32) -> String {
     }
 }
 
-fn is_animated_source(src: &str) -> bool {
+fn source_extension(src: &str) -> &str {
     src.split(['?', '#', '@'])
         .next()
         .unwrap_or(src)
         .rsplit('.')
         .next()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("gif") || ext.eq_ignore_ascii_case("webp"))
+        .unwrap_or("")
+}
+
+fn is_gif_source(src: &str) -> bool {
+    source_extension(src).eq_ignore_ascii_case("gif")
+}
+
+fn is_animated_source(src: &str) -> bool {
+    let extension = source_extension(src);
+    extension.eq_ignore_ascii_case("gif") || extension.eq_ignore_ascii_case("webp")
 }
 
 fn request_width(width: f32, native: u32, ratio: f32) -> u32 {
@@ -342,20 +354,36 @@ impl PictureViewer {
             return;
         };
         let url = copy_url(&picture.img_src, picture.img_width, picture.img_height);
+        // Still pictures are re-encoded from the decoded preview. Animated pictures
+        // reuse the preview URL, whose encoded bytes the image client caches.
+        let preview = {
+            let preview_url = full_url(&picture.img_src, picture.img_width, picture.img_height);
+            crate::image_cache::comment_previews(cx)
+                .read(cx)
+                .get(&preview_url)
+                .filter(|image| !is_gif_source(&picture.img_src) && image.frame_count() <= 1)
+        };
         let client = cx.http_client();
         self.copy = Some(cx.spawn_in(window, async move |this, cx| {
-            let note = match fetch(client, url).await {
-                Some(bytes) => {
-                    let copied = cx
-                        .background_executor()
-                        .spawn(async move { copy_bytes(&bytes) })
-                        .await;
-                    match copied {
-                        Ok(()) => Notification::success("已复制图片"),
-                        Err(error) => Notification::error(error),
+            let copied = if let Some(preview) = preview {
+                match cx
+                    .background_executor()
+                    .spawn(async move { encode_png(&preview) })
+                    .await
+                {
+                    Some(png) => {
+                        cx.background_executor()
+                            .spawn(async move { copy_bytes(&png, "image/png") })
+                            .await
                     }
+                    None => copy_remote(client, url, cx.background_executor()).await,
                 }
-                None => Notification::error("复制图片失败"),
+            } else {
+                copy_remote(client, url, cx.background_executor()).await
+            };
+            let note = match copied {
+                Ok(()) => Notification::success("已复制图片"),
+                Err(error) => Notification::error(error),
             };
             let _ = this.update_in(cx, |_, window, cx| crate::toast::push(window, cx, note));
         }));
@@ -524,29 +552,32 @@ impl Render for PictureViewer {
     }
 }
 
-async fn fetch(client: Arc<dyn HttpClient>, url: String) -> Option<Vec<u8>> {
+async fn fetch(client: Arc<dyn HttpClient>, url: String) -> Option<(Vec<u8>, String)> {
     let response = client.get(&url, AsyncBody::empty(), true).await.ok()?;
     if !response.status().is_success() {
         return None;
     }
-    let image = response
+    let mime = response
         .headers()
         .get(http::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("image/"));
-    if !image {
-        return None;
-    }
+        .and_then(|value| value.split(';').next())
+        .map(str::trim)
+        .filter(|value| value.starts_with("image/"))
+        .map(str::to_owned)?;
     let mut body = response.into_body().take(MAX_COPY_BYTES as u64 + 1);
     let mut bytes = Vec::new();
     body.read_to_end(&mut bytes).await.ok()?;
     if bytes.is_empty() || bytes.len() > MAX_COPY_BYTES {
         return None;
     }
-    Some(bytes)
+    Some((bytes, mime))
 }
 
 fn copy_url(src: &str, width: u32, height: u32) -> String {
+    if is_animated_source(src) {
+        return full_url(src, width, height);
+    }
     let width = if width == 0 || height == 0 {
         FULL_WIDTH
     } else {
@@ -555,15 +586,146 @@ fn copy_url(src: &str, width: u32, height: u32) -> String {
     scaled_png(src, width)
 }
 
-fn copy_bytes(bytes: &[u8]) -> Result<(), &'static str> {
+fn encode_png(image: &RenderImage) -> Option<Vec<u8>> {
+    use image::{
+        ExtendedColorType, ImageEncoder as _,
+        codecs::png::{CompressionType, FilterType, PngEncoder},
+    };
+
+    let size = image.size(0);
+    let width = u32::try_from(size.width.0).ok()?;
+    let height = u32::try_from(size.height.0).ok()?;
+    let mut rgba = image.as_bytes(0)?.to_vec();
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Adaptive)
+        .write_image(&rgba, width, height, ExtendedColorType::Rgba8)
+        .ok()?;
+    Some(png)
+}
+
+async fn copy_remote(
+    client: Arc<dyn HttpClient>,
+    url: String,
+    executor: &BackgroundExecutor,
+) -> Result<(), &'static str> {
+    let Some((bytes, mime)) = fetch(client, url).await else {
+        return Err("复制图片失败");
+    };
+    executor.spawn(async move { copy_image(&bytes, &mime) }).await
+}
+
+// Nautilus rasterizes clipboard images to PNG; pasting a GIF as a file URI
+// keeps its frames.
+fn copy_image(bytes: &[u8], mime: &str) -> Result<(), &'static str> {
+    let extension = match mime {
+        "image/gif" => Some("gif"),
+        "image/webp" if is_animated_webp(bytes) => Some("webp"),
+        _ => None,
+    };
+    if extension.is_some_and(|extension| {
+        stage_clipboard_file(bytes, extension).is_ok_and(|path| copy_file(&path).is_ok())
+    }) {
+        return Ok(());
+    }
+    copy_bytes(bytes, mime)
+}
+
+fn is_animated_webp(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return false;
+    }
+    let mut offset = 12;
+    while offset + 8 <= bytes.len() {
+        let id = &bytes[offset..offset + 4];
+        let len = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        if id == b"ANIM" {
+            return true;
+        }
+        if id == b"VP8X" && offset + 9 <= bytes.len() && bytes[offset + 8] & 0x02 != 0 {
+            return true;
+        }
+        offset = offset.saturating_add(8).saturating_add(len).saturating_add(len & 1);
+    }
+    false
+}
+
+fn stage_clipboard_file(bytes: &[u8], extension: &str) -> std::io::Result<PathBuf> {
+    let dir = clipboard_dir();
+    create_private_dir(&dir)?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let path = dir.join(format!("bilibili-{stamp:x}.{extension}"));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
+    file.write_all(bytes)?;
+    Ok(path)
+}
+
+fn clipboard_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("rigili-clipboard")
+}
+
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+fn copy_file(path: &Path) -> Result<(), &'static str> {
+    let mut uri = file_uri(path);
+    uri.push_str("\r\n");
+    copy_bytes(uri.as_bytes(), "text/uri-list")
+}
+
+fn file_uri(path: &Path) -> String {
+    const HEX: [u8; 16] = *b"0123456789ABCDEF";
+    let mut uri = String::from("file://");
+    for &byte in path.to_string_lossy().as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~') {
+            uri.push(char::from(byte));
+        } else {
+            uri.push('%');
+            uri.push(char::from(HEX[usize::from(byte >> 4)]));
+            uri.push(char::from(HEX[usize::from(byte & 0xf)]));
+        }
+    }
+    uri
+}
+
+fn copy_bytes(bytes: &[u8], mime: &str) -> Result<(), &'static str> {
     let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
     let mut command = if wayland {
         let mut command = Command::new("wl-copy");
-        command.args(["--type", "image/png"]);
+        command.args(["--type", mime]);
         command
     } else {
         let mut command = Command::new("xclip");
-        command.args(["-selection", "clipboard", "-t", "image/png", "-i"]);
+        command.args(["-selection", "clipboard", "-t", mime, "-i"]);
         command
     };
     let mut child = command
@@ -598,12 +760,20 @@ fn full_url(src: &str, width: u32, height: u32) -> String {
     // long edge, the height and the pixel count so the CDN returns a
     // proportional copy that still fits the viewer's budget.
     if width == 0 || height == 0 {
-        return scaled(src, FULL_WIDTH);
+        return preview_url(src, FULL_WIDTH);
     }
     if preview_scale(width, height) >= 1. {
         return normalize_url(src);
     }
-    scaled(src, preview_size(width, height).0)
+    preview_url(src, preview_size(width, height).0)
+}
+
+fn preview_url(src: &str, width: u32) -> String {
+    if is_gif_source(src) {
+        scaled_gif(src, width)
+    } else {
+        scaled(src, width)
+    }
 }
 
 fn preview_scale(width: u32, height: u32) -> f32 {
@@ -676,15 +846,16 @@ fn zoom_pan(stage: (f32, f32), pan: Point<Pixels>, old: f32, new: f32) -> Point<
 #[cfg(test)]
 mod tests {
     use super::{
-        PictureViewer, clamp_pan, copy_url, fit, fit_scale, full_url, limits, request_width,
-        thumbnail_url, tile_size, zoom_pan,
+        PictureViewer, clamp_pan, copy_url, encode_png, file_uri, fit, fit_scale, full_url,
+        is_animated_webp, limits, request_width, thumbnail_url, tile_size, zoom_pan,
     };
+    use std::path::Path;
     use gpui_kit::base::v_flex;
     use gpui_kit::prelude::*;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{
-        Bounds, Entity, ScrollDelta, TestAppContext, Window, WindowBounds, WindowOptions, div, point,
-        px, size,
+        Bounds, Entity, RenderImage, ScrollDelta, TestAppContext, Window, WindowBounds,
+        WindowOptions, div, point, px, size,
     };
     use rigili_bilibili::CommentPicture;
 
@@ -995,21 +1166,93 @@ mod tests {
     #[test]
     fn copies_png_at_a_bounded_width() {
         assert_eq!(
-            copy_url("//i0.hdslb.com/bfs/new_dyn/a.webp", 800, 600),
-            "https://i0.hdslb.com/bfs/new_dyn/a.webp@800w.png"
+            copy_url("//i0.hdslb.com/bfs/new_dyn/a.jpg", 800, 600),
+            "https://i0.hdslb.com/bfs/new_dyn/a.jpg@800w.png"
+        );
+        assert_eq!(
+            copy_url("//i0.hdslb.com/bfs/new_dyn/a.jpg", 2000, 600),
+            "https://i0.hdslb.com/bfs/new_dyn/a.jpg@1280w.png"
+        );
+        assert_eq!(
+            copy_url("//i0.hdslb.com/bfs/new_dyn/a.jpg", 600, 2000),
+            "https://i0.hdslb.com/bfs/new_dyn/a.jpg@600w.png"
+        );
+        assert_eq!(
+            copy_url("//i0.hdslb.com/bfs/new_dyn/a.jpg", 0, 0),
+            "https://i0.hdslb.com/bfs/new_dyn/a.jpg@1280w.png"
+        );
+    }
+
+    #[test]
+    fn detects_animated_webp_sources() {
+        fn webp(flags: u8) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"RIFF");
+            bytes.extend_from_slice(&22u32.to_le_bytes());
+            bytes.extend_from_slice(b"WEBP");
+            bytes.extend_from_slice(b"VP8X");
+            bytes.extend_from_slice(&10u32.to_le_bytes());
+            bytes.push(flags);
+            bytes.extend_from_slice(&[0; 9]);
+            bytes
+        }
+
+        assert!(is_animated_webp(&webp(0x02)));
+        assert!(!is_animated_webp(&webp(0x00)));
+        assert!(!is_animated_webp(b"RIFF"));
+        assert!(!is_animated_webp(b"GIF89a"));
+    }
+
+    #[test]
+    fn builds_file_uris_for_animated_copies() {
+        assert_eq!(
+            file_uri(Path::new(
+                "/run/user/1000/rigili-clipboard/bilibili-1a2b.gif"
+            )),
+            "file:///run/user/1000/rigili-clipboard/bilibili-1a2b.gif"
+        );
+        assert_eq!(
+            file_uri(Path::new("/tmp/a b/动图.gif")),
+            "file:///tmp/a%20b/%E5%8A%A8%E5%9B%BE.gif"
+        );
+    }
+
+    #[test]
+    fn copies_animated_pictures_at_their_preview_url() {
+        assert_eq!(
+            copy_url("//i0.hdslb.com/bfs/new_dyn/a.gif", 800, 600),
+            "https://i0.hdslb.com/bfs/new_dyn/a.gif"
+        );
+        assert_eq!(
+            copy_url("//i0.hdslb.com/bfs/new_dyn/a.gif@320w_1c.webp", 800, 600),
+            "https://i0.hdslb.com/bfs/new_dyn/a.gif@320w_1c.webp"
+        );
+        assert_eq!(
+            copy_url("//i0.hdslb.com/bfs/new_dyn/a.gif", 2000, 600),
+            "https://i0.hdslb.com/bfs/new_dyn/a.gif@1280w.gif"
         );
         assert_eq!(
             copy_url("//i0.hdslb.com/bfs/new_dyn/a.webp", 2000, 600),
-            "https://i0.hdslb.com/bfs/new_dyn/a.webp@1280w.png"
+            "https://i0.hdslb.com/bfs/new_dyn/a.webp@1280w.webp"
         );
-        assert_eq!(
-            copy_url("//i0.hdslb.com/bfs/new_dyn/a.webp", 600, 2000),
-            "https://i0.hdslb.com/bfs/new_dyn/a.webp@600w.png"
-        );
-        assert_eq!(
-            copy_url("//i0.hdslb.com/bfs/new_dyn/a.webp", 0, 0),
-            "https://i0.hdslb.com/bfs/new_dyn/a.webp@1280w.png"
-        );
+    }
+
+    #[test]
+    fn encodes_preview_frames_as_png() {
+        let mut bgra = vec![0u8; 2 * 2 * 4];
+        for pixel in bgra.as_chunks_mut::<4>().0 {
+            *pixel = [255, 0, 0, 255];
+        }
+        let image = RenderImage::new([image::Frame::new(
+            image::RgbaImage::from_raw(2, 2, bgra).expect("frame"),
+        )]);
+
+        let png = encode_png(&image).expect("png");
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let decoded = image::load_from_memory(&png)
+            .expect("decoded png")
+            .to_rgba8();
+        assert_eq!(decoded.get_pixel(0, 0).0, [0, 0, 255, 255]);
     }
 
     #[test]
@@ -1033,6 +1276,18 @@ mod tests {
         assert_eq!(
             full_url("//i0.hdslb.com/bfs/new_dyn/a.png", 0, 0),
             "https://i0.hdslb.com/bfs/new_dyn/a.png@1280w.webp"
+        );
+        assert_eq!(
+            full_url("//i0.hdslb.com/bfs/new_dyn/a.gif", 800, 600),
+            "https://i0.hdslb.com/bfs/new_dyn/a.gif"
+        );
+        assert_eq!(
+            full_url("//i0.hdslb.com/bfs/new_dyn/a.gif", 2000, 600),
+            "https://i0.hdslb.com/bfs/new_dyn/a.gif@1280w.gif"
+        );
+        assert_eq!(
+            full_url("//i0.hdslb.com/bfs/new_dyn/a.gif", 0, 0),
+            "https://i0.hdslb.com/bfs/new_dyn/a.gif@1280w.gif"
         );
     }
 }
