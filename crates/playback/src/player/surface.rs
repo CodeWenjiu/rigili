@@ -12,6 +12,7 @@ use gpui_kit::*;
 use rigili_bilibili::{Chapter, SubtitleFile, SubtitleTrack, VideoPage, VideoShot};
 use rigili_player::{OsdOverlay, PlaybackPhase, Player, PlayerStatus};
 
+use super::cdn;
 use super::controls::VolumePopup;
 use super::danmaku;
 use crate::request::{AudioKind, AudioTrack, Streams, VideoQuality};
@@ -54,11 +55,29 @@ const PRECISE_VOLUME_STEP: f32 = 2.0;
 const HOLD_SPEED: f64 = 4.0;
 const HOLD_DELAY: Duration = Duration::from_millis(250);
 const SEEK_STEP: f64 = 5.0;
+const LOADING_SWITCH_AFTER: Duration = Duration::from_millis(1200);
+const LOADING_FAILOVER: Duration = Duration::from_secs(5);
+const STALL_GRACE: Duration = Duration::from_millis(2500);
+const AUDIO_GRACE: Duration = Duration::from_millis(2500);
+const SWITCH_COOLDOWN: Duration = Duration::from_secs(5);
+const FAILOVER_MEMORY: Duration = Duration::from_secs(20);
+const STABLE_WINDOW: Duration = Duration::from_secs(30);
+const MAX_CDN_SWITCHES: u8 = 4;
+const MAX_AUDIO_ATTEMPTS: u8 = 3;
+const AUDIO_NOTICE: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Copy)]
 enum Notice {
     Speed(f64),
     Volume(f64),
+    Audio,
+    AudioFallback,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Failover {
+    Video,
+    Audio,
 }
 
 struct SpeedHold {
@@ -116,6 +135,18 @@ pub(super) struct PlayerView {
     focus: FocusHandle,
     speed_hold: Option<SpeedHold>,
     speed_hold_generation: u64,
+    cdn: Option<cdn::Session>,
+    cdn_enabled: bool,
+    cdn_scores: cdn::Scores,
+    cdn_switches: u8,
+    last_cdn_switch: Option<Instant>,
+    loading_since: Option<Instant>,
+    buffering_since: Option<Instant>,
+    audio_missing_since: Option<Instant>,
+    stable_since: Option<Instant>,
+    last_stall_failover: Option<(Failover, Instant)>,
+    audio_attempts: u8,
+    audio_given_up: bool,
     pub(super) danmaku_layer: danmaku::DanmakuLayer,
     pub(super) danmaku_input: Entity<gpui_kit::component::input::InputState>,
     pub(super) danmaku_source: Option<danmaku::DanmakuSource>,
@@ -275,6 +306,18 @@ impl PlayerView {
             focus,
             speed_hold: None,
             speed_hold_generation: 0,
+            cdn: None,
+            cdn_enabled: false,
+            cdn_scores: cdn::Scores::default(),
+            cdn_switches: 0,
+            last_cdn_switch: None,
+            loading_since: None,
+            buffering_since: None,
+            audio_missing_since: None,
+            stable_since: None,
+            last_stall_failover: None,
+            audio_attempts: 0,
+            audio_given_up: false,
             danmaku_layer,
             danmaku_input,
             danmaku_source: None,
@@ -332,6 +375,7 @@ impl PlayerView {
         if let Some(frame) = self.frame.take() {
             self.retired_frames.push(frame);
         }
+        self.suspend_cdn();
         self.live = live;
         self.seeking = None;
         self.chapters.clear();
@@ -382,6 +426,7 @@ impl PlayerView {
                 native.visible = false;
             }
         }
+        self.start_cdn(cx);
         cx.notify();
     }
 
@@ -396,6 +441,7 @@ impl PlayerView {
             self.status.speed = hold.previous;
             self.player.set_speed(hold.previous);
         }
+        self.suspend_cdn();
         self.seeking = None;
         self.notice = None;
         self.bar_overlays.close_all();
@@ -411,6 +457,7 @@ impl PlayerView {
         self.player
             .switch_video(&streams.video, audio.as_deref(), start, paused);
         self.last_activity = Instant::now();
+        self.start_cdn(cx);
         cx.notify();
     }
 
@@ -432,6 +479,8 @@ impl PlayerView {
         };
         let start = self.seeking.unwrap_or(self.status.time_pos).max(0.0);
         let paused = self.status.paused;
+        let audio = self.audio_to_load().map(str::to_owned);
+        self.suspend_cdn();
         self.selected_quality = id;
         self.bar_overlays.close_all();
         crate::settings::update(cx, |settings| settings.preferred_quality = Some(id));
@@ -440,29 +489,28 @@ impl PlayerView {
         self.status.phase = PlaybackPhase::Loading;
         self.status.error = None;
         self.player
-            .switch_video(&quality.url, self.selected_audio_url(), start, paused);
+            .switch_video(&quality.url, audio.as_deref(), start, paused);
+        self.start_cdn(cx);
         cx.notify();
     }
 
-    fn selected_audio_url(&self) -> Option<&str> {
-        let kind = self.selected_audio?;
-        self.audio_tracks
-            .iter()
-            .find(|track| track.kind == kind)
-            .map(|track| track.url.as_str())
-    }
-
     pub(super) fn switch_audio(&mut self, kind: AudioKind, cx: &mut Context<Self>) {
-        if self.live || self.selected_audio == Some(kind) {
+        if self.live || (self.selected_audio == Some(kind) && !self.audio_given_up) {
             return;
         }
         let Some(track) = self.audio_tracks.iter().find(|track| track.kind == kind) else {
             return;
         };
-        self.player.set_audio(&track.url);
+        self.player.replace_audio(&track.url);
         self.selected_audio = Some(kind);
+        self.audio_given_up = false;
+        self.audio_attempts = 0;
+        self.audio_missing_since = None;
+        self.last_cdn_switch = None;
+        self.cdn_switches = 0;
         self.bar_overlays.set(BarOverlay::Audio, false);
         crate::settings::update(cx, |settings| settings.preferred_audio = kind);
+        self.restart_cdn(cx);
         cx.notify();
     }
 
@@ -613,10 +661,17 @@ impl PlayerView {
     }
 
     pub(super) fn adopt_streams(&mut self, streams: &Streams, cx: &mut Context<Self>) {
+        self.suspend_cdn();
         self.qualities.clone_from(&streams.qualities);
         self.selected_quality = streams.video_id;
         self.audio_tracks.clone_from(&streams.audio_tracks);
         self.selected_audio = streams.audio_kind;
+        if self.status.audio_codec.is_none()
+            && let Some(audio) = self.audio_to_load().map(str::to_owned)
+        {
+            self.player.replace_audio(&audio);
+        }
+        self.start_cdn(cx);
         cx.notify();
     }
 
@@ -626,6 +681,7 @@ impl PlayerView {
         }
         streams.video_id = self.selected_quality;
         streams.audio_kind = self.selected_audio;
+        streams.audio_tracks.clone_from(&self.audio_tracks);
         streams.qualities.clone_from(&self.qualities);
         if let Some(quality) = self
             .qualities
@@ -633,6 +689,406 @@ impl PlayerView {
             .find(|quality| quality.id == self.selected_quality)
         {
             streams.video.clone_from(&quality.url);
+        }
+    }
+
+    pub(super) fn suspend_cdn(&mut self) {
+        self.cdn = None;
+        self.cdn_enabled = false;
+        self.cdn_scores.clear();
+        self.cdn_switches = 0;
+        self.last_cdn_switch = None;
+        self.loading_since = None;
+        self.buffering_since = None;
+        self.audio_missing_since = None;
+        self.stable_since = None;
+        self.last_stall_failover = None;
+        self.audio_attempts = 0;
+        self.audio_given_up = false;
+    }
+
+    fn restart_cdn(&mut self, cx: &mut Context<Self>) {
+        self.suspend_cdn();
+        self.start_cdn(cx);
+    }
+
+    fn start_cdn(&mut self, cx: &mut Context<Self>) {
+        self.cdn = None;
+        self.cdn_scores.clear();
+        if self.live {
+            self.cdn_enabled = false;
+            return;
+        }
+        self.cdn_enabled = true;
+        let Ok(client) = rigili_core::client::get(cx) else {
+            return;
+        };
+        let plan = self.cdn_plan();
+        self.cdn = cdn::Session::start(&*cx, client, plan);
+    }
+
+    fn cdn_plan(&self) -> cdn::Plan {
+        let video = self
+            .qualities
+            .iter()
+            .find(|quality| quality.id == self.selected_quality)
+            .map(|quality| {
+                cdn::candidates(&quality.candidates, |url| {
+                    cdn::Candidate::video(url, quality.bandwidth)
+                })
+            })
+            .unwrap_or_default();
+        let audio = if self.audio_given_up {
+            Vec::new()
+        } else {
+            self.selected_audio
+                .and_then(|kind| self.audio_tracks.iter().find(|track| track.kind == kind))
+                .map(|track| {
+                    cdn::candidates(&track.candidates, |url| {
+                        cdn::Candidate::audio(url, track.bandwidth)
+                    })
+                })
+                .unwrap_or_default()
+        };
+        cdn::Plan { video, audio }
+    }
+
+    fn video_candidates(&self) -> Vec<cdn::Candidate> {
+        self.qualities
+            .iter()
+            .find(|quality| quality.id == self.selected_quality)
+            .map(|quality| {
+                cdn::candidates(&quality.candidates, |url| {
+                    cdn::Candidate::video(url, quality.bandwidth)
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    fn audio_candidates(&self) -> Vec<cdn::Candidate> {
+        self.selected_audio
+            .and_then(|kind| self.audio_tracks.iter().find(|track| track.kind == kind))
+            .map(|track| {
+                cdn::candidates(&track.candidates, |url| {
+                    cdn::Candidate::audio(url, track.bandwidth)
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    fn current_video_url(&self) -> Option<&str> {
+        self.qualities
+            .iter()
+            .find(|quality| quality.id == self.selected_quality)
+            .map(|quality| quality.url.as_str())
+    }
+
+    fn current_audio_url(&self) -> Option<&str> {
+        let kind = self.selected_audio?;
+        self.audio_tracks
+            .iter()
+            .find(|track| track.kind == kind)
+            .map(|track| track.url.as_str())
+    }
+
+    fn audio_to_load(&self) -> Option<&str> {
+        if self.audio_given_up {
+            None
+        } else {
+            self.current_audio_url()
+        }
+    }
+
+    fn can_switch(&self) -> bool {
+        self.cdn_switches < MAX_CDN_SWITCHES
+            && self
+                .last_cdn_switch
+                .is_none_or(|at| at.elapsed() >= SWITCH_COOLDOWN)
+    }
+
+    fn switch_to_best_video(&mut self, cx: &mut Context<Self>) {
+        if !self.can_switch() {
+            return;
+        }
+        let Some(current) = self.current_video_url().map(str::to_owned) else {
+            return;
+        };
+        let Some(best) = self
+            .cdn_scores
+            .best(cdn::Kind::Video, Some(&current))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(candidate) = self
+            .video_candidates()
+            .into_iter()
+            .find(|candidate| candidate.url == best.url)
+        else {
+            return;
+        };
+        if !self.cdn_scores.should_switch(
+            cdn::Kind::Video,
+            &current,
+            &best,
+            candidate.required_rate,
+        ) {
+            return;
+        }
+        self.switch_video_to(&best.url, cx);
+    }
+
+    fn failover_playback(&mut self, cx: &mut Context<Self>) {
+        if !self.can_switch() {
+            return;
+        }
+        let audio_stalled = matches!(
+            self.status.phase,
+            PlaybackPhase::Loading | PlaybackPhase::Playing | PlaybackPhase::Buffering
+        ) && self.selected_audio.is_some()
+            && !self.audio_given_up
+            && self.status.audio_codec.is_none();
+        if audio_stalled && self.failover_audio(cx) {
+            self.last_stall_failover = Some((Failover::Audio, Instant::now()));
+            return;
+        }
+        let prefer_audio = matches!(
+            self.last_stall_failover,
+            Some((Failover::Video, at)) if at.elapsed() < FAILOVER_MEMORY
+        );
+        let order = if prefer_audio {
+            [Failover::Audio, Failover::Video]
+        } else {
+            [Failover::Video, Failover::Audio]
+        };
+        for action in order {
+            let switched = match action {
+                Failover::Video => self.failover_video(cx),
+                Failover::Audio => self.failover_audio(cx),
+            };
+            if switched {
+                self.last_stall_failover = Some((action, Instant::now()));
+                return;
+            }
+        }
+    }
+
+    fn failover_video(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.can_switch() {
+            return false;
+        }
+        let candidates = self.video_candidates();
+        let Some(current) = self.current_video_url().map(str::to_owned) else {
+            return false;
+        };
+        let Some(next) = cdn::next_url(
+            &candidates,
+            &current,
+            &self.cdn_scores,
+            cdn::Kind::Video,
+        )
+        .map(str::to_owned)
+        else {
+            return false;
+        };
+        self.switch_video_to(&next, cx);
+        true
+    }
+
+    fn failover_audio(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.audio_given_up || self.selected_audio.is_none() || !self.can_switch() {
+            return false;
+        }
+        self.audio_attempts = self.audio_attempts.saturating_add(1);
+        let candidates = self.audio_candidates();
+        let current = self.current_audio_url().map(str::to_owned);
+        let next = current
+            .as_deref()
+            .and_then(|current| {
+                cdn::next_url(&candidates, current, &self.cdn_scores, cdn::Kind::Audio)
+            })
+            .map(str::to_owned);
+        let Some(next) = next else {
+            self.give_up_audio(cx);
+            return true;
+        };
+        if self.audio_attempts > MAX_AUDIO_ATTEMPTS {
+            self.give_up_audio(cx);
+            return true;
+        }
+        self.switch_audio_to(&next, cx);
+        true
+    }
+
+    fn give_up_audio(&mut self, cx: &mut Context<Self>) {
+        if self.selected_audio != Some(AudioKind::Regular)
+            && let Some(track) = self
+                .audio_tracks
+                .iter()
+                .find(|track| track.kind == AudioKind::Regular)
+                .cloned()
+        {
+            self.selected_audio = Some(AudioKind::Regular);
+            self.audio_given_up = false;
+            self.audio_attempts = 0;
+            self.audio_missing_since = None;
+            self.player.replace_audio(&track.url);
+            self.notice = Some((Notice::AudioFallback, Instant::now() + AUDIO_NOTICE));
+            self.restart_cdn(cx);
+            cx.notify();
+            return;
+        }
+        self.audio_given_up = true;
+        self.audio_missing_since = None;
+        self.player.clear_audio();
+        self.notice = Some((Notice::Audio, Instant::now() + AUDIO_NOTICE));
+        cx.notify();
+    }
+
+    fn switch_video_to(&mut self, url: &str, cx: &mut Context<Self>) {
+        let Some(quality) = self
+            .qualities
+            .iter_mut()
+            .find(|quality| quality.id == self.selected_quality)
+        else {
+            return;
+        };
+        if quality.url == url {
+            return;
+        }
+        let previous = rigili_monitor::host(&quality.url).to_owned();
+        quality.url = url.to_owned();
+        rigili_monitor::monitor!(
+            "cdn",
+            "switch Video host={previous} -> {}",
+            rigili_monitor::host(url)
+        );
+        let start = self.seeking.unwrap_or(self.status.time_pos).max(0.0);
+        let paused = self.status.paused;
+        let audio = self.audio_to_load().map(str::to_owned);
+        self.play_anchor = Some((start, Instant::now()));
+        self.seek_danmaku(start, cx);
+        self.status.phase = PlaybackPhase::Loading;
+        self.status.error = None;
+        self.loading_since = None;
+        self.buffering_since = None;
+        self.audio_missing_since = None;
+        self.audio_attempts = 0;
+        self.player.switch_video(url, audio.as_deref(), start, paused);
+        self.cdn = None;
+        self.cdn_switches = self.cdn_switches.saturating_add(1);
+        self.last_cdn_switch = Some(Instant::now());
+        cx.notify();
+    }
+
+    fn switch_audio_to(&mut self, url: &str, cx: &mut Context<Self>) {
+        let Some(kind) = self.selected_audio else {
+            return;
+        };
+        let Some(track) = self
+            .audio_tracks
+            .iter_mut()
+            .find(|track| track.kind == kind)
+        else {
+            return;
+        };
+        if track.url == url {
+            return;
+        }
+        let previous = rigili_monitor::host(&track.url).to_owned();
+        track.url = url.to_owned();
+        rigili_monitor::monitor!(
+            "cdn",
+            "switch Audio host={previous} -> {}",
+            rigili_monitor::host(url)
+        );
+        self.player.replace_audio(url);
+        self.cdn = None;
+        self.audio_missing_since = None;
+        self.cdn_switches = self.cdn_switches.saturating_add(1);
+        self.last_cdn_switch = Some(Instant::now());
+        cx.notify();
+    }
+
+    // Switching a healthy stream reloads the demuxer, so probes only steer a slow
+    // load; playback keeps its host until it actually stalls.
+    fn maintain_cdn(&mut self, cx: &mut Context<Self>) {
+        if !self.cdn_enabled {
+            return;
+        }
+        while let Some(update) = self.cdn.as_ref().and_then(cdn::Session::try_recv) {
+            rigili_monitor::monitor!(
+                "cdn",
+                "update {:?} host={} {:.0}KiB/s",
+                update.kind,
+                rigili_monitor::host(&update.measurement.url),
+                update.measurement.bytes_per_second / 1024.0
+            );
+            self.cdn_scores.record(update.kind, update.measurement);
+        }
+
+        if self.live {
+            return;
+        }
+        let now = Instant::now();
+        let active = !self.status.paused;
+
+        if self.status.phase == PlaybackPhase::Loading && active {
+            let since = *self.loading_since.get_or_insert(now);
+            if now.duration_since(since) >= LOADING_FAILOVER {
+                self.failover_playback(cx);
+                if self.status.phase == PlaybackPhase::Loading {
+                    self.loading_since = Some(now);
+                }
+            } else if now.duration_since(since) >= LOADING_SWITCH_AFTER {
+                self.switch_to_best_video(cx);
+            }
+        } else {
+            self.loading_since = None;
+        }
+
+        if self.status.phase == PlaybackPhase::Buffering && active {
+            let since = *self.buffering_since.get_or_insert(now);
+            if now.duration_since(since) >= STALL_GRACE {
+                self.failover_playback(cx);
+                if self.status.phase == PlaybackPhase::Buffering {
+                    self.buffering_since = Some(now);
+                }
+            }
+        } else {
+            self.buffering_since = None;
+        }
+
+        let audio_missing = self.selected_audio.is_some()
+            && !self.audio_given_up
+            && self.status.audio_codec.is_none()
+            && active
+            && matches!(
+                self.status.phase,
+                PlaybackPhase::Playing | PlaybackPhase::Buffering
+            );
+        if audio_missing {
+            let since = *self.audio_missing_since.get_or_insert(now);
+            if now.duration_since(since) >= AUDIO_GRACE {
+                self.audio_missing_since = None;
+                self.failover_audio(cx);
+            }
+        } else {
+            self.audio_missing_since = None;
+            if self.status.audio_codec.is_some() {
+                self.audio_attempts = 0;
+            }
+        }
+
+        if self.status.phase == PlaybackPhase::Playing && active {
+            let since = *self.stable_since.get_or_insert(now);
+            if now.duration_since(since) >= STABLE_WINDOW {
+                self.cdn_switches = 0;
+                self.last_stall_failover = None;
+                self.stable_since = Some(now);
+            }
+        } else {
+            self.stable_since = None;
         }
     }
 

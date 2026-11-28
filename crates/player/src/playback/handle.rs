@@ -49,9 +49,10 @@ pub(super) enum Command {
         paused: bool,
     },
     TogglePause,
-    SetAudio {
+    ReplaceAudio {
         audio: String,
     },
+    ClearAudio,
     Stop,
     Seek(f64),
     Restart,
@@ -148,10 +149,14 @@ impl Player {
         self.send(Command::TogglePause);
     }
 
-    pub fn set_audio(&self, audio: &str) {
-        self.send(Command::SetAudio {
+    pub fn replace_audio(&self, audio: &str) {
+        self.send(Command::ReplaceAudio {
             audio: audio.to_owned(),
         });
+    }
+
+    pub fn clear_audio(&self) {
+        self.send(Command::ClearAudio);
     }
 
     /// Unloads the current file so mpv releases its demuxer and decoder buffers.

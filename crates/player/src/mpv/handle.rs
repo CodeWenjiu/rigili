@@ -307,6 +307,8 @@ impl Mpv {
         let state = CacheState {
             duration: map_f64(&node, b"cache-duration").unwrap_or_default(),
             raw_input_rate: map_f64(&node, b"raw-input-rate").unwrap_or_default(),
+            video_duration: stream_cache_duration(&node, b"video").unwrap_or_default(),
+            audio_duration: stream_cache_duration(&node, b"audio").unwrap_or_default(),
             underrun: map_get(&node, b"underrun")
                 .and_then(node_flag)
                 .unwrap_or_default(),
@@ -368,6 +370,13 @@ fn seekable_ranges(node: &MpvNode) -> Vec<BufferedRange> {
     node_values(ranges).iter().filter_map(range_entry).collect()
 }
 
+fn stream_cache_duration(node: &MpvNode, kind: &[u8]) -> Option<f64> {
+    node_values(map_get(node, b"ts-per-stream")?)
+        .iter()
+        .find(|entry| map_get(entry, b"type").and_then(node_string) == Some(kind))
+        .and_then(|entry| map_f64(entry, b"cache-duration"))
+}
+
 fn range_entry(node: &MpvNode) -> Option<BufferedRange> {
     let start = node_f64(map_get(node, b"start")?)?;
     let end = node_f64(map_get(node, b"end")?)?;
@@ -413,6 +422,17 @@ fn node_f64(node: &MpvNode) -> Option<f64> {
     }
 }
 
+fn node_string(node: &MpvNode) -> Option<&[u8]> {
+    if node.format != MPV_FORMAT_STRING {
+        return None;
+    }
+    let pointer = unsafe { node.value.string };
+    if pointer.is_null() {
+        return None;
+    }
+    Some(unsafe { CStr::from_ptr(pointer) }.to_bytes())
+}
+
 fn node_flag(node: &MpvNode) -> Option<bool> {
     match node.format {
         MPV_FORMAT_FLAG => Some(unsafe { node.value.flag } != 0),
@@ -428,6 +448,8 @@ fn map_f64(node: &MpvNode, name: &[u8]) -> Option<f64> {
 pub(crate) struct CacheState {
     pub(crate) duration: f64,
     pub(crate) raw_input_rate: f64,
+    pub(crate) video_duration: f64,
+    pub(crate) audio_duration: f64,
     pub(crate) underrun: bool,
     pub(crate) idle: bool,
 }

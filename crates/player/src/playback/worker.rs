@@ -33,6 +33,7 @@ const GENERATION_MASK: u64 = !AUDIO_ADD_TAG;
 
 const STATUS_INTERVAL: Duration = Duration::from_millis(100);
 const MONITOR_INTERVAL: Duration = Duration::from_secs(1);
+const AUDIO_ADD_TIMEOUT: Duration = Duration::from_secs(5);
 const LOADING_WAIT: Duration = Duration::from_millis(10);
 const IDLE_WAIT: Duration = Duration::from_millis(100);
 
@@ -145,7 +146,7 @@ pub(super) fn run_worker(
                     // its video has finished loading, so both demuxers share the
                     // network latency instead of running one after the other.
                     if let Some(audio) = state.pending_audio.take() {
-                        state.request_audio(&mpv, audio, &status);
+                        state.request_audio(&mpv, audio);
                     }
                 }
                 MPV_EVENT_COMMAND_REPLY => {
@@ -162,9 +163,6 @@ pub(super) fn run_worker(
                                 "mpv",
                                 "audio-add failed after {elapsed:?}: {error}"
                             );
-                            mutate_status(&status, |status| {
-                                status.error = Some(error.to_string());
-                            });
                         } else {
                             rigili_monitor::monitor!("mpv", "audio added after {elapsed:?}");
                         }
@@ -212,7 +210,7 @@ pub(super) fn run_worker(
                         state.current_entry = None;
                         state.loading = false;
                         state.load_started = None;
-                        state.audio_requested = None;
+                        state.cancel_audio(&mpv);
                         state.first_frame_at = None;
                         state.native_frame = false;
                         let error = event::end_file_error(&event);
@@ -287,6 +285,18 @@ pub(super) fn run_worker(
         }
 
         if last_status.elapsed() >= STATUS_INTERVAL {
+            if state
+                .audio_requested
+                .is_some_and(|started| started.elapsed() >= AUDIO_ADD_TIMEOUT)
+            {
+                mpv.abort_async_command(AUDIO_ADD_TAG | state.generation);
+                state.audio_requested = None;
+                state.generation = state.generation.wrapping_add(1);
+                rigili_monitor::monitor!(
+                    "mpv",
+                    "audio-add timed out and was aborted after {AUDIO_ADD_TIMEOUT:?}"
+                );
+            }
             update_status(&mpv, &status, state.loading);
             last_status = Instant::now();
             if rigili_monitor::enabled() {
@@ -352,11 +362,7 @@ impl State {
                 self.native_frame = false;
                 self.last_monitor = None;
                 self.current_entry = None;
-                if self.audio_requested.take().is_some() {
-                    mpv.abort_async_command(AUDIO_ADD_TAG | self.generation);
-                }
-                self.generation = self.generation.wrapping_add(1);
-                self.audio_requested = None;
+                self.cancel_audio(mpv);
                 self.pending_audio = audio;
                 self.pending_seek = start;
                 self.pending_pause = paused;
@@ -389,11 +395,24 @@ impl State {
                 }
                 self.needs_redraw = true;
             }
-            Command::SetAudio { audio } => {
+            Command::ReplaceAudio { audio } => {
+                self.cancel_audio(mpv);
                 if self.current_entry.is_some() {
-                    self.request_audio(mpv, audio, status);
+                    if let Err(error) = mpv.command(&["audio-remove"]) {
+                        rigili_monitor::monitor!("mpv", "audio-remove failed: {error}");
+                    }
+                    self.request_audio(mpv, audio);
                 } else {
                     self.pending_audio = Some(audio);
+                }
+            }
+            Command::ClearAudio => {
+                self.cancel_audio(mpv);
+                self.pending_audio = None;
+                if self.current_entry.is_some()
+                    && let Err(error) = mpv.command(&["audio-remove"])
+                {
+                    rigili_monitor::monitor!("mpv", "audio-remove failed: {error}");
                 }
             }
             Command::TogglePause => {
@@ -410,7 +429,7 @@ impl State {
                 }
             }
             Command::Stop => {
-                self.generation = self.generation.wrapping_add(1);
+                self.cancel_audio(mpv);
                 let _ = mpv.set_osd_overlay(None);
                 self.pending_audio.take();
                 self.pending_seek = None;
@@ -521,22 +540,27 @@ impl State {
         ControlFlow::Continue(())
     }
 
-    fn request_audio(&mut self, mpv: &Mpv, audio: String, status: &StatusSlot) {
+    fn request_audio(&mut self, mpv: &Mpv, audio: String) {
+        let host = rigili_monitor::host(&audio);
         match mpv.command_async(
             &["audio-add", audio.as_str(), "select"],
             AUDIO_ADD_TAG | self.generation,
         ) {
             Ok(()) => {
                 self.audio_requested = Some(Instant::now());
-                rigili_monitor::monitor!("mpv", "audio-add issued");
+                rigili_monitor::monitor!("mpv", "audio-add issued host={host}");
             }
             Err(error) => {
-                rigili_monitor::monitor!("mpv", "audio-add failed: {error}");
-                mutate_status(status, |status| {
-                    status.error = Some(error.to_string());
-                });
+                rigili_monitor::monitor!("mpv", "audio-add failed for host={host}: {error}");
             }
         }
+    }
+
+    fn cancel_audio(&mut self, mpv: &Mpv) {
+        if self.audio_requested.take().is_some() {
+            mpv.abort_async_command(AUDIO_ADD_TAG | self.generation);
+        }
+        self.generation = self.generation.wrapping_add(1);
     }
 
     fn render(&mut self, mpv: &Mpv, render: &mut Renderer) -> Option<VideoFrame> {
@@ -603,7 +627,7 @@ impl State {
     }
 
     fn monitor(&mut self, mpv: &Mpv, status: &StatusSlot) {
-        let (phase, time_pos, duration, buffered, video_size) = {
+        let (phase, time_pos, duration, buffered, video_size, audio_codec) = {
             let current = lock(status);
             (
                 current.phase,
@@ -615,6 +639,7 @@ impl State {
                     .map(|range| range.end - range.start)
                     .unwrap_or_default(),
                 current.video_size,
+                current.audio_codec.clone(),
             )
         };
         let loaded_for = self.load_started.map(|started| started.elapsed());
@@ -646,7 +671,7 @@ impl State {
         let cache = mpv.cache_state().unwrap_or_default();
         rigili_monitor::monitor!(
             "mpv",
-            "phase={phase:?} pos={time_pos:.2}s duration={duration:.2}s buffered={buffered:.1}s loaded_for={loaded_for:?} cache={:.1}s rate={:.0}KiB/s underrun={} cache-idle={} paused-for-cache={} eof={} size={video_size:?} canvas={:?} viewport={:?} hwdec={} drops={}",
+            "phase={phase:?} pos={time_pos:.2}s duration={duration:.2}s buffered={buffered:.1}s loaded_for={loaded_for:?} cache={:.1}s rate={:.0}KiB/s underrun={} cache-idle={} paused-for-cache={} eof={} size={video_size:?} canvas={:?} viewport={:?} hwdec={} drops={} audio={} acache={:.1}s vcache={:.1}s audio-pts={:?}",
             cache.duration,
             cache.raw_input_rate / 1024.,
             cache.underrun,
@@ -658,7 +683,11 @@ impl State {
             self.viewport,
             mpv.get_property_string("hwdec-current")
                 .unwrap_or_else(|| "none".to_owned()),
-            mpv.get_property_i64("frame-drop-count").unwrap_or_default()
+            mpv.get_property_i64("frame-drop-count").unwrap_or_default(),
+            audio_codec.as_deref().unwrap_or("none"),
+            cache.audio_duration,
+            cache.video_duration,
+            mpv.get_property_double("audio-pts"),
         );
     }
 

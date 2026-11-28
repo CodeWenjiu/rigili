@@ -29,6 +29,18 @@ const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_CONCURRENT_REQUESTS: usize = 8;
 const COOKIE_URL: &str = "https://api.bilibili.com/";
 
+#[derive(Clone, Copy, Debug)]
+pub struct StreamProbe {
+    pub bytes: usize,
+    pub elapsed: Duration,
+}
+
+impl StreamProbe {
+    pub fn bytes_per_second(&self) -> f64 {
+        self.bytes as f64 / self.elapsed.as_secs_f64().max(f64::EPSILON)
+    }
+}
+
 #[derive(Clone)]
 pub struct Client {
     http: HttpClient,
@@ -294,15 +306,17 @@ impl Client {
         Ok(body.to_vec())
     }
 
-    pub async fn probe_stream(&self, url: &str) -> Option<Duration> {
-        const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-        const PROBE_BYTES: usize = 64 * 1024;
+    pub async fn probe_stream(&self, url: &str, max_bytes: usize) -> Option<StreamProbe> {
+        const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+        if max_bytes == 0 {
+            return None;
+        }
 
         let started = Instant::now();
         let mut response = self
             .http
             .get(url)
-            .header(RANGE, format!("bytes=0-{}", PROBE_BYTES - 1))
+            .header(RANGE, format!("bytes=0-{}", max_bytes - 1))
             .timeout(PROBE_TIMEOUT)
             .send()
             .await
@@ -312,14 +326,17 @@ impl Client {
         }
 
         let mut received = 0;
-        while received < PROBE_BYTES {
+        while received < max_bytes {
             match response.chunk().await {
                 Ok(Some(chunk)) => received += chunk.len(),
                 Ok(None) => break,
                 Err(_) => return None,
             }
         }
-        (received > 0).then(|| started.elapsed())
+        (received > 0).then_some(StreamProbe {
+            bytes: received,
+            elapsed: started.elapsed(),
+        })
     }
 
     async fn body(&self, url: &str, response: Response) -> Result<String, ApiError> {

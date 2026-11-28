@@ -549,6 +549,7 @@ impl PlayerWindow {
         } else if !status.paused {
             self.player.update(cx, |player, cx| player.toggle_pause(cx));
         }
+        self.player.update(cx, |player, _| player.suspend_cdn());
         self.session = None;
         self.epoch = self.epoch.wrapping_add(1);
     }
@@ -1624,6 +1625,8 @@ mod tests {
             label: format!("{id}P"),
             short_label: format!("{id}P"),
             url: url.into(),
+            candidates: Vec::new(),
+            bandwidth: 0,
         };
         let mut streams = Streams {
             video: "high".into(),

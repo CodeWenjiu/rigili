@@ -83,6 +83,8 @@ impl PlayerView {
             }
         }
 
+        self.maintain_cdn(cx);
+
         self.danmaku_demand
             .set_playing(self.status.phase == PlaybackPhase::Playing && !self.status.paused);
         self.danmaku_demand.set_position(self.playback_time());

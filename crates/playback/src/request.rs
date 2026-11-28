@@ -1,15 +1,11 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use rigili_bilibili::{
     ApiError, Client, Dash, DashAudio, DashVideo, EpisodeId, PgcEpisode, PgcPlayUrl, PgcSeason,
     PlayUrl, PlayerInfo, RecommendVideo, VideoInfo, VideoPage,
 };
 use serde::{Deserialize, Serialize};
-use tokio::task::JoinSet;
-
-const PROBE_FAST_ENOUGH: Duration = Duration::from_millis(500);
-const PROBE_DEADLINE: Duration = Duration::from_millis(2500);
 
 #[derive(Clone, Debug)]
 pub struct PlaybackRequest {
@@ -113,7 +109,8 @@ pub(crate) struct AudioTrack {
     pub(crate) id: u32,
     pub(crate) label: String,
     pub(crate) url: String,
-    pub(crate) backup_urls: Vec<String>,
+    pub(crate) candidates: Vec<String>,
+    pub(crate) bandwidth: u64,
 }
 
 #[derive(Clone)]
@@ -131,6 +128,8 @@ pub(crate) struct VideoQuality {
     pub(crate) label: String,
     pub(crate) short_label: String,
     pub(crate) url: String,
+    pub(crate) candidates: Vec<String>,
+    pub(crate) bandwidth: u64,
 }
 
 impl Streams {
@@ -166,17 +165,6 @@ impl Streams {
 
     pub(crate) fn audio_url(&self) -> Option<&str> {
         self.audio().map(|track| track.url.as_str())
-    }
-
-    pub(crate) fn set_audio_url(&mut self, url: String) {
-        let kind = self.audio_kind;
-        if let Some(track) = self
-            .audio_tracks
-            .iter_mut()
-            .find(|track| Some(track.kind) == kind)
-        {
-            track.url = url;
-        }
     }
 }
 
@@ -452,7 +440,7 @@ pub(super) async fn resolve_streams(
         dash.video.len(),
         dash.audio.len()
     );
-    let Some((mut streams, video_urls, audio_urls)) = select_streams(
+    let Some(streams) = select_streams(
         &dash,
         &accept_quality,
         &accept_description,
@@ -462,30 +450,6 @@ pub(super) async fn resolve_streams(
         return Err(ApiError::InvalidResponse("没有可用的视频流".into()));
     };
 
-    let video_primary = streams.video.clone();
-    let audio_primary = streams.audio_url().map(str::to_owned);
-    let video_probe = fastest_stream(client, "video", &video_primary, video_urls);
-    let audio_probe = async {
-        match audio_primary.as_deref() {
-            Some(primary) => fastest_stream(client, "audio", primary, audio_urls).await,
-            None => None,
-        }
-    };
-    let (video, audio) = tokio::join!(video_probe, audio_probe);
-    if let Some(url) = video {
-        let video_id = streams.video_id;
-        if let Some(quality) = streams
-            .qualities
-            .iter_mut()
-            .find(|quality| quality.id == video_id)
-        {
-            quality.url = url.clone();
-        }
-        streams.video = url;
-    }
-    if let Some(url) = audio {
-        streams.set_audio_url(url);
-    }
     Ok(ResolvedStreams {
         streams,
         preview,
@@ -517,7 +481,7 @@ fn select_streams(
     accept_description: &[String],
     preferred_quality: Option<u32>,
     preferred_audio: AudioKind,
-) -> Option<(Streams, Vec<String>, Vec<String>)> {
+) -> Option<Streams> {
     let video = preferred_video(dash, preferred_quality)?;
     let mut streams = Streams {
         video: video.base_url.clone(),
@@ -553,12 +517,7 @@ fn select_streams(
             .map(|audio| rigili_monitor::host(&audio.url))
             .unwrap_or("none")
     );
-    let video_urls = candidates(&video.base_url, &video.backup_urls);
-    let audio_urls = audio
-        .as_ref()
-        .map(|audio| candidates(&audio.url, &audio.backup_urls))
-        .unwrap_or_default();
-    Some((streams, video_urls, audio_urls))
+    Some(streams)
 }
 
 fn audio_tracks(dash: &Dash) -> Vec<AudioTrack> {
@@ -569,7 +528,8 @@ fn audio_tracks(dash: &Dash) -> Vec<AudioTrack> {
             id: audio.id,
             label: format!("普通 {}", regular_audio_label(audio)),
             url: audio.base_url.clone(),
-            backup_urls: audio.backup_urls.clone(),
+            candidates: stream_urls(&audio.base_url, &audio.backup_urls),
+            bandwidth: audio.bandwidth,
         });
     }
     if let Some(dolby) = dash.dolby.as_ref().and_then(|dolby| {
@@ -584,7 +544,8 @@ fn audio_tracks(dash: &Dash) -> Vec<AudioTrack> {
             id: dolby.id,
             label: "杜比全景声".into(),
             url: dolby.base_url.clone(),
-            backup_urls: dolby.backup_urls.clone(),
+            candidates: stream_urls(&dolby.base_url, &dolby.backup_urls),
+            bandwidth: dolby.bandwidth,
         });
     }
     if let Some(flac) = dash
@@ -599,7 +560,8 @@ fn audio_tracks(dash: &Dash) -> Vec<AudioTrack> {
             id: flac.id,
             label: "Hi-Res 无损".into(),
             url: flac.base_url.clone(),
-            backup_urls: flac.backup_urls.clone(),
+            candidates: stream_urls(&flac.base_url, &flac.backup_urls),
+            bandwidth: flac.bandwidth,
         });
     }
     tracks
@@ -645,7 +607,7 @@ fn playable(video: &DashVideo) -> bool {
     !video.base_url.is_empty() && video.width > 0 && video.height > 0
 }
 
-fn candidates(primary: &str, backups: &[String]) -> Vec<String> {
+fn stream_urls(primary: &str, backups: &[String]) -> Vec<String> {
     let mut urls = Vec::with_capacity(backups.len() + 1);
     for url in std::iter::once(primary).chain(backups.iter().map(String::as_str)) {
         if !url.is_empty() && !urls.iter().any(|seen: &String| seen.as_str() == url) {
@@ -653,72 +615,6 @@ fn candidates(primary: &str, backups: &[String]) -> Vec<String> {
         }
     }
     urls
-}
-
-async fn fastest_stream(
-    client: &Arc<Client>,
-    kind: &'static str,
-    primary: &str,
-    candidates: Vec<String>,
-) -> Option<String> {
-    let primary_host = rigili_monitor::host(primary);
-    if candidates.len() <= 1
-        || candidates
-            .iter()
-            .all(|url| rigili_monitor::host(url) == primary_host)
-    {
-        return None;
-    }
-
-    let mut set = JoinSet::new();
-    for url in candidates {
-        let client = Arc::clone(client);
-        set.spawn(async move {
-            let elapsed = client.probe_stream(&url).await;
-            rigili_monitor::monitor!(
-                "stream",
-                "probe {kind} host={} -> {elapsed:?}",
-                rigili_monitor::host(&url)
-            );
-            (url, elapsed)
-        });
-    }
-
-    let best = {
-        let mut best: Option<(String, Duration)> = None;
-        let _ = tokio::time::timeout(PROBE_DEADLINE, async {
-            while let Some(joined) = set.join_next().await {
-                if let Ok((url, Some(elapsed))) = joined {
-                    if best.as_ref().is_none_or(|(_, best)| elapsed < *best) {
-                        best = Some((url, elapsed));
-                    }
-                    if elapsed <= PROBE_FAST_ENOUGH {
-                        break;
-                    }
-                }
-            }
-        })
-        .await;
-        best
-    };
-
-    match best {
-        Some((url, elapsed)) => {
-            rigili_monitor::monitor!(
-                "stream",
-                "using {kind} host={} (probed {elapsed:?})",
-                rigili_monitor::host(&url)
-            );
-            Some(url)
-        }
-        None => {
-            rigili_monitor::monitor!(
-                "stream",
-                "no {kind} probe succeeded within {PROBE_DEADLINE:?}, keeping host={primary_host}"
-            );
-            None
-        }
-    }
 }
 
 fn quality_tracks(
@@ -752,6 +648,8 @@ fn quality_tracks(
                     .unwrap_or_else(|| short_label.clone()),
                 short_label,
                 url: video.base_url.clone(),
+                candidates: stream_urls(&video.base_url, &video.backup_urls),
+                bandwidth: video.bandwidth,
             })
         })
         .collect()
@@ -887,8 +785,8 @@ fn episode_pages(season: &PgcSeason) -> Vec<VideoPage> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AudioKind, candidates, episode_from_redirect, episode_pages, normalize_episode_info,
-        season_resume_ms, select_streams,
+        AudioKind, episode_from_redirect, episode_pages, normalize_episode_info, season_resume_ms,
+        select_streams, stream_urls,
     };
     use rigili_bilibili::{
         Dash, DashAudio, DashDolby, DashFlac, DashVideo, EpisodeId, PgcEpisode, PgcProgress,
@@ -896,70 +794,12 @@ mod tests {
     };
 
     #[test]
-    fn deduplicates_stream_candidates() {
-        let urls = candidates(
-            "https://a.invalid/v.m4s",
-            &[
-                "https://b.invalid/v.m4s".into(),
-                "https://a.invalid/v.m4s".into(),
-                String::new(),
-                "https://b.invalid/v.m4s".into(),
-            ],
-        );
-        assert_eq!(
-            urls.iter().map(String::as_str).collect::<Vec<_>>(),
-            ["https://a.invalid/v.m4s", "https://b.invalid/v.m4s"]
-        );
-    }
-
-    #[tokio::test]
-    async fn prefers_the_fastest_stream_candidate() {
-        use std::{
-            io::{Read, Write},
-            net::TcpListener,
-            sync::Arc,
-            thread,
-            time::Duration,
-        };
-
-        use rigili_bilibili::Client;
-
-        fn serve(delay: Duration) -> String {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("bind probe server");
-            let port = listener.local_addr().expect("probe server address").port();
-            thread::spawn(move || {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    return;
-                };
-                let mut request = [0u8; 1024];
-                let _ = stream.read(&mut request);
-                thread::sleep(delay);
-                let body = vec![0u8; 64 * 1024];
-                let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(header.as_bytes());
-                let _ = stream.write_all(&body);
-            });
-            format!("http://127.0.0.1:{port}/v.m4s")
-        }
-
-        let slow = serve(Duration::from_millis(700));
-        let fast = serve(Duration::ZERO);
-        let client = Arc::new(Client::with_data_dir(None).expect("probe client"));
-        let chosen =
-            super::fastest_stream(&client, "video", &slow, vec![slow.clone(), fast.clone()]).await;
-        assert_eq!(chosen.as_deref(), Some(fast.as_str()));
-    }
-
-    #[test]
     fn pairs_video_with_audio_streams() {
         let dash = Dash {
             video: vec![DashVideo {
                 id: 80,
                 base_url: "https://example.invalid/avc.m4s".into(),
-                backup_urls: Vec::new(),
+                backup_urls: vec!["https://backup.invalid/avc.m4s".into()],
                 bandwidth: 600_000,
                 width: 1920,
                 height: 1080,
@@ -989,8 +829,7 @@ mod tests {
             None,
             AudioKind::Regular,
         )
-        .expect("streams")
-        .0;
+        .expect("streams");
         assert_eq!(streams.video, "https://example.invalid/avc.m4s");
         assert_eq!(
             streams.audio_url(),
@@ -1000,6 +839,36 @@ mod tests {
         assert_eq!(streams.qualities.len(), 1);
         assert_eq!(streams.qualities[0].label, "1080P 高清");
         assert_eq!(streams.qualities[0].short_label, "1080P");
+        assert_eq!(streams.qualities[0].bandwidth, 600_000);
+        assert_eq!(
+            streams.qualities[0].candidates,
+            [
+                "https://example.invalid/avc.m4s",
+                "https://backup.invalid/avc.m4s"
+            ]
+        );
+        assert_eq!(
+            streams.audio_tracks[0].candidates,
+            ["https://example.invalid/audio.m4s"]
+        );
+        assert_eq!(streams.audio_tracks[0].bandwidth, 196_608);
+    }
+
+    #[test]
+    fn deduplicates_stream_urls() {
+        let urls = stream_urls(
+            "https://a.invalid/v.m4s",
+            &[
+                "https://b.invalid/v.m4s".into(),
+                "https://a.invalid/v.m4s".into(),
+                String::new(),
+                "https://b.invalid/v.m4s".into(),
+            ],
+        );
+        assert_eq!(
+            urls,
+            ["https://a.invalid/v.m4s", "https://b.invalid/v.m4s"]
+        );
     }
 
     #[test]
@@ -1034,8 +903,7 @@ mod tests {
         };
 
         let streams = select_streams(&dash, &[80], &[], None, AudioKind::Regular)
-            .expect("streams")
-            .0;
+            .expect("streams");
         let tracks: Vec<_> = streams
             .audio_tracks
             .iter()
@@ -1056,8 +924,7 @@ mod tests {
             (AudioKind::Flac, Some("hires")),
         ] {
             let streams = select_streams(&dash, &[80], &[], None, preferred)
-                .expect("streams")
-                .0;
+                .expect("streams");
             assert_eq!(streams.audio_url(), expected);
         }
 
@@ -1080,8 +947,7 @@ mod tests {
             }),
         };
         let streams = select_streams(&hidden, &[], &[], None, AudioKind::Flac)
-            .expect("streams")
-            .0;
+            .expect("streams");
         assert_eq!(streams.audio_tracks.len(), 1);
         assert_eq!(streams.audio_url(), Some("regular"));
     }
@@ -1123,7 +989,6 @@ mod tests {
         let chosen = |regular, dolby, flac, preferred| {
             select_streams(&dash(regular, dolby, flac), &[80], &[], None, preferred)
                 .expect("streams")
-                .0
                 .audio_kind
         };
 
@@ -1184,8 +1049,7 @@ mod tests {
             None,
             AudioKind::Regular,
         )
-        .expect("streams")
-        .0;
+        .expect("streams");
         assert_eq!(streams.video, "avc");
         assert_eq!(streams.video_id, 80);
         let qualities: Vec<_> = streams
@@ -1223,26 +1087,22 @@ mod tests {
         let accept = [80, 64];
 
         let exact = select_streams(&dash, &accept, &[], Some(80), AudioKind::Regular)
-            .expect("streams")
-            .0;
+            .expect("streams");
         assert_eq!(exact.video, "1080p");
         assert_eq!(exact.video_id, 80);
 
         let below = select_streams(&dash, &accept, &[], Some(64), AudioKind::Regular)
-            .expect("streams")
-            .0;
+            .expect("streams");
         assert_eq!(below.video, "720p");
         assert_eq!(below.video_id, 64);
 
         let unavailable = select_streams(&dash, &accept, &[], Some(32), AudioKind::Regular)
-            .expect("streams")
-            .0;
+            .expect("streams");
         assert_eq!(unavailable.video, "720p");
         assert_eq!(unavailable.video_id, 64);
 
         let above = select_streams(&dash, &accept, &[], Some(127), AudioKind::Regular)
-            .expect("streams")
-            .0;
+            .expect("streams");
         assert_eq!(above.video, "1080p");
         assert_eq!(above.video_id, 80);
 
@@ -1253,8 +1113,7 @@ mod tests {
             flac: None,
         };
         let lowest = select_streams(&only_high, &[80], &[], Some(32), AudioKind::Regular)
-            .expect("streams")
-            .0;
+            .expect("streams");
         assert_eq!(lowest.video_id, 80);
     }
 

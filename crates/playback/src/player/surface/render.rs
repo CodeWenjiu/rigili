@@ -46,6 +46,8 @@ impl Render for PlayerView {
         let notice = self.notice.map(|(notice, _)| match notice {
             Notice::Speed(speed) => speed_label(speed),
             Notice::Volume(volume) => format!("音量 {volume:.0}%"),
+            Notice::Audio => "音频加载失败，已切换为静音".to_owned(),
+            Notice::AudioFallback => "当前音频不可用，已切换为普通音质".to_owned(),
         });
         let paused = self.status.paused && self.status.error.is_none();
         let frame = (!native_active).then(|| self.frame.clone()).flatten();
