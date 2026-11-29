@@ -3,6 +3,8 @@ name = "rigili_playback"
 version.workspace = true
 edition.workspace = true
 publish = false
+license.workspace = true
+repository.workspace = true
 
 [features]
 video-monitor = ["rigili_monitor/video-monitor"]

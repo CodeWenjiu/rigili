@@ -3,3 +3,5 @@ name = "rigili_macro"
 version.workspace = true
 edition.workspace = true
 publish = false
+license.workspace = true
+repository.workspace = true

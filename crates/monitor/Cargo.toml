@@ -3,6 +3,8 @@ name = "rigili_monitor"
 version.workspace = true
 edition.workspace = true
 publish = false
+license.workspace = true
+repository.workspace = true
 
 [features]
 video-monitor = ["dep:tracing"]

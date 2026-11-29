@@ -1,0 +1,42 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: cachix/install-nix-action@v30
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - run: nix build .#default --print-build-logs
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="docs/release-notes/${GITHUB_REF_NAME}.md"
+          prerelease=""
+          case "$GITHUB_REF_NAME" in
+            v0.*) prerelease="--prerelease" ;;
+          esac
+          if [ -f "$notes" ]; then
+            gh release create "$GITHUB_REF_NAME" \
+              --title "Rigili $GITHUB_REF_NAME" \
+              --notes-file "$notes" \
+              $prerelease
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --title "Rigili $GITHUB_REF_NAME" \
+              --generate-notes \
+              $prerelease
+          fi

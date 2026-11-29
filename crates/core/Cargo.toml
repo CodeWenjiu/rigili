@@ -3,6 +3,8 @@ name = "rigili_core"
 version.workspace = true
 edition.workspace = true
 publish = false
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 futures = "0.3"

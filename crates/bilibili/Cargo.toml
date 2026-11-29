@@ -3,6 +3,8 @@ name = "rigili_bilibili"
 version.workspace = true
 edition.workspace = true
 publish = false
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 rigili_macro.workspace = true

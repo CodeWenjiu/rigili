@@ -6,6 +6,10 @@ default-members = ["crates/app"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/CodeWenjiu/rigili"
+description = "Native Bilibili desktop client for Linux"
+readme = "README.md"
 
 [profile.dev]
 debug = "line-tables-only"

@@ -3,6 +3,10 @@ name = "rigili_app"
 version.workspace = true
 edition.workspace = true
 publish = false
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
 
 [features]
 video-monitor = [

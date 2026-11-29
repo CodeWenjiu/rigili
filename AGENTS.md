@@ -48,6 +48,7 @@ cargo run                   # 运行默认成员
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+just release-check          # fmt-check + lint + test + nix build
 ```
 
 桌面图标与启动器入口（用户级安装，不改系统文件）：
@@ -56,6 +57,13 @@ cargo test --workspace
 just install-desktop        # 安装 .desktop 与 hicolor 图标到 $XDG_DATA_HOME
 nix build .#default         # 构建包含 .desktop 与图标的 Nix 包
 ```
+
+发布渠道是 Nix flake：`nix run github:CodeWenjiu/rigili`、
+`nix profile install github:CodeWenjiu/rigili`，NixOS 可用 flake overlay。
+
+版本号只在 `Cargo.toml` 的 `[workspace.package]` 维护，`flake.nix` 自动读取。
+打 tag `v*` 会触发 `.github/workflows/release.yml` 创建 GitHub Release；
+发布前运行 `just release-check` 并手动验证登录、播放、倍速、评论、剪贴板和全屏。
 
 视频流排障（编译期开关，关闭时零开销）：
 

@@ -23,6 +23,8 @@
           };
           lib = pkgs.lib;
 
+          version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
+
           rustToolchain = pkgs.rust-bin.stable.latest.default.override {
             extensions = [ "rust-src" ];
           };
@@ -128,7 +130,7 @@
           desktopIcon = ./packaging/linux/icons/hicolor/scalable/apps/rigili.svg;
         in
         {
-          inherit pkgs lib rustToolchain runtimeLibs appLibs buildTools profilingTools desktopEntry desktopIcon;
+          inherit pkgs lib rustToolchain runtimeLibs appLibs buildTools profilingTools desktopEntry desktopIcon version;
         };
     in
     {
@@ -170,13 +172,15 @@
         {
           default = pkgs.rustPlatform.buildRustPackage {
             pname = "rigili";
-            version = "0.1.0";
+            version = ctx.version;
 
             src = lib.fileset.toSource {
               root = ./.;
               fileset = lib.fileset.unions [
                 ./Cargo.toml
                 ./Cargo.lock
+                ./README.md
+                ./LICENSE
                 ./crates
                 ./packaging
                 ./.cargo
@@ -202,6 +206,7 @@
             postInstall = ''
               install -Dm644 ${ctx.desktopEntry} $out/share/applications/rigili.desktop
               install -Dm644 ${ctx.desktopIcon} $out/share/icons/hicolor/scalable/apps/rigili.svg
+              install -Dm644 ${./LICENSE} $out/share/licenses/rigili/LICENSE
               for size in 16 24 32 48 64 128 256 512; do
                 install -d $out/share/icons/hicolor/''${size}x''${size}/apps
                 rsvg-convert -w $size -h $size ${ctx.desktopIcon} \
@@ -218,6 +223,8 @@
 
             meta = {
               description = "Native Bilibili desktop client for Linux";
+              homepage = "https://github.com/CodeWenjiu/rigili";
+              license = lib.licenses.gpl3Plus;
               mainProgram = "rigili";
               platforms = lib.platforms.linux;
             };
@@ -230,5 +237,9 @@
           program = "${self.packages.${system}.default}/bin/rigili";
         };
       });
+
+      overlays.default = final: prev: {
+        rigili = self.packages.${prev.stdenv.hostPlatform.system}.default;
+      };
     };
 }

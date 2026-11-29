@@ -83,6 +83,10 @@ test:
 # 提交前检查：格式 + lint + 测试
 check: fmt-check lint test
 
+# 发版前检查：格式、lint、测试和 Nix 构建
+release-check: fmt-check lint test
+    nix build .#default
+
 # 播放器手动测试：视频，可选独立音频（DASH 路径）
 test-player video audio="":
     RIGILI_TEST_VIDEO="{{video}}" RIGILI_TEST_AUDIO="{{audio}}" cargo test -p rigili_player plays_a_local_file -- --ignored --nocapture
