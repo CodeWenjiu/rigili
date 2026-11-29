@@ -86,11 +86,172 @@ impl InfoPanel {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::{INFO_WIDTH, InfoPanel};
     use crate::info::{InfoSelections, InfoTab};
+    use crate::request::PlaybackRequest;
     use gpui_kit::prelude::*;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{Bounds, TestAppContext, WindowBounds, WindowOptions, px, size};
+    use rigili_bilibili::{Comment, RecommendVideo};
+
+    #[gpui_kit::test]
+    fn keeps_each_tab_focused_target_across_switches(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(rigili_core::image_cache::init);
+        cx.update(rigili_core::client::init);
+        let (window, panel) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(500.), px(300.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    let selections = InfoSelections::new(window, cx);
+                    cx.new(|cx| InfoPanel::new(selections, cx))
+                },
+            )
+            .expect("open info panel window")
+        });
+
+        panel.update(cx, |panel, cx| {
+            panel.details = Some(Arc::new(crate::info::VideoDetails::new(Default::default())));
+            panel.set_related(
+                vec![RecommendVideo {
+                    bvid: "BV1test".into(),
+                    cid: 1,
+                    title: "related".into(),
+                    ..Default::default()
+                }],
+                cx,
+            );
+            panel.comments = vec![Comment {
+                rpid: 1,
+                ..Default::default()
+            }];
+            panel.comments_list.reset(2);
+            panel.comments_loaded = true;
+            panel.start_playlist(
+                PlaybackRequest::video("playing".into(), "BV1test".into(), Some(1)),
+                cx,
+            );
+            panel.focus_related(cx);
+        });
+        render(window, cx);
+        cx.update_window(window, |_, window, cx| {
+            assert!(panel.read(cx).related_focused(window));
+        })
+        .expect("related focus");
+
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.show_tab(InfoTab::Comments, window, cx)
+            });
+        })
+        .expect("open comments");
+        render(window, cx);
+        cx.update_window(window, |_, window, cx| {
+            assert!(panel.read(cx).comments_focused(window));
+        })
+        .expect("comments focus");
+
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| panel.show_tab(InfoTab::Info, window, cx));
+        })
+        .expect("return to info");
+        render(window, cx);
+        cx.update_window(window, |_, window, cx| {
+            assert!(panel.read(cx).related_focused(window));
+        })
+        .expect("restored related focus");
+
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.show_tab(InfoTab::Comments, window, cx)
+            });
+        })
+        .expect("reopen comments");
+        render(window, cx);
+        cx.update_window(window, |_, window, cx| {
+            assert!(panel.read(cx).comments_focused(window));
+        })
+        .expect("restored comments focus");
+
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| panel.focus_composer(window, cx));
+        })
+        .expect("focus composer");
+        render(window, cx);
+        cx.update_window(window, |_, window, cx| {
+            assert!(panel.read(cx).text_input_focused(window, cx));
+        })
+        .expect("composer focus");
+
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| panel.show_tab(InfoTab::Info, window, cx));
+        })
+        .expect("open info");
+        render(window, cx);
+        cx.update_window(window, |_, window, cx| {
+            assert!(panel.read(cx).related_focused(window));
+        })
+        .expect("restored related focus");
+
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.show_tab(InfoTab::Comments, window, cx)
+            });
+        })
+        .expect("reopen comments");
+        render(window, cx);
+        cx.update_window(window, |_, window, cx| {
+            assert!(panel.read(cx).text_input_focused(window, cx));
+        })
+        .expect("restored composer focus");
+
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| panel.show_tab(InfoTab::Playlist, window, cx));
+        })
+        .expect("open playlist");
+        render(window, cx);
+        cx.update_window(window, |_, window, cx| {
+            assert!(panel.read(cx).playlist_focused(window));
+        })
+        .expect("playlist focus");
+
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| panel.show_tab(InfoTab::Info, window, cx));
+        })
+        .expect("return to info");
+        render(window, cx);
+        cx.update_window(window, |_, window, cx| {
+            assert!(panel.read(cx).related_focused(window));
+        })
+        .expect("restored related focus");
+
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| panel.show_tab(InfoTab::Playlist, window, cx));
+        })
+        .expect("reopen playlist");
+        render(window, cx);
+        cx.update_window(window, |_, window, cx| {
+            assert!(panel.read(cx).playlist_focused(window));
+        })
+        .expect("restored playlist focus");
+    }
+
+    fn render(window: impl Into<gpui_kit::AnyWindowHandle>, cx: &mut TestAppContext) {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .expect("render info panel");
+    }
 
     #[gpui_kit::test]
     fn keeps_the_panel_mounted_without_details(cx: &mut TestAppContext) {

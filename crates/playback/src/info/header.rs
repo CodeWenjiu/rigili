@@ -8,10 +8,10 @@ use rigili_core::client;
 use rigili_core::format_count;
 use rigili_core::runtime::spawn_api;
 
-use super::{InfoEvent, InfoPanel, InfoTab};
+use super::{InfoEvent, InfoPanel, InfoTab, PanelFocus};
 
 impl InfoPanel {
-    fn select_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let tab = match index {
             1 => InfoTab::Comments,
             2 => InfoTab::Playlist,
@@ -20,10 +20,14 @@ impl InfoPanel {
         if self.tab == tab {
             return;
         }
+        let had_focus = self.take_focus_memory(window, cx);
         self.tab = tab;
         self.pending_reveal = None;
         if tab == InfoTab::Playlist {
             self.show_playlist();
+        }
+        if had_focus {
+            self.restore_panel_focus(window, cx);
         }
         cx.notify();
         cx.emit(InfoEvent::TabChanged);
@@ -32,8 +36,65 @@ impl InfoPanel {
         }
     }
 
-    pub(crate) fn show_tab(&mut self, tab: InfoTab, cx: &mut Context<Self>) {
-        self.select_tab(tab.index(), cx);
+    pub(crate) fn take_focus_memory(&mut self, window: &Window, cx: &App) -> bool {
+        let target = self.focused_panel_target(window, cx);
+        if target == PanelFocus::None {
+            return false;
+        }
+        self.panel_focus[self.tab.index()] = target;
+        true
+    }
+
+    pub(crate) fn focus_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore_panel_focus(window, cx);
+    }
+
+    fn focused_panel_target(&self, window: &Window, cx: &App) -> PanelFocus {
+        match self.tab {
+            InfoTab::Info => {
+                if self.related_focus.focused(window) {
+                    PanelFocus::Content
+                } else {
+                    PanelFocus::None
+                }
+            }
+            InfoTab::Comments => {
+                if self.text_input_focused(window, cx) {
+                    PanelFocus::Composer
+                } else if self.comments_focus.focused(window) {
+                    PanelFocus::Content
+                } else {
+                    PanelFocus::None
+                }
+            }
+            InfoTab::Playlist => {
+                if self.playlist_focused(window) {
+                    PanelFocus::Content
+                } else {
+                    PanelFocus::None
+                }
+            }
+        }
+    }
+
+    fn restore_panel_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.tab {
+            InfoTab::Info => self.focus_related(cx),
+            InfoTab::Comments => {
+                if self.panel_focus[InfoTab::Comments.index()] == PanelFocus::Composer {
+                    self.focus_composer(window, cx);
+                } else if self.comments.is_empty() {
+                    self.comments_focus.request_focus();
+                } else {
+                    self.focus_comments(cx);
+                }
+            }
+            InfoTab::Playlist => self.focus_playlist(cx),
+        }
+    }
+
+    pub(crate) fn show_tab(&mut self, tab: InfoTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_tab(tab.index(), window, cx);
     }
 
     pub(crate) fn tab(&self) -> InfoTab {
@@ -159,7 +220,9 @@ impl InfoPanel {
                             queue_tab
                         }
                     })
-                    .on_click(cx.listener(|this, index, _, cx| this.select_tab(*index, cx)))
+                    .on_click(cx.listener(|this, index, window, cx| {
+                        this.select_tab(*index, window, cx)
+                    }))
                     .suffix(
                         h_flex()
                             .items_center()

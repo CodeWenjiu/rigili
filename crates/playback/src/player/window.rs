@@ -68,6 +68,7 @@ struct Tab {
     generation: u64,
     danmaku_task: Option<Task<()>>,
     info: Entity<InfoPanel>,
+    info_focused: bool,
     _info_sub: Subscription,
     resume: Option<f64>,
     paused: bool,
@@ -198,6 +199,7 @@ impl PlayerWindow {
             generation: 0,
             danmaku_task: None,
             info,
+            info_focused: false,
             _info_sub: info_sub,
             resume: None,
             paused: false,
@@ -303,7 +305,7 @@ impl PlayerWindow {
             .position(|tab| same_source(&tab.request.source, &request.source))
         {
             if index != self.active {
-                self.select_tab(index, cx);
+                self.select_tab(index, window, cx);
             }
             return;
         }
@@ -327,13 +329,42 @@ impl PlayerWindow {
         cx.notify();
     }
 
-    fn select_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index == self.active || index >= self.tabs.len() {
             return;
         }
+        self.remember_info_focus(window, cx);
         let previous = self.active;
         self.stash_session(cx);
         self.activate(index, Some(previous), cx);
+        self.restore_info_focus(window, cx);
+    }
+
+    fn remember_info_focus(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let info = self.tab().info.clone();
+        let focused = info.update(cx, |info, cx| info.take_focus_memory(window, cx));
+        self.tab_mut().info_focused = focused;
+    }
+
+    fn restore_info_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.active;
+        if !self.show_info
+            || self.tabs[index].is_live
+            || !self.tabs[index].info_focused
+            || (!window.is_fullscreen() && window.viewport_size().width < INFO_MIN_WINDOW)
+        {
+            return;
+        }
+        let tab_id = self.tabs[index].id;
+        let info = self.tabs[index].info.clone();
+        let weak = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                if this.tab().id == tab_id && this.show_info && !this.tab().is_live {
+                    info.update(cx, |info, cx| info.focus_current(window, cx));
+                }
+            });
+        });
     }
 
     fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -356,6 +387,7 @@ impl PlayerWindow {
         }
         self.active = self.active.min(self.tabs.len() - 1);
         self.activate(self.active, None, cx);
+        self.restore_info_focus(window, cx);
     }
 
     fn activate(&mut self, index: usize, previous: Option<usize>, cx: &mut Context<Self>) {
@@ -582,13 +614,18 @@ impl PlayerWindow {
         }
     }
 
-    pub(crate) fn toggle_panel(&mut self, tab: InfoTab, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_panel(
+        &mut self,
+        tab: InfoTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let current = self.tab().info.read(cx).tab();
         self.show_info = panel_visibility(self.show_info, current, tab);
         if self.show_info {
             self.tab()
                 .info
-                .update(cx, |info, cx| info.show_tab(tab, cx));
+                .update(cx, |info, cx| info.show_tab(tab, window, cx));
         }
         cx.notify();
     }

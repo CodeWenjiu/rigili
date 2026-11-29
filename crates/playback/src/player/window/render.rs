@@ -96,7 +96,9 @@ impl Render for PlayerWindow {
                         ),
                 )
             }))
-            .on_click(cx.listener(|this, index: &usize, _, cx| this.select_tab(*index, cx)));
+            .on_click(cx.listener(|this, index: &usize, window, cx| {
+                this.select_tab(*index, window, cx)
+            }));
 
         v_flex()
             .image_cache(rigili_core::image_cache::get(cx))
@@ -185,8 +187,8 @@ impl Render for PlayerWindow {
                 this.player
                     .update(cx, |player, cx| player.toggle_fullscreen(window, cx));
             }))
-            .on_action(cx.listener(|this, _: &ToggleInfo, _, cx| {
-                this.toggle_panel(InfoTab::Info, cx);
+            .on_action(cx.listener(|this, _: &ToggleInfo, window, cx| {
+                this.toggle_panel(InfoTab::Info, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleDescription, _, cx| {
                 let info = this.tab().info.clone();
@@ -256,11 +258,11 @@ impl Render for PlayerWindow {
             .on_action(cx.listener(|this, _: &BackComments, window, cx| {
                 this.back_comment(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &ToggleComments, _, cx| {
-                this.toggle_panel(InfoTab::Comments, cx);
+            .on_action(cx.listener(|this, _: &ToggleComments, window, cx| {
+                this.toggle_panel(InfoTab::Comments, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &TogglePlaylist, _, cx| {
-                this.toggle_panel(InfoTab::Playlist, cx);
+            .on_action(cx.listener(|this, _: &TogglePlaylist, window, cx| {
+                this.toggle_panel(InfoTab::Playlist, window, cx);
             }))
             .on_action(cx.listener(|this, _: &WriteComment, window, cx| {
                 let visible = this.show_info
@@ -287,14 +289,18 @@ impl Render for PlayerWindow {
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 this.close_tab(this.active, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &NextTab, _, cx| {
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| {
                 if this.tabs.len() > 1 {
-                    this.select_tab((this.active + 1) % this.tabs.len(), cx);
+                    this.select_tab((this.active + 1) % this.tabs.len(), window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &PreviousTab, _, cx| {
+            .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
                 if this.tabs.len() > 1 {
-                    this.select_tab((this.active + this.tabs.len() - 1) % this.tabs.len(), cx);
+                    this.select_tab(
+                        (this.active + this.tabs.len() - 1) % this.tabs.len(),
+                        window,
+                        cx,
+                    );
                 }
             }))
             .on_action(cx.listener(|_, _: &SwitchToMain, _, cx| {

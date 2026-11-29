@@ -96,6 +96,14 @@ impl InfoTab {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PanelFocus {
+    #[default]
+    None,
+    Content,
+    Composer,
+}
+
 struct VideoDetails {
     aid: u64,
     bvid: SharedString,
@@ -166,6 +174,7 @@ pub(super) struct InfoPanel {
     like_press_generation: u64,
     share_count: u64,
     tab: InfoTab,
+    panel_focus: [PanelFocus; 3],
     playlist_view: PlaylistView,
     comment_count: u64,
     comments: Vec<Comment>,
@@ -300,6 +309,7 @@ impl InfoPanel {
             like_press_generation: 0,
             share_count: 0,
             tab: InfoTab::Info,
+            panel_focus: [PanelFocus::None; 3],
             playlist_view: PlaylistView::new(cx),
             comment_count: 0,
             comments: Vec::new(),
