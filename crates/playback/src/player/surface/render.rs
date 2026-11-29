@@ -334,6 +334,22 @@ impl Render for PlayerView {
                         }
                     }))
                     .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+                    .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                        let ClickEvent::Mouse(event) = event else {
+                            return;
+                        };
+                        if this.status.error.is_some()
+                            || this.bar_overlays.any_open()
+                            || this.subtitle_drag.is_some()
+                            || this
+                                .controls_bounds
+                                .get()
+                                .is_some_and(|bounds| bounds.contains(&event.up.position))
+                        {
+                            return;
+                        }
+                        this.toggle_playback(cx);
+                    }))
                     .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                         this.on_scroll(event, window, cx);
                     }))

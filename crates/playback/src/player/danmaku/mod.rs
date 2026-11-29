@@ -518,6 +518,7 @@ impl PlayerView {
             .items_center()
             .gap_1()
             .font_family(pin.font_family.clone())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .cursor(CursorStyle::IBeam)
