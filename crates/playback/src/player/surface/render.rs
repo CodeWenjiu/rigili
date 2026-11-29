@@ -71,8 +71,6 @@ impl Render for PlayerView {
                     .right_0()
                     .bottom_0()
                     .on_prepaint(move |bounds, _, _| controls_bounds.set(Some(bounds)))
-                    .on_hover(cx.listener(|this, hovered, _, _| this.bar_hovered(*hovered)))
-                    .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
                     .child(
                         Transport {
                             status: &self.status,

@@ -140,7 +140,6 @@ impl PlayerView {
 
     pub(super) fn pointer_left_video(&mut self, cx: &mut Context<Self>) {
         self.pointer_in_video = false;
-        self.pointer_in_bar = false;
         if self.controls_visible && !self.bar_interacting() {
             self.controls_visible = false;
             self.preview_time = None;
@@ -148,16 +147,8 @@ impl PlayerView {
         }
     }
 
-    pub(super) fn bar_hovered(&mut self, hovered: bool) {
-        self.pointer_in_bar = hovered;
-        if hovered {
-            self.last_activity = Instant::now();
-        }
-    }
-
     pub(super) fn bar_interacting(&self) -> bool {
-        self.pointer_in_bar
-            || self.seeking.is_some()
+        self.seeking.is_some()
             || self.volume_dragging
             || self.subtitle_drag.is_some()
             || self.bar_overlays.any_open()
