@@ -209,6 +209,18 @@ impl<'a> CommentCard<'a> {
         } else {
             message
         };
+        let collapse_toggle = match collapse {
+            Some(CommentCollapse {
+                expanded,
+                action: Some(action),
+                ..
+            }) if overflowing => Some(super::expand::toggle(
+                ElementId::NamedInteger("comment-collapse".into(), comment.rpid),
+                expanded,
+                move |window, cx| action(window, cx),
+            )),
+            _ => None,
+        };
 
         let mut actions = h_flex().items_center().gap_3().text_xs().text_color(muted);
         let meta = meta_text(comment);
@@ -225,18 +237,6 @@ impl<'a> CommentCard<'a> {
                     .small()
                     .label("回复")
                     .on_click(move |_, window, cx| reply(window, cx)),
-            );
-        }
-        if let Some(collapse) = collapse.filter(|_| overflowing)
-            && let Some(action) = collapse.action
-        {
-            let label = if collapse.expanded { "收起" } else { "展开" };
-            actions = actions.child(
-                Button::new(("comment-collapse", comment.rpid))
-                    .text()
-                    .small()
-                    .label(label)
-                    .on_click(move |_, window, cx| action(window, cx)),
             );
         }
         actions = actions.children(footer);
@@ -258,6 +258,7 @@ impl<'a> CommentCard<'a> {
                     .gap_1()
                     .child(identity.render(cx))
                     .child(message)
+                    .children(collapse_toggle)
                     .when(!comment.content.pictures.is_empty(), |this| {
                         this.child(comment_picture::grid(
                             comment.rpid,

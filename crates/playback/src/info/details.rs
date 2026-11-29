@@ -253,8 +253,6 @@ impl InfoPanel {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let border = theme.border;
-        let link = theme.link;
-        let link_hover = theme.link_hover;
         let danger = theme.danger;
 
         let weak = cx.entity().downgrade();
@@ -480,38 +478,18 @@ impl InfoPanel {
                                             )),
                                     )
                                     .when(has_description, |this| {
-                                        this.child(
-                                            h_flex()
-                                                .id("toggle-description")
-                                                .flex_shrink_0()
-                                                .items_center()
-                                                .gap_1()
-                                                .cursor_pointer()
-                                                .text_xs()
-                                                .text_color(link)
-                                                .hover(move |this| this.text_color(link_hover))
-                                                .child(if self.description_expanded {
-                                                    "收起"
-                                                } else {
-                                                    "展开"
-                                                })
-                                                .child(
-                                                    Icon::new(if self.description_expanded {
-                                                        IconName::ChevronUp
-                                                    } else {
-                                                        IconName::ChevronDown
-                                                    })
-                                                    .size(px(12.)),
-                                                )
-                                                .on_click({
-                                                    let weak = weak.clone();
-                                                    move |_, _, cx| {
-                                                        let _ = weak.update(cx, |this, cx| {
-                                                            this.toggle_description(cx);
-                                                        });
-                                                    }
-                                                }),
-                                        )
+                                        this.child(rigili_core::expand::toggle(
+                                            "toggle-description",
+                                            self.description_expanded,
+                                            {
+                                                let weak = weak.clone();
+                                                move |_, cx| {
+                                                    let _ = weak.update(cx, |this, cx| {
+                                                        this.toggle_description(cx);
+                                                    });
+                                                }
+                                            },
+                                        ))
                                     }),
                             )
                             .child(
