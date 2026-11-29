@@ -6,7 +6,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::*;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use rigili_player::{PlaybackPhase, VideoSize};
+use rigili_player::{BufferedRange, PlaybackPhase, VideoSize};
 
 use super::super::controls::{PROGRESS_HEIGHT, Transport, speed_label};
 use super::{
@@ -373,15 +373,36 @@ impl PlayerView {
         {
             return None;
         }
-        let fraction = progress_fraction(self.playback_time(), self.status.duration)?;
+        let duration = self.status.duration;
+        let fraction = progress_fraction(self.playback_time(), duration)?;
+        let theme = cx.theme();
+        let buffered_color = theme.foreground.opacity(0.32);
         Some(
             div()
                 .absolute()
                 .left_0()
-                .right(relative(1. - fraction))
+                .right_0()
                 .bottom_0()
                 .h(PROGRESS_HEIGHT)
-                .bg(cx.theme().primary)
+                .overflow_hidden()
+                .children(buffered_fractions(&self.status.buffered, duration).map(
+                    |(start, end)| {
+                        div()
+                            .absolute()
+                            .h_full()
+                            .left(relative(start))
+                            .right(relative(1. - end))
+                            .bg(buffered_color)
+                    },
+                ))
+                .child(
+                    div()
+                        .absolute()
+                        .h_full()
+                        .left_0()
+                        .right(relative(1. - fraction))
+                        .bg(theme.primary),
+                )
                 .into_any_element(),
         )
     }
@@ -483,9 +504,25 @@ fn progress_fraction(time: f64, duration: f64) -> Option<f32> {
     (duration > 0.0).then(|| (time / duration).clamp(0.0, 1.0) as f32)
 }
 
+fn buffered_fractions(
+    buffered: &[BufferedRange],
+    duration: f64,
+) -> impl Iterator<Item = (f32, f32)> + '_ {
+    buffered
+        .iter()
+        .filter(move |_| duration > 0.0)
+        .filter_map(move |range| {
+            let start = (range.start / duration).clamp(0.0, 1.0) as f32;
+            let end = (range.end / duration).clamp(0.0, 1.0) as f32;
+            (end > start).then_some((start, end))
+        })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{progress_fraction, subtitle_top};
+    use rigili_player::BufferedRange;
+
+    use super::{buffered_fractions, progress_fraction, subtitle_top};
 
     #[test]
     fn keeps_a_subtitle_clear_of_the_controls() {
@@ -518,5 +555,26 @@ mod tests {
         assert_eq!(progress_fraction(-5.0, 120.0), Some(0.0));
         assert_eq!(progress_fraction(500.0, 120.0), Some(1.0));
         assert_eq!(progress_fraction(0.0, 0.0), None);
+    }
+
+    #[test]
+    fn maps_buffered_ranges_to_the_mini_progress() {
+        let buffered = [
+            BufferedRange {
+                start: 0.0,
+                end: 25.0,
+            },
+            BufferedRange {
+                start: 50.0,
+                end: 150.0,
+            },
+            BufferedRange {
+                start: 80.0,
+                end: 60.0,
+            },
+        ];
+        let mapped = buffered_fractions(&buffered, 100.0).collect::<Vec<_>>();
+
+        assert_eq!(mapped, [(0.0, 0.25), (0.5, 1.0)]);
     }
 }
