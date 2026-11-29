@@ -48,13 +48,22 @@ pub fn format_comment_time(ctime: i64, time_desc: &str) -> String {
 
 fn format_comment_time_at(ctime: i64, time_desc: &str, now: i64) -> String {
     if ctime <= 0 {
-        return time_desc.to_owned();
+        return without_publish_suffix(time_desc);
     }
     if now.saturating_sub(ctime) <= COMMENT_RELATIVE_SPAN && !time_desc.is_empty() {
-        time_desc.to_owned()
+        without_publish_suffix(time_desc)
     } else {
         format_ymd(ctime)
     }
+}
+
+fn without_publish_suffix(time_desc: &str) -> String {
+    let time_desc = time_desc.trim_end();
+    time_desc
+        .strip_suffix("发布")
+        .unwrap_or(time_desc)
+        .trim_end()
+        .to_owned()
 }
 
 pub fn format_ymd(unix: i64) -> String {
@@ -222,11 +231,19 @@ mod tests {
         let now = 1_762_646_400;
         assert_eq!(
             format_comment_time_at(now - 600, "10分钟前发布", now),
-            "10分钟前发布"
+            "10分钟前"
         );
         assert_eq!(
             format_comment_time_at(now - 3 * 86_400, "3天前发布", now),
-            "3天前发布"
+            "3天前"
+        );
+        assert_eq!(
+            format_comment_time_at(now - 600, "10分钟前", now),
+            "10分钟前"
+        );
+        assert_eq!(
+            format_comment_time_at(now - 600, "1天前发布 ", now),
+            "1天前"
         );
         assert_eq!(
             format_comment_time_at(now - 4 * 86_400, "4天前发布", now),

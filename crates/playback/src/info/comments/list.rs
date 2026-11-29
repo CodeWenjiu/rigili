@@ -6,11 +6,13 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rigili_bilibili::Comment;
 use rigili_core::client;
-use rigili_core::comment_card::{Action as CardAction, CommentCard, CommentLike};
+use rigili_core::comment_card::{Action as CardAction, CommentCard, CommentCollapse, CommentLike};
 use rigili_core::format_count;
 
-use super::super::{COMMENT_AVATAR, InfoEvent, InfoPanel, NESTED_COMMENT_AVATAR};
-use super::{CommentAction, PREVIEW_REPLIES, selection_outline};
+use super::super::{
+    COMMENT_AVATAR, InfoEvent, InfoPanel, INFO_WIDTH, LIST_PADDING, NESTED_COMMENT_AVATAR,
+};
+use super::{CommentAction, CommentPlacement, PREVIEW_REPLIES, selection_outline};
 
 impl InfoPanel {
     pub(crate) fn render_comments_tab(
@@ -67,6 +69,7 @@ impl InfoPanel {
         };
         let selected = self.comments_selection == Some(index);
         let active = self.comments_focus.focused(window);
+        let width = INFO_WIDTH - LIST_PADDING.left - LIST_PADDING.right;
         let row = div()
             .relative()
             .w_full()
@@ -75,9 +78,9 @@ impl InfoPanel {
             .border_color(border)
             .child(self.render_comment(
                 comment,
-                false,
-                CommentAction::OpenThread,
+                CommentPlacement::ListRoot,
                 comment.rpid,
+                width,
                 cx,
             ))
             .when(selected, |this| {
@@ -179,19 +182,21 @@ impl InfoPanel {
     pub(super) fn render_comment(
         &self,
         comment: &Comment,
-        nested: bool,
-        action: CommentAction,
+        placement: CommentPlacement,
         root: u64,
+        width: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let rpid = comment.rpid;
         let muted = cx.theme().muted_foreground;
+        let nested = placement.nested();
+        let action = placement.action();
         let avatar_size = if nested {
             NESTED_COMMENT_AVATAR
         } else {
             COMMENT_AVATAR
         };
-        let previews = if !nested && action == CommentAction::OpenThread {
+        let previews = if placement == CommentPlacement::ListRoot {
             comment
                 .replies()
                 .iter()
@@ -199,9 +204,9 @@ impl InfoPanel {
                 .map(|reply| {
                     self.render_comment(
                         reply,
-                        true,
-                        CommentAction::OpenThreadReply,
+                        CommentPlacement::ListPreview,
                         comment.rpid,
+                        width - px(36.),
                         cx,
                     )
                 })
@@ -209,8 +214,8 @@ impl InfoPanel {
         } else {
             Vec::new()
         };
-        let hidden =
-            action == CommentAction::OpenThread && has_hidden_replies(comment, previews.len());
+        let hidden = placement == CommentPlacement::ListRoot
+            && has_hidden_replies(comment, previews.len());
 
         let logged_in = client::get(cx).is_ok_and(|client| client.has_session());
         let liked = comment.liked();
@@ -267,6 +272,16 @@ impl InfoPanel {
         } else {
             None
         };
+        let expanded = self.expanded_comments.contains(&rpid);
+        let collapse = if placement.expandable() {
+            let weak = weak.clone();
+            let action: CardAction = std::rc::Rc::new(move |_: &mut Window, cx: &mut App| {
+                let _ = weak.update(cx, |this, cx| this.toggle_comment_expand(rpid, cx));
+            });
+            CommentCollapse::new(expanded, width, action)
+        } else {
+            CommentCollapse::preview(width)
+        };
 
         v_flex()
             .gap_2()
@@ -277,6 +292,7 @@ impl InfoPanel {
                     .open(open)
                     .like(Some(like))
                     .reply(reply)
+                    .collapse(Some(collapse))
                     .render(cx),
             )
             .when(!previews.is_empty(), |this| {

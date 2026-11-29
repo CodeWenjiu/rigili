@@ -85,6 +85,8 @@ actions!(
         NextComment,
         /// 展开回复
         ExpandReplies,
+        /// 展开 / 收起评论
+        ToggleCommentExpand,
         /// 点赞评论
         LikeComment,
         /// 打开评论图片
@@ -297,6 +299,11 @@ const COMMANDS: &[Command] = &[
         action: || Box::new(ExpandReplies),
     },
     Command {
+        keys: "e",
+        context: COMMENTS,
+        action: || Box::new(ToggleCommentExpand),
+    },
+    Command {
         keys: "u",
         context: COMMENTS,
         action: || Box::new(LikeComment),
@@ -426,6 +433,18 @@ mod tests {
     }
 
     #[test]
+    fn e_toggles_comment_expansion_in_the_comment_list() {
+        let command = COMMANDS
+            .iter()
+            .find(|command| command.context == COMMENTS && command.keys == "e")
+            .expect("e is bound to the comment list");
+        assert_eq!(
+            (command.action)().name(),
+            "player::ToggleCommentExpand"
+        );
+    }
+
+    #[test]
     fn comment_commands_only_apply_while_the_comment_list_is_focused() {
         let player = KeyContext::parse(PLAYER).expect("player context");
         let comments = KeyContext::parse(COMMENTS).expect("comments context");
@@ -433,7 +452,7 @@ mod tests {
             .iter()
             .filter(|command| command.context == COMMENTS)
             .collect::<Vec<_>>();
-        assert_eq!(comment_commands.len(), 6);
+        assert_eq!(comment_commands.len(), 7);
 
         for command in comment_commands {
             let predicate = binding_predicate(command.context);

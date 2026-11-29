@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use gpui_kit::component::button::*;
@@ -9,13 +10,17 @@ use gpui_kit::*;
 use rigili_bilibili::api::comment::CommentSort;
 use rigili_bilibili::{Client, Comment, CommentPage, DynamicItem};
 use rigili_core::client;
-use rigili_core::comment_card::CommentCard;
+use rigili_core::comment_card::{Action as CardAction, CommentCard, CommentCollapse};
 use rigili_core::format_count;
 
 use crate::shared::browse::paging::{Page, Paged, spawn_first, spawn_more};
 
 const COMMENT_OVERDRAW: Pixels = px(480.);
 const COMMENT_MAX_HEIGHT: Pixels = px(420.);
+/// The list does not expose its laid-out width while a row is being built, so
+/// the collapse estimate uses a narrow card width. Overestimating only shows the
+/// expand button early; underestimating would hide text with no way to open it.
+const COMMENT_COLLAPSE_WIDTH: Pixels = px(360.);
 
 pub(super) struct CommentsView {
     client: Option<Arc<Client>>,
@@ -23,6 +28,7 @@ pub(super) struct CommentsView {
     sort: CommentSort,
     state: Paged<Comment, CommentMeta>,
     list: ListState,
+    expanded: HashSet<u64>,
     synced_generation: u64,
     synced_count: usize,
     tail: TailState,
@@ -52,6 +58,7 @@ impl CommentsView {
             sort: CommentSort::default(),
             state: Paged::new(),
             list: ListState::new(1, ListAlignment::Top, COMMENT_OVERDRAW),
+            expanded: HashSet::new(),
             synced_generation: 0,
             synced_count: 0,
             tail: TailState::default(),
@@ -71,6 +78,7 @@ impl CommentsView {
     }
 
     fn load_first(&mut self, cx: &mut Context<Self>) {
+        self.expanded.clear();
         let (kind, oid) = self.dynamic.comment_target();
         let oid = oid.to_owned();
         let sort = self.sort;
@@ -130,6 +138,16 @@ impl CommentsView {
     fn retry_more(&mut self, cx: &mut Context<Self>) {
         self.state.retry_more();
         self.load(false, cx);
+    }
+
+    fn toggle_expanded(&mut self, rpid: u64, row: usize, cx: &mut Context<Self>) {
+        if !self.expanded.remove(&rpid) {
+            self.expanded.insert(rpid);
+        }
+        if row < self.list.item_count() {
+            self.list.remeasure_items(row..row + 1);
+        }
+        cx.notify();
     }
 
     fn render_sort_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -206,7 +224,7 @@ impl CommentsView {
                 .border_b_1()
                 .border_color(cx.theme().border)
                 .pb_3()
-                .child(self.render_comment(comment, 0, cx))
+                .child(self.render_comment(comment, 0, index, COMMENT_COLLAPSE_WIDTH, cx))
                 .into_any_element();
         }
         self.render_tail(cx)
@@ -220,15 +238,29 @@ impl CommentsView {
         }
     }
 
-    fn render_comment(&self, comment: &Comment, depth: usize, cx: &App) -> AnyElement {
+    fn render_comment(
+        &self,
+        comment: &Comment,
+        depth: usize,
+        row: usize,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let nested_views = comment
             .replies()
             .iter()
             .take(2)
-            .map(|reply| self.render_comment(reply, depth + 1, cx))
+            .map(|reply| self.render_comment(reply, depth + 1, row, width - px(40.), cx))
             .collect::<Vec<_>>();
+        let weak = cx.entity().downgrade();
+        let rpid = comment.rpid;
+        let expanded = self.expanded.contains(&rpid);
+        let collapse: CardAction = std::rc::Rc::new(move |_, cx| {
+            let _ = weak.update(cx, |this, cx| this.toggle_expanded(rpid, row, cx));
+        });
         let card = CommentCard::new(comment)
-            .avatar_size(if depth == 0 { px(32.) } else { px(24.) });
+            .avatar_size(if depth == 0 { px(32.) } else { px(24.) })
+            .collapse(Some(CommentCollapse::new(expanded, width, collapse)));
         let card = if comment.rcount > 0 {
             card.footer(div().child(format!("{} 条回复", format_count(comment.rcount))))
         } else {

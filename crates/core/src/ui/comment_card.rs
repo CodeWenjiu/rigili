@@ -12,6 +12,11 @@ use crate::{format_comment_time, format_count, message_markdown};
 
 pub type Action = user::Open;
 
+const COLLAPSE_LINES: usize = 6;
+const COMMENT_TEXT_REMS: f32 = 0.875;
+const COMMENT_LINE_HEIGHT: f32 = 1.5;
+const COLLAPSE_HEIGHT_REMS: f32 = COMMENT_TEXT_REMS * COMMENT_LINE_HEIGHT * COLLAPSE_LINES as f32;
+
 /// The like affordance of a comment. Without an action it is a plain count.
 pub struct CommentLike {
     liked: bool,
@@ -45,7 +50,35 @@ pub struct CommentCard<'a> {
     open: Option<user::Open>,
     like: Option<CommentLike>,
     reply: Option<Action>,
+    collapse: Option<CommentCollapse>,
     footer: Vec<AnyElement>,
+}
+
+/// Collapses a comment body to [`COLLAPSE_LINES`] lines of the given width.
+pub struct CommentCollapse {
+    expanded: bool,
+    width: Pixels,
+    action: Option<Action>,
+}
+
+impl CommentCollapse {
+    pub fn new(expanded: bool, width: Pixels, action: Action) -> Self {
+        Self {
+            expanded,
+            width,
+            action: Some(action),
+        }
+    }
+
+    /// Clamps just the body; the caller offers a separate detail view instead of
+    /// an inline toggle, as for the reply previews under a root comment.
+    pub fn preview(width: Pixels) -> Self {
+        Self {
+            expanded: false,
+            width,
+            action: None,
+        }
+    }
 }
 
 impl<'a> CommentCard<'a> {
@@ -57,6 +90,7 @@ impl<'a> CommentCard<'a> {
             open: None,
             like: Some(CommentLike::new(comment.liked(), comment.like)),
             reply: None,
+            collapse: None,
             footer: Vec::new(),
         }
     }
@@ -86,6 +120,11 @@ impl<'a> CommentCard<'a> {
         self
     }
 
+    pub fn collapse(mut self, collapse: Option<CommentCollapse>) -> Self {
+        self.collapse = collapse;
+        self
+    }
+
     pub fn footer(mut self, footer: impl IntoElement) -> Self {
         self.footer.push(footer.into_any_element());
         self
@@ -99,6 +138,7 @@ impl<'a> CommentCard<'a> {
             open,
             like,
             reply,
+            collapse,
             footer,
         } = self;
         let theme = cx.theme();
@@ -106,15 +146,11 @@ impl<'a> CommentCard<'a> {
         let foreground = theme.foreground;
         let muted = theme.muted_foreground;
         let member = &comment.member;
-        let detail = detail_text(comment);
-        let mut identity = user::Identity::new(member.uname.clone())
+        let identity = user::Identity::new(member.uname.clone())
             .key(comment.rpid)
             .name_color(primary)
             .level(member.level_info.current_level)
             .open(open.clone());
-        if !detail.is_empty() {
-            identity = identity.detail(div().text_xs().text_color(muted).child(detail));
-        }
 
         let has_emotes = comment
             .content
@@ -157,8 +193,28 @@ impl<'a> CommentCard<'a> {
                 .child(comment.content.message.clone())
                 .into_any_element()
         };
+        let overflowing = collapse.as_ref().is_some_and(|collapse| {
+            overflows(
+                &comment.content.message,
+                collapse.width - avatar_size - px(8.),
+            )
+        });
+        let expanded = collapse.as_ref().is_some_and(|collapse| collapse.expanded);
+        let message = if overflowing && !expanded {
+            div()
+                .max_h(rems(COLLAPSE_HEIGHT_REMS))
+                .overflow_hidden()
+                .child(message)
+                .into_any_element()
+        } else {
+            message
+        };
 
         let mut actions = h_flex().items_center().gap_3().text_xs().text_color(muted);
+        let meta = meta_text(comment);
+        if !meta.is_empty() {
+            actions = actions.child(div().child(meta));
+        }
         if let Some(like) = like {
             actions = actions.child(like_element(like, comment.rpid, primary, foreground, muted));
         }
@@ -169,6 +225,18 @@ impl<'a> CommentCard<'a> {
                     .small()
                     .label("回复")
                     .on_click(move |_, window, cx| reply(window, cx)),
+            );
+        }
+        if let Some(collapse) = collapse.filter(|_| overflowing)
+            && let Some(action) = collapse.action
+        {
+            let label = if collapse.expanded { "收起" } else { "展开" };
+            actions = actions.child(
+                Button::new(("comment-collapse", comment.rpid))
+                    .text()
+                    .small()
+                    .label(label)
+                    .on_click(move |_, window, cx| action(window, cx)),
             );
         }
         actions = actions.children(footer);
@@ -252,9 +320,25 @@ fn like_element(
     }
 }
 
-fn detail_text(comment: &Comment) -> String {
+fn overflows(message: &str, width: Pixels) -> bool {
+    let width = width.as_f32().max(1.0);
+    let mut lines = 0usize;
+    for line in message.split('\n') {
+        let units: f32 = line
+            .chars()
+            .map(|ch| if ch.is_ascii() { 8.0 } else { 16.0 })
+            .sum();
+        lines += (units / width).ceil().max(1.0) as usize;
+        if lines > COLLAPSE_LINES {
+            return true;
+        }
+    }
+    false
+}
+
+fn meta_text(comment: &Comment) -> String {
     let time = format_comment_time(comment.ctime, &comment.reply_control.time_desc);
-    let location = comment.reply_control.location.trim();
+    let location = location_text(&comment.reply_control.location);
     match (time.is_empty(), location.is_empty()) {
         (false, false) => format!("{time} · {location}"),
         (false, true) => time,
@@ -263,9 +347,18 @@ fn detail_text(comment: &Comment) -> String {
     }
 }
 
+fn location_text(location: &str) -> &str {
+    let location = location.trim();
+    let location = location.strip_prefix("IP属地").unwrap_or(location);
+    location
+        .trim_start_matches(|ch: char| ch == '：' || ch == ':' || ch.is_whitespace())
+        .trim()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::detail_text;
+    use super::{meta_text, overflows};
+    use gpui_kit::px;
     use rigili_bilibili::{Comment, CommentControl};
 
     fn comment(time_desc: &str, location: &str) -> Comment {
@@ -279,13 +372,29 @@ mod tests {
     }
 
     #[test]
-    fn joins_the_time_and_ip_location() {
+    fn collapses_bodies_after_six_lines() {
+        let width = px(280.);
+
+        assert!(!overflows("", width));
+        assert!(!overflows("一行", width));
+        assert!(!overflows(&"评".repeat(100), width));
+        assert!(overflows(&"评".repeat(120), width));
+        assert!(overflows("line\nline\nline\nline\nline\nline\nline", width));
+    }
+
+    #[test]
+    fn joins_the_time_and_bare_location() {
         assert_eq!(
-            detail_text(&comment("1天前发布", "IP属地：北京")),
-            "1天前发布 · IP属地：北京"
+            meta_text(&comment("1天前发布", "IP属地：北京")),
+            "1天前 · 北京"
         );
-        assert_eq!(detail_text(&comment("1天前发布", "  ")), "1天前发布");
-        assert_eq!(detail_text(&comment("", "IP属地：上海")), "IP属地：上海");
-        assert_eq!(detail_text(&Comment::default()), "");
+        assert_eq!(
+            meta_text(&comment("1天前发布", "IP属地: 上海")),
+            "1天前 · 上海"
+        );
+        assert_eq!(meta_text(&comment("1天前发布", " 广东 ")), "1天前 · 广东");
+        assert_eq!(meta_text(&comment("1天前发布", "IP属地：")), "1天前");
+        assert_eq!(meta_text(&comment("", "IP属地：上海")), "上海");
+        assert_eq!(meta_text(&Comment::default()), "");
     }
 }

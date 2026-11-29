@@ -10,8 +10,8 @@ use rigili_core::client;
 use rigili_core::runtime::spawn_api;
 use rigili_core::{api_error_message, api_task_error_message, format_count};
 
-use super::super::InfoPanel;
-use super::{CommentAction, selection_outline};
+use super::super::{INFO_WIDTH, InfoPanel, LIST_PADDING};
+use super::{CommentPlacement, selection_outline};
 
 pub(crate) struct CommentThread {
     pub(super) root: Comment,
@@ -246,6 +246,7 @@ impl InfoPanel {
         let Some(thread) = &self.thread else {
             return div().into_any_element();
         };
+        let width = INFO_WIDTH - LIST_PADDING.left - LIST_PADDING.right;
         if index == 0 {
             let border = cx.theme().border;
             let row = div()
@@ -256,9 +257,9 @@ impl InfoPanel {
                 .border_color(border)
                 .child(self.render_comment(
                     &thread.root,
-                    false,
-                    CommentAction::ReplyToRoot,
+                    CommentPlacement::ThreadRoot,
                     thread.root.rpid,
+                    width,
                     cx,
                 ))
                 .when(selected, |this| {
@@ -275,9 +276,9 @@ impl InfoPanel {
                 .pb_2()
                 .child(self.render_comment(
                     reply,
-                    true,
-                    CommentAction::ReplyToReply,
+                    CommentPlacement::ThreadReply,
                     thread.root.rpid,
+                    width,
                     cx,
                 ))
                 .when(selected, |this| {

@@ -36,10 +36,38 @@ enum CommentAction {
     ReplyToReply,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommentPlacement {
+    ListRoot,
+    ListPreview,
+    ThreadRoot,
+    ThreadReply,
+}
+
+impl CommentPlacement {
+    fn nested(self) -> bool {
+        matches!(self, Self::ListPreview | Self::ThreadReply)
+    }
+
+    fn expandable(self) -> bool {
+        !matches!(self, Self::ListPreview)
+    }
+
+    fn action(self) -> CommentAction {
+        match self {
+            Self::ListRoot => CommentAction::OpenThread,
+            Self::ListPreview => CommentAction::OpenThreadReply,
+            Self::ThreadRoot => CommentAction::ReplyToRoot,
+            Self::ThreadReply => CommentAction::ReplyToReply,
+        }
+    }
+}
+
 impl InfoPanel {
     pub(super) fn reset_comments(&mut self) {
         self.comments.clear();
         self.comments_selection = None;
+        self.expanded_comments.clear();
         self.pending_reveal = None;
         self.comments_loading = false;
         self.comments_loaded = false;
@@ -132,6 +160,7 @@ impl InfoPanel {
         self.comments_more_error = None;
         self.comments.clear();
         self.comments_selection = None;
+        self.expanded_comments.clear();
         self.pending_reveal = None;
         self.comments_more = false;
         self.comments_pages.clear();
@@ -597,6 +626,27 @@ impl InfoPanel {
         let rpid = comment.rpid;
         let like = !comment.liked();
         self.toggle_comment_like(rpid, aid, like, window, cx);
+    }
+
+    fn toggle_comment_expand(&mut self, rpid: u64, cx: &mut Context<Self>) {
+        if !self.expanded_comments.remove(&rpid) {
+            self.expanded_comments.insert(rpid);
+        }
+        self.touch_row_of(rpid);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_selected_comment_expand(&mut self, cx: &mut Context<Self>) {
+        let Some(comment) = selected_comment(
+            self.thread.as_ref(),
+            self.thread_selection,
+            &self.comments,
+            self.comments_selection,
+        ) else {
+            return;
+        };
+        let rpid = comment.rpid;
+        self.toggle_comment_expand(rpid, cx);
     }
 
     fn clamp_comments_selection(&mut self) {
@@ -1206,6 +1256,55 @@ mod tests {
             });
         })
         .expect("open and close the thread");
+    }
+
+    #[gpui_kit::test]
+    fn toggles_the_selected_comment_expansion(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(rigili_core::image_cache::init);
+        let (_, panel) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(500.), px(300.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    let selections = InfoSelections::new(window, cx);
+                    cx.new(|cx| InfoPanel::new(selections, cx))
+                },
+            )
+            .expect("open info panel window")
+        });
+
+        panel.update(cx, |panel, cx| {
+            panel.tab = InfoTab::Comments;
+            panel.comments = vec![comment(10, 0), comment(20, 2)];
+            panel.comments_list.reset(3);
+            panel.comments_selection = Some(1);
+
+            panel.toggle_selected_comment_expand(cx);
+            assert!(panel.expanded_comments.contains(&20));
+            assert!(!panel.expanded_comments.contains(&10));
+
+            panel.toggle_selected_comment_expand(cx);
+            assert!(!panel.expanded_comments.contains(&20));
+
+            panel.thread = Some(CommentThread {
+                root: comment(10, 1),
+                replies: vec![comment(30, 0)],
+                page: 1,
+                total: 1,
+                loading: false,
+                error: None,
+            });
+            panel.thread_selection = Some(1);
+            panel.toggle_selected_comment_expand(cx);
+            assert!(panel.expanded_comments.contains(&30));
+        });
     }
 
     #[gpui_kit::test]

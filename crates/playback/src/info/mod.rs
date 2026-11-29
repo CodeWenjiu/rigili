@@ -13,7 +13,7 @@ rigili_macro::mod_prv!(
 );
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -179,6 +179,7 @@ pub(super) struct InfoPanel {
     comment_count: u64,
     comments: Vec<Comment>,
     comments_selection: Option<usize>,
+    expanded_comments: HashSet<u64>,
     comments_focus: FocusNav,
     comments_list: ListState,
     pending_reveal: Option<usize>,
@@ -314,6 +315,7 @@ impl InfoPanel {
             comment_count: 0,
             comments: Vec::new(),
             comments_selection: None,
+            expanded_comments: HashSet::new(),
             comments_focus: FocusNav::new(cx),
             comments_list: ListState::new(1, ListAlignment::Top, COMMENT_LIST_OVERDRAW),
             pending_reveal: None,

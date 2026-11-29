@@ -15,7 +15,7 @@ use crate::shortcuts::{
     OpenCommentImage, OpenRelatedAuthor, OpenVideoAuthor, PlayPlaylistEntry, PlayRelated,
     PlayRelatedInNewTab, PreviousComment, PreviousPage, PreviousPlaylistEntry, PreviousRelated,
     PreviousTab, PreviousVideo, Reload, RemovePlaylistEntry, Restart, SeekBack, SpeedDown, SpeedUp,
-    SwitchToMain, ToggleComments, ToggleDanmaku, ToggleDescription, ToggleFullscreen, ToggleInfo,
+    SwitchToMain, ToggleComments, ToggleCommentExpand, ToggleDanmaku, ToggleDescription, ToggleFullscreen, ToggleInfo,
     ToggleMute, TogglePanel, TogglePanelNavigation, TogglePlayback, TogglePlaylist,
     ToggleSubtitles, WriteComment,
 };
@@ -260,6 +260,10 @@ impl Render for PlayerWindow {
             }))
             .on_action(cx.listener(|this, _: &ToggleComments, window, cx| {
                 this.toggle_panel(InfoTab::Comments, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleCommentExpand, _, cx| {
+                let info = this.tab().info.clone();
+                info.update(cx, |info, cx| info.toggle_selected_comment_expand(cx));
             }))
             .on_action(cx.listener(|this, _: &TogglePlaylist, window, cx| {
                 this.toggle_panel(InfoTab::Playlist, window, cx);
