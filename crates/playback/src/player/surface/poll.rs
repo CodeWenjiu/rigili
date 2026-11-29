@@ -101,6 +101,12 @@ impl PlayerView {
                 next.phase == PlaybackPhase::Ended && self.status.phase != PlaybackPhase::Ended;
             self.status = next;
             self.status_source = status;
+            if self
+                .speed_target
+                .is_some_and(|target| (target - self.status.speed).abs() < 1e-3)
+            {
+                self.speed_target = None;
+            }
             self.play_anchor = Some((self.status.time_pos, Instant::now()));
             if ended && !self.live {
                 cx.emit(PlayerEvent::Ended);

@@ -14,7 +14,8 @@ use super::{
         MpvNode, MpvNodeList, MpvNodeValue, mpv_abort_async_command, mpv_command,
         mpv_command_async, mpv_command_node, mpv_create, mpv_free, mpv_free_node_contents,
         mpv_get_property, mpv_initialize, mpv_request_log_messages, mpv_set_option_string,
-        mpv_set_property, mpv_terminate_destroy, mpv_wait_event,
+        mpv_set_property,
+        mpv_set_property_async, mpv_terminate_destroy, mpv_wait_event,
     },
 };
 
@@ -225,6 +226,45 @@ impl Mpv {
                 name.as_ptr(),
                 MPV_FORMAT_FLAG,
                 &mut value as *mut c_int as *mut c_void,
+            )
+        })
+    }
+
+    pub(crate) fn set_property_string_async(
+        &self,
+        name: &str,
+        value: &str,
+        tag: u64,
+    ) -> Result<(), MpvError> {
+        let name = c_string(name)?;
+        let value = c_string(value)?;
+        let mut pointer = value.as_ptr() as *mut c_char;
+        check(unsafe {
+            mpv_set_property_async(
+                self.handle.as_ptr(),
+                tag,
+                name.as_ptr(),
+                MPV_FORMAT_STRING,
+                &mut pointer as *mut *mut c_char as *mut c_void,
+            )
+        })
+    }
+
+    pub(crate) fn set_property_double_async(
+        &self,
+        name: &str,
+        value: f64,
+        tag: u64,
+    ) -> Result<(), MpvError> {
+        let name = c_string(name)?;
+        let mut value = value;
+        check(unsafe {
+            mpv_set_property_async(
+                self.handle.as_ptr(),
+                tag,
+                name.as_ptr(),
+                MPV_FORMAT_DOUBLE,
+                &mut value as *mut f64 as *mut c_void,
             )
         })
     }

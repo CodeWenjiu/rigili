@@ -59,6 +59,9 @@ pub(super) enum Command {
     SetVolume(f64),
     SetMute(bool),
     SetSpeed(f64),
+    SetSpeedSmooth(f64),
+    SetHoldSpeed(f64),
+    SetHoldMode(bool),
     SetVideoEnabled(bool),
     SetRendering(bool),
     SetViewport(VideoSize),
@@ -191,8 +194,30 @@ impl Player {
         self.send(Command::SetRendering(enabled));
     }
 
+    /// Changes speed immediately. mpv reinitializes the audio chain on a speed
+    /// change, which can stall playback; prefer [`Player::set_speed_smooth`]
+    /// during playback.
     pub fn set_speed(&self, speed: f64) {
         self.send(Command::SetSpeed(speed.clamp(0.25, 4.0)));
+    }
+
+    /// Changes speed after briefly relaxing A/V sync, then restores sync and
+    /// evens out the delay once the new speed settles. Avoids the stall mpv
+    /// causes when it reinitializes the audio chain (mpv-player/mpv#13694).
+    pub fn set_speed_smooth(&self, speed: f64) {
+        self.send(Command::SetSpeedSmooth(speed.clamp(0.25, 4.0)));
+    }
+
+    /// Changes speed for a temporary fast-forward. The caller enables relaxed
+    /// A/V sync around it with [`Player::set_hold_mode`].
+    pub fn set_hold_speed(&self, speed: f64) {
+        self.send(Command::SetHoldSpeed(speed.clamp(0.25, 4.0)));
+    }
+
+    /// Relaxes A/V sync for a temporary fast-forward. Disabling it restores
+    /// sync after a short settle period.
+    pub fn set_hold_mode(&self, enabled: bool) {
+        self.send(Command::SetHoldMode(enabled));
     }
 
     pub fn set_viewport(&self, size: VideoSize) {
@@ -422,6 +447,21 @@ mod tests {
         player.set_speed(2.0);
         wait_until(&player, Duration::from_secs(2), |status| {
             (status.speed - 2.0).abs() < 0.01
+        });
+
+        player.set_hold_mode(true);
+        player.set_hold_speed(3.0);
+        wait_until(&player, Duration::from_secs(2), |status| {
+            (status.speed - 3.0).abs() < 0.01
+        });
+        player.set_speed(1.0);
+        wait_until(&player, Duration::from_secs(2), |status| {
+            (status.speed - 1.0).abs() < 0.01
+        });
+
+        player.set_speed_smooth(1.5);
+        wait_until(&player, Duration::from_secs(2), |status| {
+            (status.speed - 1.5).abs() < 0.01
         });
 
         player.set_volume(35.0);

@@ -29,6 +29,15 @@ const MPV_EVENT_VIDEO_RECONFIG: c_int = 17;
 
 const MPV_RENDER_UPDATE_FRAME: u64 = 1;
 const AUDIO_ADD_TAG: u64 = 1 << 63;
+const SPEED_TAG: u64 = 1 << 62;
+const HOLD_SYNC_RESTORE: Duration = Duration::from_secs(1);
+const SPEED_SYNC_RESTORE: Duration = Duration::from_millis(250);
+const SPEED_SWITCH_SETTLE: Duration = Duration::from_millis(100);
+const DELAY_RAMP_TICK: Duration = Duration::from_millis(50);
+const DELAY_RAMP_RATE: f64 = 0.25;
+const DELAY_RAMP_MIN: Duration = Duration::from_millis(500);
+const DELAY_RAMP_MAX: Duration = Duration::from_secs(6);
+const TIMER_WAIT: Duration = Duration::from_millis(10);
 const GENERATION_MASK: u64 = !AUDIO_ADD_TAG;
 
 const STATUS_INTERVAL: Duration = Duration::from_millis(100);
@@ -113,6 +122,10 @@ pub(super) fn run_worker(
                 Err(mpsc::TryRecvError::Disconnected) => return,
             }
         }
+
+        state.restore_sync_when_due(&mpv);
+        state.apply_pending_speed(&mpv, &status);
+        state.apply_delay_ramp(&mpv);
 
         if state.render_disabled != last_render_disabled {
             last_render_disabled = state.render_disabled;
@@ -208,6 +221,7 @@ pub(super) fn run_worker(
                         && state.current_entry == event::end_file_entry(&event)
                     {
                         state.current_entry = None;
+                        state.restore_playback_sync(&mpv);
                         state.loading = false;
                         state.load_started = None;
                         state.cancel_audio(&mpv);
@@ -304,11 +318,7 @@ pub(super) fn run_worker(
             }
         }
 
-        wake.wait(if state.loading {
-            LOADING_WAIT
-        } else {
-            IDLE_WAIT
-        });
+        wake.wait(state.wait_interval());
     }
 }
 
@@ -332,6 +342,20 @@ struct State {
     first_frame_logged: bool,
     native_frame: bool,
     render_disabled: bool,
+    hold_desync: bool,
+    sync_restore_at: Option<Instant>,
+    pending_speed: Option<(f64, Instant)>,
+    delay_ramp: Option<DelayRamp>,
+    delay_ramp_idle: bool,
+}
+
+struct DelayRamp {
+    from: f64,
+    sent: f64,
+    elapsed: Duration,
+    duration: Duration,
+    last_tick: Instant,
+    last_sent: Instant,
 }
 
 impl State {
@@ -350,6 +374,7 @@ impl State {
                 paused,
             } => {
                 let switching = start.is_some();
+                self.restore_playback_sync(mpv);
                 rigili_monitor::monitor!(
                     "mpv",
                     "load {} (audio: {}, start: {start:?}, paused: {paused})",
@@ -396,6 +421,7 @@ impl State {
                 self.needs_redraw = true;
             }
             Command::ReplaceAudio { audio } => {
+                self.restore_playback_sync(mpv);
                 self.cancel_audio(mpv);
                 if self.current_entry.is_some() {
                     if let Err(error) = mpv.command(&["audio-remove"]) {
@@ -407,6 +433,7 @@ impl State {
                 }
             }
             Command::ClearAudio => {
+                self.restore_playback_sync(mpv);
                 self.cancel_audio(mpv);
                 self.pending_audio = None;
                 if self.current_entry.is_some()
@@ -429,6 +456,7 @@ impl State {
                 }
             }
             Command::Stop => {
+                self.restore_playback_sync(mpv);
                 self.cancel_audio(mpv);
                 let _ = mpv.set_osd_overlay(None);
                 self.pending_audio.take();
@@ -455,6 +483,7 @@ impl State {
                 });
             }
             Command::Seek(seconds) => {
+                self.cancel_delay_ramp(mpv);
                 let target = format!("{seconds:.3}");
                 if let Err(error) = mpv.command(&["seek", &target, "absolute+exact"]) {
                     mutate_status(status, |status| {
@@ -463,6 +492,7 @@ impl State {
                 }
             }
             Command::Restart => {
+                self.restore_playback_sync(mpv);
                 let restarted = mpv
                     .command(&["seek", "0.000", "absolute+exact"])
                     .and_then(|()| mpv.set_property_flag("pause", false));
@@ -500,12 +530,50 @@ impl State {
                 }
             }
             Command::SetSpeed(speed) => {
-                if let Err(error) = mpv.set_property_double("speed", speed) {
+                self.pending_speed = None;
+                self.cancel_delay_ramp(mpv);
+                if self.hold_desync || self.sync_restore_at.is_some() {
+                    if self.hold_desync {
+                        self.schedule_sync_restore(HOLD_SYNC_RESTORE);
+                    }
+                    if let Err(error) = mpv.set_property_double_async("speed", speed, SPEED_TAG) {
+                        mutate_status(status, |status| {
+                            status.error = Some(error.to_string());
+                        });
+                        return ControlFlow::Continue(());
+                    }
+                    mutate_status(status, |status| status.speed = speed);
+                    return ControlFlow::Continue(());
+                }
+                if let Err(error) = mpv.set_property_double_async("speed", speed, SPEED_TAG) {
                     mutate_status(status, |status| {
                         status.error = Some(error.to_string());
                     });
                 } else {
                     mutate_status(status, |status| status.speed = speed);
+                }
+            }
+            Command::SetSpeedSmooth(speed) => {
+                self.enter_hold_sync(mpv);
+                self.pending_speed = Some((speed, Instant::now() + SPEED_SWITCH_SETTLE));
+            }
+            Command::SetHoldSpeed(speed) => {
+                self.pending_speed = None;
+                self.enter_hold_sync(mpv);
+                if let Err(error) = mpv.set_property_double_async("speed", speed, SPEED_TAG) {
+                    mutate_status(status, |status| {
+                        status.error = Some(error.to_string());
+                    });
+                    return ControlFlow::Continue(());
+                }
+                mutate_status(status, |status| status.speed = speed);
+            }
+            Command::SetHoldMode(enabled) => {
+                if enabled {
+                    self.pending_speed = None;
+                    self.enter_hold_sync(mpv);
+                } else if self.hold_desync {
+                    self.schedule_sync_restore(SPEED_SYNC_RESTORE);
                 }
             }
             Command::SetVideoEnabled(enabled) => {
@@ -554,6 +622,151 @@ impl State {
                 rigili_monitor::monitor!("mpv", "audio-add failed for host={host}: {error}");
             }
         }
+    }
+
+    fn enter_hold_sync(&mut self, mpv: &Mpv) {
+        self.sync_restore_at = None;
+        if self.hold_desync {
+            return;
+        }
+        if let Err(error) = mpv.set_property_string_async("video-sync", "desync", SPEED_TAG) {
+            rigili_monitor::monitor!("mpv", "cannot set video-sync=desync: {error}");
+        }
+        self.hold_desync = true;
+        self.cancel_delay_ramp(mpv);
+    }
+
+    fn schedule_sync_restore(&mut self, delay: Duration) {
+        self.hold_desync = false;
+        self.sync_restore_at = Some(Instant::now() + delay);
+    }
+
+    fn restore_sync_when_due(&mut self, mpv: &Mpv) {
+        let Some(deadline) = self.sync_restore_at else {
+            return;
+        };
+        if Instant::now() < deadline {
+            return;
+        }
+        self.sync_restore_at = None;
+        let delay = match (
+            mpv.get_property_double("time-pos"),
+            mpv.get_property_double("audio-pts"),
+        ) {
+            (Some(pos), Some(audio)) if pos.is_finite() && audio.is_finite() => {
+                (pos - audio).clamp(-5.0, 5.0)
+            }
+            _ => 0.0,
+        };
+        if let Err(error) = mpv.set_property_double_async("audio-delay", delay, SPEED_TAG) {
+            rigili_monitor::monitor!("mpv", "cannot compensate audio delay: {error}");
+        }
+        if let Err(error) = mpv.set_property_string_async("video-sync", "audio", SPEED_TAG) {
+            rigili_monitor::monitor!("mpv", "cannot restore video-sync: {error}");
+        }
+        rigili_monitor::monitor!("mpv", "sync restored, audio-delay={delay:.3}");
+        self.start_delay_ramp(delay);
+    }
+
+    fn start_delay_ramp(&mut self, delay: f64) {
+        if delay.abs() < 0.01 {
+            return;
+        }
+        let seconds = (delay.abs() / DELAY_RAMP_RATE).clamp(
+            DELAY_RAMP_MIN.as_secs_f64(),
+            DELAY_RAMP_MAX.as_secs_f64(),
+        );
+        let now = Instant::now();
+        self.delay_ramp = Some(DelayRamp {
+            from: delay,
+            sent: delay,
+            elapsed: Duration::ZERO,
+            duration: Duration::from_secs_f64(seconds),
+            last_tick: now,
+            last_sent: now,
+        });
+        self.delay_ramp_idle = false;
+    }
+
+    fn cancel_delay_ramp(&mut self, mpv: &Mpv) {
+        if self.delay_ramp.take().is_some() {
+            self.delay_ramp_idle = false;
+            let _ = mpv.set_property_double_async("audio-delay", 0.0, SPEED_TAG);
+        }
+    }
+
+    fn apply_delay_ramp(&mut self, mpv: &Mpv) {
+        let Some(ramp) = self.delay_ramp.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        let tick = now.saturating_duration_since(ramp.last_tick);
+        ramp.last_tick = now;
+        if self.loading
+            || mpv.get_property_flag("pause").unwrap_or(false)
+            || mpv.get_property_flag("paused-for-cache").unwrap_or(false)
+        {
+            self.delay_ramp_idle = true;
+            return;
+        }
+        self.delay_ramp_idle = false;
+        ramp.elapsed += tick;
+        let done = ramp.elapsed >= ramp.duration;
+        if !done && now.saturating_duration_since(ramp.last_sent) < DELAY_RAMP_TICK {
+            return;
+        }
+        ramp.last_sent = now;
+        let ratio = (ramp.elapsed.as_secs_f64() / ramp.duration.as_secs_f64()).min(1.0);
+        let delay = ramp.from * (1.0 - ratio);
+        if (ramp.sent - delay).abs() >= 0.005 || done {
+            ramp.sent = delay;
+            let _ = mpv.set_property_double_async("audio-delay", delay, SPEED_TAG);
+        }
+        if done {
+            self.delay_ramp = None;
+            self.delay_ramp_idle = false;
+        }
+    }
+
+    fn apply_pending_speed(&mut self, mpv: &Mpv, status: &StatusSlot) {
+        let Some((speed, deadline)) = self.pending_speed else {
+            return;
+        };
+        if Instant::now() < deadline {
+            return;
+        }
+        self.pending_speed = None;
+        if let Err(error) = mpv.set_property_double_async("speed", speed, SPEED_TAG) {
+            mutate_status(status, |status| {
+                status.error = Some(error.to_string());
+            });
+        } else {
+            mutate_status(status, |status| status.speed = speed);
+        }
+        self.schedule_sync_restore(SPEED_SYNC_RESTORE);
+    }
+
+    fn wait_interval(&self) -> Duration {
+        if self.loading {
+            LOADING_WAIT
+        } else if self.pending_speed.is_some()
+            || self.sync_restore_at.is_some()
+            || (self.delay_ramp.is_some() && !self.delay_ramp_idle)
+        {
+            TIMER_WAIT
+        } else {
+            IDLE_WAIT
+        }
+    }
+
+    fn restore_playback_sync(&mut self, mpv: &Mpv) {
+        self.pending_speed = None;
+        self.hold_desync = false;
+        self.sync_restore_at = None;
+        self.delay_ramp = None;
+        self.delay_ramp_idle = false;
+        let _ = mpv.set_property_double_async("audio-delay", 0.0, SPEED_TAG);
+        let _ = mpv.set_property_string_async("video-sync", "audio", SPEED_TAG);
     }
 
     fn cancel_audio(&mut self, mpv: &Mpv) {

@@ -159,6 +159,7 @@ pub(super) struct PlayerView {
     pump_ticks: u32,
     pump_since: Instant,
     play_anchor: Option<(f64, Instant)>,
+    speed_target: Option<f64>,
     notice: Option<(Notice, Instant)>,
     _progress_sub: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
@@ -344,6 +345,7 @@ impl PlayerView {
             pump_ticks: 0,
             pump_since: Instant::now(),
             play_anchor: None,
+            speed_target: None,
             notice: None,
             _progress_sub: progress_sub,
             _subscriptions: subscriptions,
@@ -411,6 +413,7 @@ impl PlayerView {
         self.danmaku_source = None;
         self.danmaku_sending = false;
         self.play_anchor = None;
+        self.speed_target = None;
         self.selected_quality = streams.video_id;
         self.audio_tracks = streams.audio_tracks.clone();
         self.selected_audio = streams.audio_kind;
@@ -462,6 +465,7 @@ impl PlayerView {
         self.notice = None;
         self.bar_overlays.close_all();
         self.play_anchor = Some((start, Instant::now()));
+        self.speed_target = None;
         self.seek_danmaku(start, cx);
         self.selected_quality = streams.video_id;
         self.audio_tracks = streams.audio_tracks.clone();
@@ -501,6 +505,7 @@ impl PlayerView {
         self.bar_overlays.close_all();
         crate::settings::update(cx, |settings| settings.preferred_quality = Some(id));
         self.play_anchor = Some((start, Instant::now()));
+        self.speed_target = None;
         self.seek_danmaku(start, cx);
         self.status.phase = PlaybackPhase::Loading;
         self.status.error = None;
@@ -606,6 +611,7 @@ impl PlayerView {
         self.status.time_pos = 0.;
         self.status.paused = false;
         self.play_anchor = Some((0., Instant::now()));
+        self.speed_target = None;
         self.seek_danmaku(0., cx);
         self.player.restart();
         cx.notify();
@@ -647,6 +653,7 @@ impl PlayerView {
         self.live = false;
         self.seeking = None;
         self.play_anchor = None;
+        self.speed_target = None;
         self.notice = None;
         self.previews = None;
         self.preview_time = None;
@@ -983,6 +990,7 @@ impl PlayerView {
         let paused = self.status.paused;
         let audio = self.audio_to_load().map(str::to_owned);
         self.play_anchor = Some((start, Instant::now()));
+        self.speed_target = None;
         self.seek_danmaku(start, cx);
         self.status.phase = PlaybackPhase::Loading;
         self.status.error = None;
@@ -1133,12 +1141,16 @@ impl PlayerView {
             return;
         }
         self.bar_overlays.set(BarOverlay::Speed, false);
-        if (self.status.speed - speed).abs() < 1e-3 {
+        if (self.speed_target.unwrap_or(self.status.speed) - speed).abs() < 1e-3 {
             cx.notify();
             return;
         }
         self.show_speed_notice(speed);
-        self.apply_speed(speed, true, cx);
+        if self.speed_hold.is_some() {
+            self.apply_speed(speed, true, cx);
+        } else {
+            self.apply_speed_smooth(speed, true, cx);
+        }
     }
 
     pub(super) fn begin_speed_hold(&mut self, cx: &mut Context<Self>) {
@@ -1148,9 +1160,10 @@ impl PlayerView {
         let generation = self.speed_hold_generation.wrapping_add(1);
         self.speed_hold_generation = generation;
         self.speed_hold = Some(SpeedHold {
-            previous: self.status.speed,
+            previous: self.speed_target.unwrap_or(self.status.speed),
             active: false,
         });
+        self.player.set_hold_mode(true);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(HOLD_DELAY).await;
             let _ = this.update(cx, |this, cx| {
@@ -1164,7 +1177,7 @@ impl PlayerView {
                     return;
                 }
                 hold.active = true;
-                this.apply_speed(HOLD_SPEED, false, cx);
+                this.apply_hold_speed(HOLD_SPEED, cx);
             });
         })
         .detach();
@@ -1177,25 +1190,61 @@ impl PlayerView {
         if hold.active {
             self.apply_speed(hold.previous, false, cx);
         } else {
+            self.player.set_hold_mode(false);
             self.seek_by(SEEK_STEP, cx);
         }
     }
 
     fn cancel_speed_hold(&mut self, cx: &mut Context<Self>) {
-        if let Some(hold) = self.speed_hold.take()
-            && hold.active
-        {
-            self.apply_speed(hold.previous, false, cx);
+        if let Some(hold) = self.speed_hold.take() {
+            if hold.active {
+                self.apply_speed(hold.previous, false, cx);
+            } else {
+                self.player.set_hold_mode(false);
+            }
         }
     }
 
     fn apply_speed(&mut self, speed: f64, remember: bool, cx: &mut Context<Self>) {
+        self.change_speed(speed, remember, false, cx);
+    }
+
+    fn apply_speed_smooth(&mut self, speed: f64, remember: bool, cx: &mut Context<Self>) {
+        if self.live {
+            return;
+        }
+        self.anchor_clock();
+        self.player.set_speed_smooth(speed);
+        self.speed_target = Some(speed);
+        if remember {
+            crate::settings::update(cx, |settings| settings.speed = speed);
+        }
+        self.last_activity = Instant::now();
+        cx.notify();
+    }
+
+    fn apply_hold_speed(&mut self, speed: f64, cx: &mut Context<Self>) {
+        self.change_speed(speed, false, true, cx);
+    }
+
+    fn change_speed(
+        &mut self,
+        speed: f64,
+        remember: bool,
+        hold: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.live {
             return;
         }
         self.anchor_clock();
         self.status.speed = speed;
-        self.player.set_speed(speed);
+        self.speed_target = Some(speed);
+        if hold {
+            self.player.set_hold_speed(speed);
+        } else {
+            self.player.set_speed(speed);
+        }
         if remember {
             crate::settings::update(cx, |settings| settings.speed = speed);
         }
@@ -1222,7 +1271,7 @@ impl PlayerView {
         if self.live {
             return;
         }
-        let current = self.status.speed;
+        let current = self.speed_target.unwrap_or(self.status.speed);
         let index = SPEEDS
             .iter()
             .position(|speed| (speed - current).abs() < 1e-3)
@@ -1236,7 +1285,11 @@ impl PlayerView {
         if (speed - current).abs() > 1e-3 {
             self.last_activity = Instant::now();
             self.show_speed_notice(speed);
-            self.apply_speed(speed, true, cx);
+            if self.speed_hold.is_some() {
+                self.apply_speed(speed, true, cx);
+            } else {
+                self.apply_speed_smooth(speed, true, cx);
+            }
         }
     }
 
