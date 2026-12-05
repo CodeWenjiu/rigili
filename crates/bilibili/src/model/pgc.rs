@@ -1,11 +1,11 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::null_or_default;
 use super::video::Dash;
 
 /// Identity of a PGC episode: the season owns the rights, the episode is the
 /// playable unit. The episode's bvid/cid are only its underlying archive.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpisodeId {
     pub ep_id: u64,
     pub season_id: u64,

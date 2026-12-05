@@ -75,10 +75,16 @@ actions!(
         PreviousPlaylistEntry,
         /// 下一个播放列表项
         NextPlaylistEntry,
+        /// 收起分支或跳到父节点
+        PlaylistParent,
+        /// 展开分支或跳到第一个子节点
+        PlaylistChild,
         /// 播放选中项
         PlayPlaylistEntry,
         /// 移出播放列表
         RemovePlaylistEntry,
+        /// 从此处开分支
+        StartPlaylistBranch,
         /// 上一条评论
         PreviousComment,
         /// 下一条评论
@@ -274,6 +280,16 @@ const COMMANDS: &[Command] = &[
         action: || Box::new(NextPlaylistEntry),
     },
     Command {
+        keys: "h",
+        context: PLAYLIST,
+        action: || Box::new(PlaylistParent),
+    },
+    Command {
+        keys: "l",
+        context: PLAYLIST,
+        action: || Box::new(PlaylistChild),
+    },
+    Command {
         keys: "o",
         context: PLAYLIST,
         action: || Box::new(PlayPlaylistEntry),
@@ -282,6 +298,11 @@ const COMMANDS: &[Command] = &[
         keys: "delete",
         context: PLAYLIST,
         action: || Box::new(RemovePlaylistEntry),
+    },
+    Command {
+        keys: "b",
+        context: PLAYLIST,
+        action: || Box::new(StartPlaylistBranch),
     },
     Command {
         keys: "k",
@@ -479,7 +500,7 @@ mod tests {
             .iter()
             .filter(|command| command.context == PLAYLIST)
             .collect::<Vec<_>>();
-        assert_eq!(playlist_commands.len(), 4);
+        assert_eq!(playlist_commands.len(), 7);
 
         for command in playlist_commands {
             let predicate = binding_predicate(command.context);

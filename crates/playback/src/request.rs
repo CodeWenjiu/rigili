@@ -13,7 +13,7 @@ pub struct PlaybackRequest {
     pub source: PlaybackSource,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlaybackSource {
     Video {
         bvid: String,

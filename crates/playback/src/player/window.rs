@@ -192,7 +192,10 @@ impl PlayerWindow {
             },
         );
         let is_live = matches!(request.source, PlaybackSource::Live { .. });
-        info.update(cx, |info, cx| info.start_playlist(request.clone(), cx));
+        info.update(cx, |info, cx| {
+            info.enable_playlist_persistence();
+            info.start_playlist(request.clone(), cx);
+        });
         Tab {
             id,
             title: if request.title.is_empty() {
@@ -790,9 +793,26 @@ impl PlayerWindow {
         info.update(cx, |info, cx| info.step_playlist_selection(delta, cx));
     }
 
+    fn step_playlist_parent(&mut self, cx: &mut Context<Self>) {
+        let info = self.tab().info.clone();
+        info.update(cx, |info, cx| info.step_playlist_parent(cx));
+    }
+
+    fn step_playlist_child(&mut self, cx: &mut Context<Self>) {
+        let info = self.tab().info.clone();
+        info.update(cx, |info, cx| info.step_playlist_child(cx));
+    }
+
     fn play_selected_playlist(&mut self, cx: &mut Context<Self>) {
         let info = self.tab().info.clone();
         info.update(cx, |info, cx| info.play_selected_playlist(cx));
+    }
+
+    fn start_playlist_branch(&mut self, cx: &mut Context<Self>) {
+        let info = self.tab().info.clone();
+        info.update(cx, |info, cx| {
+            info.start_playlist_branch(cx);
+        });
     }
 
     fn remove_selected_playlist(&mut self, cx: &mut Context<Self>) {

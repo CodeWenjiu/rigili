@@ -13,9 +13,10 @@ use crate::shortcuts::{
     AddToPlaylist, BackComments, CloseCommentThread, CloseTab, ExpandReplies, INFO, LikeComment,
     LikeVideo, NextComment, NextPage, NextPlaylistEntry, NextRelated, NextTab, NextVideo,
     OpenCommentImage, OpenRelatedAuthor, OpenVideoAuthor, PlayPlaylistEntry, PlayRelated,
-    PlayRelatedInNewTab, PreviousComment, PreviousPage, PreviousPlaylistEntry, PreviousRelated,
+    PlayRelatedInNewTab, PlaylistChild, PlaylistParent, PreviousComment, PreviousPage,
+    PreviousPlaylistEntry, PreviousRelated,
     PreviousTab, PreviousVideo, Reload, RemovePlaylistEntry, Restart, SeekBack, SpeedDown, SpeedUp,
-    SwitchToMain, ToggleComments, ToggleCommentExpand, ToggleDanmaku, ToggleDescription, ToggleFullscreen, ToggleInfo,
+    StartPlaylistBranch, SwitchToMain, ToggleComments, ToggleCommentExpand, ToggleDanmaku, ToggleDescription, ToggleFullscreen, ToggleInfo,
     ToggleMute, TogglePanel, TogglePanelNavigation, TogglePlayback, TogglePlaylist,
     ToggleSubtitles, WriteComment,
 };
@@ -228,11 +229,20 @@ impl Render for PlayerWindow {
             .on_action(cx.listener(|this, _: &NextPlaylistEntry, _, cx| {
                 this.step_playlist_selection(1, cx);
             }))
+            .on_action(cx.listener(|this, _: &PlaylistParent, _, cx| {
+                this.step_playlist_parent(cx);
+            }))
+            .on_action(cx.listener(|this, _: &PlaylistChild, _, cx| {
+                this.step_playlist_child(cx);
+            }))
             .on_action(cx.listener(|this, _: &PlayPlaylistEntry, _, cx| {
                 this.play_selected_playlist(cx);
             }))
             .on_action(cx.listener(|this, _: &RemovePlaylistEntry, _, cx| {
                 this.remove_selected_playlist(cx);
+            }))
+            .on_action(cx.listener(|this, _: &StartPlaylistBranch, _, cx| {
+                this.start_playlist_branch(cx);
             }))
             .on_action(cx.listener(|this, _: &OpenRelatedAuthor, _, cx| {
                 this.open_related_author(cx);
