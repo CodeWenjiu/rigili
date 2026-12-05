@@ -22,13 +22,13 @@
 - Linux 优先，UI 使用 GPUI Kit；重型能力优先使用成熟原生库，选型在实现前验证。
 - 技术栈和依赖以 `Cargo.toml`、`flake.nix` 为准；目录结构以实际代码为准。
 
-## 参考实现（只读）
+## 参考实现
 
-`bilibili-linux/` 是参考实现的 git submodule：
+`msojocs/bilibili-linux` 的行为参考摘要见 `docs/reference/bilibili-linux.md`。
+原 submodule 已移除；需要原始文件时直接查上游链接。
 
-- 不要修改、格式化或提交其中的文件。
-- 用它对照行为、接口、文案和文档；需要更新 submodule 时单独处理。
-- 参考项目是 Electron / 网页注入实现，不要照抄其架构。
+- 摘要覆盖仍未实现的 M5 功能：漫游、弹幕共享、空降/SponsorBlock、托盘、多语言等。
+- 参考项目是 Electron / 网页注入实现，不要照搬其架构。
 
 ## 开发环境
 
@@ -148,7 +148,8 @@ heaptrack ./target/release/rigili
 - GPUI Kit 文档：<https://gpui-kit.com>
 - GPUI Kit 仓库（含 `AGENTS.md`、skills 和示例）：<https://github.com/longbridge/gpui-kit>
 - GPUI（Zed）：<https://github.com/zed-industries/zed>
-- 参考实现：<https://github.com/msojocs/bilibili-linux>
+- 参考实现摘要：`docs/reference/bilibili-linux.md`
+- 参考实现上游：<https://github.com/msojocs/bilibili-linux>
 - 内置 skills：`.agents/skills/`（gpui-kit skills 的来源见 `.agents/skills/README.md`）
 - 模块声明规范：`.agents/skills/module-setup/SKILL.md`
 - 路线图：`roadmap.md`

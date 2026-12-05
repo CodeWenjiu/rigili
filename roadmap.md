@@ -3,7 +3,7 @@
 > 用 Rust + GPUI Kit 重写 `bilibili-linux`，做一个原生、GPU 加速的 Linux 哔哩哔哩桌面客户端。
 >
 > 本文记录阶段性目标和已确认的架构决策；具体实现以代码、`Cargo.toml` 和 `flake.nix` 为准。
-> 最后更新：2026-11-10
+> 最后更新：2026-12-05
 
 ## 当前状态
 
@@ -36,7 +36,7 @@
 
 | 项目 | 许可 | 用途 |
 | --- | --- | --- |
-| [`msojocs/bilibili-linux`](https://github.com/msojocs/bilibili-linux) | MIT | 桌面端行为、增强功能、设置/托盘/更新等参考；当前为只读 submodule |
+| [`msojocs/bilibili-linux`](https://github.com/msojocs/bilibili-linux) | MIT | 桌面端行为、增强功能、设置/托盘/更新等参考；submodule 已移除，摘要见 `docs/reference/bilibili-linux.md` |
 | [`xfangfang/wiliwili`](https://github.com/xfangfang/wiliwili) | GPL-3.0 | 原生 API 端点、WBI、扫码登录、mpv/弹幕/直播的数据与行为参考 |
 | [`longbridge/gpui-kit`](https://github.com/longbridge/gpui-kit) | Apache-2.0 | UI 框架、组件、主题、测试能力；项目内已内置 skills |
 | [`jlvihv/biliguga`](https://github.com/jlvihv/biliguga) | MIT | GPUI + raw libmpv 的 B 站客户端；`sw` render → `RenderImage` 播放器参考 |
@@ -270,6 +270,8 @@ M0 和 M1 可以并行；M2 依赖两者完成。
 - 播放进度上报和续播
 
 ### M5：bilibili-linux 特色功能
+
+参考线索见 `docs/reference/bilibili-linux.md`。
 
 - 漫游 / 区域限制
 - 外区搜索

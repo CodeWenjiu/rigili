@@ -126,4 +126,4 @@ GPL-3.0-or-later。详见 [`LICENSE`](LICENSE)。
 
 - [GPUI Kit](https://github.com/longbridge/gpui-kit)
 - [mpv](https://mpv.io/)
-- [bilibili-linux](https://github.com/msojocs/bilibili-linux)（行为参考）
+- [bilibili-linux](https://github.com/msojocs/bilibili-linux)（行为参考，摘要见 [`docs/reference/bilibili-linux.md`](docs/reference/bilibili-linux.md)）
