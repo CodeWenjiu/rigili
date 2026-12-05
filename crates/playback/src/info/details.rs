@@ -19,7 +19,8 @@ use rigili_core::{format_count, format_duration};
 use super::coin::CoinDialog;
 use super::favorite::FavoriteDialog;
 use super::{
-    InfoEvent, InfoPanel, RELATED_THUMB_HEIGHT, RELATED_THUMB_WIDTH, VideoDetails, dialog,
+    INFO_WIDTH, InfoEvent, InfoPanel, RELATED_THUMB_HEIGHT, RELATED_THUMB_WIDTH, VideoDetails,
+    dialog,
 };
 use crate::request::PlaybackSource;
 
@@ -28,6 +29,42 @@ const TRIPLE_HOLD: Duration = Duration::from_millis(2_000);
 const TRIPLE_POP: Duration = Duration::from_millis(600);
 const RING_STROKE: Pixels = px(2.);
 const RING_STEP: f32 = 2.5;
+const TITLE_LINES: usize = 2;
+
+fn title_needs_expansion(title: &str, window: &Window, cx: &App) -> bool {
+    if title.is_empty() {
+        return false;
+    }
+    let rem = window.rem_size();
+    let run = TextRun {
+        len: title.len(),
+        font: Font {
+            family: cx.theme().font_family.clone(),
+            weight: FontWeight::MEDIUM,
+            ..Default::default()
+        },
+        color: cx.theme().foreground,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_text(
+            title.to_owned().into(),
+            rem,
+            &[run],
+            Some(INFO_WIDTH - rem * 2.0),
+            None,
+        )
+        .is_ok_and(|lines| {
+            lines
+                .iter()
+                .map(|line| line.wrap_boundaries().len() + 1)
+                .sum::<usize>()
+                > TITLE_LINES
+        })
+}
 
 pub(super) struct LikePress {
     at: Instant,
@@ -307,8 +344,10 @@ impl InfoPanel {
         });
 
         let has_description = !details.description.is_empty();
-        let description_expanded = has_description && self.description_expanded;
-        let expanded = description_expanded.then(|| {
+        let expandable =
+            has_description || title_needs_expansion(&details.title, window, cx);
+        let expanded = expandable && self.description_expanded;
+        let expanded_description = (expanded && has_description).then(|| {
             v_flex()
                 .gap_2()
                 .child(
@@ -477,7 +516,7 @@ impl InfoPanel {
                                                     self.selections.title.clone(),
                                                     details.title.clone(),
                                                 );
-                                                if description_expanded {
+                                                if expanded {
                                                     title
                                                 } else {
                                                     title.text_style(TextStyleRefinement {
@@ -490,7 +529,7 @@ impl InfoPanel {
                                                 }
                                             }),
                                     )
-                                    .when(has_description, |this| {
+                                    .when(expandable, |this| {
                                         this.child(rigili_core::expand::toggle(
                                             "toggle-description",
                                             self.description_expanded,
@@ -518,7 +557,7 @@ impl InfoPanel {
                                     ))
                                     .child(plain_stat(IconName::Calendar, details.pubdate.clone())),
                             )
-                            .when_some(expanded, |this, expanded| this.child(expanded))
+                            .when_some(expanded_description, |this, expanded| this.child(expanded))
                             .when_some(self.refresh_error.clone(), |this, error| {
                                 this.child(div().text_xs().text_color(danger).child(error))
                             })
@@ -1145,7 +1184,7 @@ pub(crate) fn short_label(page: &VideoPage) -> String {
 mod tests {
     use super::{
         LIKE_TAP, LikeClick, LikePress, SelectableText, TRIPLE_HOLD, like_click, ring_polygon,
-        short_label, triple_pop_scale,
+        short_label, title_needs_expansion, triple_pop_scale,
     };
     use crate::info::InfoSelections;
     use gpui_kit::base::{TextSelection, TextSelectionHandle};
@@ -1399,6 +1438,43 @@ mod tests {
             })
             .expect("inside drag");
         assert!(!selected.is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn long_titles_need_expansion(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            let font = std::borrow::Cow::Borrowed(rigili_core::fonts::bytes());
+            cx.text_system().add_fonts(vec![font]).expect("load ui font");
+            gpui_kit::component::theme::Theme::update(cx, |theme| {
+                theme.font_family = "LXGW Neo XiHei".into();
+            });
+        });
+        let (window, _) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            size(px(400.), px(200.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    |window, cx| {
+                        let selection = TextSelectionHandle::new("", cx);
+                        selection.refresh_window_on_change(window, cx).detach();
+                        cx.new(|_| Fixture { selection })
+                    },
+                )
+            })
+            .expect("open measurement window");
+
+        cx.update_window(window, |_, window, cx| {
+            assert!(!title_needs_expansion("短标题", window, cx));
+            assert!(title_needs_expansion(&"长标题".repeat(80), window, cx));
+        })
+        .expect("measure titles");
     }
 
     #[test]
