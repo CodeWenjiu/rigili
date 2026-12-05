@@ -32,6 +32,7 @@ const STREAMS_TTL: Duration = Duration::from_secs(600);
 // switch at the cost of one decoder and demuxer cache per tab.
 const WARM_TTL: Duration = Duration::from_secs(600);
 const MAX_WARM_TABS: usize = 2;
+const WARM_REAP_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaylistAdd {
@@ -103,6 +104,13 @@ impl Tab {
             && self.loaded
             && self.streams.is_some()
     }
+
+    fn warm_expired(&self) -> bool {
+        self.player.is_some()
+            && self
+                .warm_since
+                .is_some_and(|since| since.elapsed() >= WARM_TTL)
+    }
 }
 
 struct StreamTarget {
@@ -162,6 +170,7 @@ impl PlayerWindow {
             view.start_active(request, cx);
         }
         view.spawn_watch_report(window, cx);
+        view.spawn_warm_reaper(window, cx);
         view
     }
 
@@ -491,7 +500,43 @@ impl PlayerWindow {
         self.load_media_for(tab_id, generation, bvid, cid, cx);
     }
 
+    fn spawn_warm_reaper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, async_cx| {
+            loop {
+                async_cx
+                    .background_executor()
+                    .timer(WARM_REAP_INTERVAL)
+                    .await;
+                if this
+                    .update(async_cx, |this, _| {
+                        this.evict_expired_warm();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn evict_expired_warm(&mut self) -> bool {
+        let active = self.active;
+        let mut evicted = false;
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            if index == active || tab.background_playing || !tab.warm_expired() {
+                continue;
+            }
+            rigili_monitor::monitor!("player", "tab {}: warm player expired", tab.id);
+            tab.player = None;
+            tab.warm_since = None;
+            evicted = true;
+        }
+        evicted
+    }
+
     fn evict_warm(&mut self) {
+        self.evict_expired_warm();
         while self.tabs.iter().filter(|tab| tab.player.is_some()).count() > MAX_WARM_TABS {
             let Some(index) = self
                 .tabs

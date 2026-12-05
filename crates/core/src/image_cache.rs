@@ -54,6 +54,17 @@ enum Tier {
 }
 
 impl Tier {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Covers => "covers",
+            Self::Avatars => "avatars",
+            Self::Related => "related",
+            Self::Emotes => "emotes",
+            Self::CommentPictures => "pics",
+            Self::CommentPreviews => "preview",
+        }
+    }
+
     const ALL: [Self; TIER_COUNT] = [
         Self::Covers,
         Self::Avatars,
@@ -95,6 +106,24 @@ pub fn init(cx: &mut App) {
 
 pub fn get(cx: &App) -> Entity<LruImageCache> {
     Tier::Covers.cached(cx)
+}
+
+pub struct TierStats {
+    pub name: &'static str,
+    pub bytes: usize,
+    pub entries: usize,
+}
+
+pub fn stats(cx: &App) -> [TierStats; TIER_COUNT] {
+    Tier::ALL.map(|tier| {
+        let cache = tier.cached(cx);
+        let cache = cache.read(cx);
+        TierStats {
+            name: tier.name(),
+            bytes: cache.bytes,
+            entries: cache.entries.len(),
+        }
+    })
 }
 
 pub fn avatars(cx: &App) -> Entity<LruImageCache> {

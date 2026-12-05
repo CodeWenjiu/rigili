@@ -1,4 +1,4 @@
-rigili_macro::mod_prv!(chrome, search_box);
+rigili_macro::mod_prv!(chrome, memory, search_box);
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::*;
@@ -44,6 +44,7 @@ pub struct MainView {
     card_focus: FocusHandle,
     spaces: Vec<SpaceRoute>,
     playback: Option<Playback>,
+    memory: Entity<memory::MemoryStatus>,
     window_handle: AnyWindowHandle,
 }
 
@@ -109,6 +110,7 @@ impl MainView {
         let messages = cx.new(|_| MessagesView::new());
         let mine = cx.new(|cx| MineView::new(card_focus.clone(), window, cx));
         let space = cx.new(|cx| SpaceView::new(card_focus.clone(), window, cx));
+        let memory = cx.new(|cx| memory::MemoryStatus::new(window, cx));
         let search_box = SearchBox::new(window, cx);
         login::restore(window, cx);
 
@@ -213,6 +215,7 @@ impl MainView {
             card_focus,
             spaces: Vec::new(),
             playback: None,
+            memory,
             window_handle: window.window_handle(),
         }
     }

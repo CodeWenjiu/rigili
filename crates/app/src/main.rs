@@ -2,8 +2,13 @@ rigili_macro::mod_prv!(app, pages, shared);
 
 use crate::app::platform::assets::AppAssets;
 
+#[cfg(not(feature = "heap-profile"))]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(feature = "heap-profile")]
+#[global_allocator]
+static ALLOCATOR: dhat::Alloc = dhat::Alloc;
 
 fn tune_allocator() {
     // mimalloc defers purging freed pages by `purge_delay` milliseconds. Threads
@@ -91,14 +96,14 @@ fn create_log_file(path: &std::path::Path) -> std::io::Result<()> {
 
 #[cfg(feature = "video-monitor")]
 fn watch_memory() {
-    // Long sessions grow on both sides of the FFI boundary, and only mimalloc
-    // can report its own share: whatever RSS exceeds it belongs to mpv, ffmpeg
-    // and the graphics stack.
+    // Long sessions grow on both sides of the FFI boundary. RSS is the kernel's
+    // resident footprint; mimalloc reports its own committed estimate, so use
+    // the two trends for direction instead of subtracting them.
     std::thread::Builder::new()
         .name("mem-watch".into())
         .spawn(|| {
+            let mut tick = 0u64;
             loop {
-                std::thread::sleep(std::time::Duration::from_secs(30));
                 let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
                 let mut commit = 0usize;
                 let mut peak_commit = 0usize;
@@ -116,15 +121,29 @@ fn watch_memory() {
                         std::ptr::null_mut(),
                     );
                 }
-                rigili_monitor::monitor!(
-                    "mem",
-                    "rss={}MB swap={}MB threads={} mimalloc={}MB peak={}MB",
-                    status_kb(&status, "VmRSS:") / 1024,
-                    status_kb(&status, "VmSwap:") / 1024,
-                    status_kb(&status, "Threads:"),
-                    commit / (1024 * 1024),
-                    peak_commit / (1024 * 1024)
-                );
+                let snapshot = rigili_monitor::MemorySnapshot {
+                    rss_mb: status_kb(&status, "VmRSS:") / 1024,
+                    rss_peak_mb: status_kb(&status, "VmHWM:") / 1024,
+                    swap_mb: status_kb(&status, "VmSwap:") / 1024,
+                    threads: status_kb(&status, "Threads:"),
+                    mimalloc_mb: commit as u64 / (1024 * 1024),
+                    peak_mb: peak_commit as u64 / (1024 * 1024),
+                };
+                rigili_monitor::record(snapshot);
+                if tick.is_multiple_of(30) {
+                    rigili_monitor::monitor!(
+                        "mem",
+                        "rss={}MB hwm={}MB swap={}MB threads={} mimalloc={}MB peak={}MB",
+                        snapshot.rss_mb,
+                        snapshot.rss_peak_mb,
+                        snapshot.swap_mb,
+                        snapshot.threads,
+                        snapshot.mimalloc_mb,
+                        snapshot.peak_mb
+                    );
+                }
+                tick += 1;
+                std::thread::sleep(std::time::Duration::from_secs(1));
             }
         })
         .ok();
@@ -143,7 +162,20 @@ fn status_kb(status: &str, name: &str) -> u64 {
         .unwrap_or_default()
 }
 
+#[cfg(feature = "heap-profile")]
+fn heap_profiler() -> dhat::Profiler {
+    let dir = rigili_bilibili::store::data_dir().unwrap_or_else(std::env::temp_dir);
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        eprintln!("cannot create {}: {error}", dir.display());
+    }
+    let path = dir.join("dhat-heap.json");
+    eprintln!("heap profile: {}", path.display());
+    dhat::Profiler::builder().file_name(path).build()
+}
+
 fn main() {
+    #[cfg(feature = "heap-profile")]
+    let _profiler = heap_profiler();
     tune_allocator();
     let _monitor_log = monitor_log();
     watch_memory();

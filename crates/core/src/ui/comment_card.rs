@@ -222,7 +222,14 @@ impl<'a> CommentCard<'a> {
             _ => None,
         };
 
-        let mut actions = h_flex().items_center().gap_3().text_xs().text_color(muted);
+        let mut actions = h_flex()
+            .id(ElementId::NamedInteger("comment-actions".into(), comment.rpid))
+            .test_support()
+            .w_full()
+            .items_center()
+            .gap_3()
+            .text_xs()
+            .text_color(muted);
         let meta = meta_text(comment);
         if !meta.is_empty() {
             actions = actions.child(div().child(meta));
@@ -240,6 +247,18 @@ impl<'a> CommentCard<'a> {
             );
         }
         actions = actions.children(footer);
+        if let Some(toggle) = collapse_toggle {
+            actions = actions.child(div().flex_1()).child(
+                div()
+                    .id(ElementId::NamedInteger(
+                        "comment-collapse-row".into(),
+                        comment.rpid,
+                    ))
+                    .test_support()
+                    .flex_shrink_0()
+                    .child(toggle),
+            );
+        }
 
         h_flex()
             .items_start()
@@ -258,7 +277,6 @@ impl<'a> CommentCard<'a> {
                     .gap_1()
                     .child(identity.render(cx))
                     .child(message)
-                    .children(collapse_toggle)
                     .when(!comment.content.pictures.is_empty(), |this| {
                         this.child(comment_picture::grid(
                             comment.rpid,
@@ -358,8 +376,14 @@ fn location_text(location: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{meta_text, overflows};
-    use gpui_kit::px;
+    use std::rc::Rc;
+
+    use super::{CommentCard, CommentCollapse, meta_text, overflows};
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{
+        AppContext, Bounds, Context, IntoElement, Render, TestAppContext, Window, WindowBounds,
+        WindowOptions, px, size,
+    };
     use rigili_bilibili::{Comment, CommentControl};
 
     fn comment(time_desc: &str, location: &str) -> Comment {
@@ -397,5 +421,64 @@ mod tests {
         assert_eq!(meta_text(&comment("1天前发布", "IP属地：")), "1天前");
         assert_eq!(meta_text(&comment("", "IP属地：上海")), "上海");
         assert_eq!(meta_text(&Comment::default()), "");
+    }
+
+    struct CardFixture {
+        comment: Comment,
+    }
+
+    impl Render for CardFixture {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let action: super::Action = Rc::new(|_, _| {});
+            CommentCard::new(&self.comment)
+                .collapse(Some(CommentCollapse::new(false, px(320.), action)))
+                .render(cx)
+        }
+    }
+
+    fn long_comment() -> Comment {
+        Comment {
+            rpid: 42,
+            like: 7,
+            content: rigili_bilibili::CommentContent {
+                message: "评".repeat(400),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn places_the_collapse_toggle_at_the_end_of_the_meta_row(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            size(px(600.), px(600.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    |_, cx| cx.new(|_| CardFixture { comment: long_comment() }),
+                )
+            })
+            .expect("open comment card window");
+
+        let (actions, toggle) = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                (
+                    window.find(("comment-actions", 42u64)).bounds(),
+                    window.find(("comment-collapse-row", 42u64)).bounds(),
+                )
+            })
+            .expect("render comment card");
+
+        assert!(toggle.top() >= actions.top());
+        assert!(toggle.bottom() <= actions.bottom());
+        assert!(toggle.right() + px(1.) >= actions.right());
     }
 }

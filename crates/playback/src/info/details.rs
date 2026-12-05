@@ -307,7 +307,8 @@ impl InfoPanel {
         });
 
         let has_description = !details.description.is_empty();
-        let expanded = (has_description && self.description_expanded).then(|| {
+        let description_expanded = has_description && self.description_expanded;
+        let expanded = description_expanded.then(|| {
             v_flex()
                 .gap_2()
                 .child(
@@ -469,13 +470,25 @@ impl InfoPanel {
                                             .min_w_0()
                                             .text_base()
                                             .font_weight(FontWeight::MEDIUM)
-                                            .line_clamp(2)
                                             .cursor(CursorStyle::IBeam)
-                                            .child(SelectableText::with_handle(
-                                                ("info-title", aid),
-                                                self.selections.title.clone(),
-                                                details.title.clone(),
-                                            )),
+                                            .child({
+                                                let title = SelectableText::with_handle(
+                                                    ("info-title", aid),
+                                                    self.selections.title.clone(),
+                                                    details.title.clone(),
+                                                );
+                                                if description_expanded {
+                                                    title
+                                                } else {
+                                                    title.text_style(TextStyleRefinement {
+                                                        line_clamp: Some(2),
+                                                        text_overflow: Some(
+                                                            TextOverflow::Truncate("…".into()),
+                                                        ),
+                                                        ..Default::default()
+                                                    })
+                                                }
+                                            }),
                                     )
                                     .when(has_description, |this| {
                                         this.child(rigili_core::expand::toggle(

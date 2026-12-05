@@ -36,6 +36,10 @@ run-monitor *args:
 run-monitor-release *args:
     @cargo run --release -p rigili_app --features video-monitor -- {{args}}
 
+# dhat 堆剖析；正常关闭窗口后写入 $XDG_DATA_HOME/rigili/dhat-heap.json
+run-heap-profile *args:
+    @cargo run --release -p rigili_app --features heap-profile,video-monitor -- {{args}}
+
 # 安装用户级桌面入口与图标；之后任务栏/启动器会按 app_id=rigili 显示图标
 install-desktop:
     #!/usr/bin/env bash

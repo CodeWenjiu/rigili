@@ -71,11 +71,16 @@ nix build .#default         # 构建包含 .desktop 与图标的 Nix 包
 cargo run --features video-monitor                        # API 请求、选流、mpv 事件与缓存快照
 RIGILI_MPV_LOG=debug cargo run --features video-monitor   # 同时提高 mpv 日志级别
 just run-monitor                                          # 同上，等价于第一条
+just run-heap-profile                                     # dhat 堆剖析，退出后写 dhat-heap.json
 ```
 
 日志异步写入 `$XDG_DATA_HOME/rigili/monitor.log`（`RIGILI_DATA_DIR` 可改），权限 0600；
-每 30 秒一行 `mem:`，记录 RSS、swap、线程数、mimalloc 提交量（Rust 侧上界）与峰值，
-用来区分 Rust 堆与 mpv/ffmpeg/图形栈的增长。
+每 30 秒一行 `mem:`，记录 RSS、峰值 RSS、swap、线程数、mimalloc 提交量（Linux 上是估计值，
+可能高于 RSS）与峰值，用来观察趋势；不要直接用 RSS 减 mimalloc 归因。monitor 构建还会在顶栏显示实时
+RSS（1 秒刷新），悬停可看峰值 RSS、swap、线程数和 mimalloc commit。
+`heap-profile` 构建用 dhat 替换全局分配器，顶栏的 mimalloc 数字会显示 0，属正常；
+正常关闭窗口后堆剖析写入 `$XDG_DATA_HOME/rigili/dhat-heap.json`，不要用 `kill` 结束进程。
+monitor 日志每 30 秒还有一行 `mem-img:`，记录六个图片缓存 tier 的已解码字节和条目数。
 
 性能分析（dev shell 内，`perf` 需要以子进程方式启动应用）：
 

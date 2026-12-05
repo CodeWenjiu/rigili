@@ -27,6 +27,10 @@ const OPTIONS: &[(&str, &str)] = &[
     ("idle", "yes"),
     ("keep-open", "yes"),
     ("cache", "yes"),
+    // Bilibili streams are a few Mbit/s, so a smaller read-ahead bounds a
+    // player's cache without touching normal playback.
+    ("demuxer-max-bytes", "64MiB"),
+    ("demuxer-max-back-bytes", "16MiB"),
     // The curl stream backend spins at 100% CPU once a paused transfer's
     // connection is gone; lavf's HTTP backend stays idle in the same state.
     // Re-test before enabling it again, see "网络传输" in roadmap.md.
@@ -45,9 +49,16 @@ const OPTIONS: &[(&str, &str)] = &[
     ("video-timing-offset", "0"),
     ("input-default-bindings", "no"),
     ("input-vo-keyboard", "no"),
-    // The bundled Lua scripts (stats, console, context menu, ...) cost a thread
-    // and a VM per player and are unused here.
+    // `load-scripts=no` only stops scripts loaded from disk; the bundled ones
+    // (stats, console, select, ...) still cost a thread and a VM per player and
+    // are unused here, so each needs its own switch.
     ("load-scripts", "no"),
+    ("load-commands", "no"),
+    ("load-console", "no"),
+    ("load-context-menu", "no"),
+    ("load-positioning", "no"),
+    ("load-select", "no"),
+    ("load-stats-overlay", "no"),
     ("user-agent", USER_AGENT),
     ("referrer", "https://www.bilibili.com/"),
 ];

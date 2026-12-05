@@ -315,12 +315,25 @@ impl PictureViewer {
     }
 
     fn scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let delta = event.delta.pixel_delta(window.line_height()).y.as_f32();
-        if delta == 0. {
+        let delta = event.delta.pixel_delta(window.line_height());
+        if delta.x == px(0.) && delta.y == px(0.) {
             return;
         }
-        let factor = (-delta / 300.).exp().clamp(0.5, 2.);
-        self.zoom_by(factor, window.viewport_size(), cx);
+        if event.modifiers.control {
+            let delta = delta.y.as_f32();
+            if delta == 0. {
+                return;
+            }
+            let factor = (-delta / 300.).exp().clamp(0.5, 2.);
+            self.zoom_by(factor, window.viewport_size(), cx);
+        } else {
+            self.pan_by(
+                delta.x.as_f32(),
+                delta.y.as_f32(),
+                window.viewport_size(),
+                cx,
+            );
+        }
         cx.stop_propagation();
     }
 
@@ -453,7 +466,6 @@ impl Render for PictureViewer {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::drag_end))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::drag_end))
             .on_scroll(cx.listener(Self::scroll))
-            .on_pinch(cx.listener(Self::pinch))
             .child(image)
             .into_any_element();
 
@@ -463,6 +475,7 @@ impl Render for PictureViewer {
             .items_center()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
+            .on_pinch(cx.listener(Self::pinch))
             .bg(background)
             .gap_2()
             .child(stage)
@@ -854,8 +867,8 @@ mod tests {
     use gpui_kit::prelude::*;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{
-        Bounds, Entity, RenderImage, ScrollDelta, TestAppContext, Window, WindowBounds,
-        WindowOptions, div, point, px, size,
+        Bounds, Entity, Modifiers, PinchEvent, PlatformInput, RenderImage, ScrollDelta, ScrollEvent,
+        TestAppContext, Window, WindowBounds, WindowOptions, div, point, px, size,
     };
     use rigili_bilibili::CommentPicture;
 
@@ -932,7 +945,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn wheel_and_keys_zoom_the_preview(cx: &mut TestAppContext) {
+    fn wheel_and_pinch_zoom_while_plain_wheel_pans(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         cx.update(crate::image_cache::init);
         let viewer = cx.update(|cx| {
@@ -970,9 +983,8 @@ mod tests {
                 cx,
             );
         })
-        .expect("wheel zoom");
-        let zoomed_in = cx.update(|cx| viewer.read(cx).zoom);
-        assert!(zoomed_in.is_some_and(|zoom| zoom > fit));
+        .expect("plain wheel");
+        assert!(cx.update(|cx| viewer.read(cx).zoom.is_none()));
 
         let center = cx
             .update_window(window, |_, window, cx| {
@@ -984,6 +996,35 @@ mod tests {
                 )
             })
             .expect("stage bounds");
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: center,
+                    delta: ScrollDelta::Lines(point(0., -1.)),
+                    modifiers: Modifiers {
+                        control: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+                cx,
+            );
+        })
+        .expect("ctrl wheel zoom");
+        let zoomed_in = cx.update(|cx| viewer.read(cx).zoom);
+        assert!(zoomed_in.is_some_and(|zoom| zoom > fit));
+
+        let before = cx.update(|cx| viewer.read(cx).pan);
+        cx.update_window(window, |_, window, cx| {
+            window.scroll(
+                "comment-picture-stage",
+                ScrollDelta::Lines(point(-1., -1.)),
+                cx,
+            );
+        })
+        .expect("wheel pan");
+        assert_ne!(cx.update(|cx| viewer.read(cx).pan), before);
+
         let before = cx.update(|cx| viewer.read(cx).pan);
         cx.update_window(window, |_, window, cx| {
             window.drag(center, center + point(px(-40.), px(-40.)), cx);
@@ -1001,6 +1042,41 @@ mod tests {
         cx.simulate_keystrokes(window, "-");
         let zoomed_out = cx.update(|cx| viewer.read(cx).zoom);
         assert!(zoomed_out.is_some_and(|zoom| zoom < fit));
+
+        let before_pinch = cx.update(|cx| viewer.read(cx).zoom.unwrap_or(fit));
+        cx.update_window(window, |_, window, cx| {
+            window.hover("comment-picture-stage", cx);
+        })
+        .expect("hover stage");
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::Pinch(PinchEvent {
+                    position: center,
+                    delta: 0.2,
+                    phase: gpui_kit::TouchPhase::Moved,
+                    ..Default::default()
+                }),
+                cx,
+            );
+        })
+        .expect("pinch zoom in");
+        let pinched_in = cx.update(|cx| viewer.read(cx).zoom.unwrap_or(fit));
+        assert!(pinched_in > before_pinch);
+
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::Pinch(PinchEvent {
+                    position: center,
+                    delta: -0.1,
+                    phase: gpui_kit::TouchPhase::Moved,
+                    ..Default::default()
+                }),
+                cx,
+            );
+        })
+        .expect("pinch zoom out");
+        let pinched_out = cx.update(|cx| viewer.read(cx).zoom.unwrap_or(fit));
+        assert!(pinched_out < pinched_in);
     }
 
     #[gpui_kit::test]

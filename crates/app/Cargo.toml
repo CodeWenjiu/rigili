@@ -9,6 +9,7 @@ repository.workspace = true
 readme.workspace = true
 
 [features]
+heap-profile = ["dep:dhat"]
 video-monitor = [
     "rigili_monitor/video-monitor",
     "rigili_playback/video-monitor",
@@ -31,6 +32,7 @@ rigili_playback.workspace = true
 rigili_player.workspace = true
 anyhow.workspace = true
 bytes = "1"
+dhat = { version = "0.3", optional = true }
 log.workspace = true
 libmimalloc-sys.workspace = true
 libc.workspace = true
