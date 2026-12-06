@@ -50,8 +50,13 @@ impl PlayerView {
             self.preview_hovered = hovered;
             cx.notify();
         }
-        if !hovered && self.seeking.is_none() && self.preview_time.take().is_some() {
-            cx.notify();
+        if hovered {
+            self.storyboard_clear = None;
+        } else if self.seeking.is_none() {
+            if self.preview_time.take().is_some() {
+                cx.notify();
+            }
+            self.schedule_storyboard_clear(cx);
         }
     }
 

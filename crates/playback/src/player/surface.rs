@@ -21,6 +21,9 @@ use native::{NativeSurface, create_native_surface};
 pub(super) use overlays::{BarOverlay, BarOverlays};
 
 const PREVIEW_WIDTH: f32 = 200.;
+// Sheets are tens of megabytes; keep the last one warm for a quick second
+// hover, then let it go.
+const STORYBOARD_IDLE: Duration = Duration::from_secs(30);
 
 // Video overlays stay light-on-dark regardless of the app theme so they stay
 // readable over arbitrary frames.
@@ -130,6 +133,7 @@ pub(super) struct PlayerView {
     previews: Option<VideoShot>,
     preview_time: Option<f64>,
     preview_hovered: bool,
+    storyboard_clear: Option<Task<()>>,
     progress_bounds: Option<Bounds<Pixels>>,
     focus: FocusHandle,
     speed_hold: Option<SpeedHold>,
@@ -315,6 +319,7 @@ impl PlayerView {
             previews: None,
             preview_time: None,
             preview_hovered: false,
+            storyboard_clear: None,
             progress_bounds: None,
             focus,
             speed_hold: None,
@@ -397,6 +402,7 @@ impl PlayerView {
         self.chapters.clear();
         self.previews = None;
         self.preview_time = None;
+        self.release_storyboards(cx);
         self.notice = None;
         self.progress_max = 0.0;
         self.bar_overlays.close_all();
@@ -656,6 +662,7 @@ impl PlayerView {
         self.previews = None;
         self.preview_time = None;
         self.preview_hovered = false;
+        self.release_storyboards(cx);
         self.bar_overlays.close_all();
         self.subtitles.clear();
         self.subtitle_files.clear();
@@ -1317,6 +1324,22 @@ impl PlayerView {
             self.title = title;
             cx.notify();
         }
+    }
+
+    fn release_storyboards(&mut self, cx: &mut Context<Self>) {
+        self.storyboard_clear = None;
+        rigili_core::image_cache::clear_storyboards(cx);
+    }
+
+    fn schedule_storyboard_clear(&mut self, cx: &mut Context<Self>) {
+        if self.storyboard_clear.is_some() {
+            return;
+        }
+        let cache = rigili_core::image_cache::storyboards(cx);
+        self.storyboard_clear = Some(cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(STORYBOARD_IDLE).await;
+            cache.update(cx, |cache, cx| cache.clear(cx));
+        }));
     }
 
     pub(super) fn set_previews(&mut self, previews: VideoShot, cx: &mut Context<Self>) {

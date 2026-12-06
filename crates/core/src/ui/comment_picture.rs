@@ -173,6 +173,8 @@ struct PictureViewer {
 
 impl PictureViewer {
     fn new(pictures: Vec<CommentPicture>, index: usize, cx: &mut Context<Self>) -> Self {
+        cx.on_release(|_, cx| crate::image_cache::clear_comment_previews(cx))
+            .detach();
         Self {
             index: index.min(pictures.len().saturating_sub(1)),
             pictures,
