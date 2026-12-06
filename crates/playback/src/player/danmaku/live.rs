@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rigili_bilibili::{ApiError, Client, Danmaku};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::watch::Sender;
 
 use super::DanmakuDemand;
 
@@ -31,7 +31,7 @@ impl Feed {
 
     pub(crate) async fn run(
         self,
-        sender: UnboundedSender<Arc<Vec<Danmaku>>>,
+        sender: Sender<Arc<Vec<Danmaku>>>,
     ) -> Result<(), ApiError> {
         let mut items: Vec<Danmaku> = Vec::new();
         loop {

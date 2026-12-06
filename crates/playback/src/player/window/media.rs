@@ -40,7 +40,7 @@ impl PlayerWindow {
 
         self.tab_mut().danmaku_task = None;
 
-        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, receiver) = tokio::sync::watch::channel(Arc::new(Vec::new()));
         self.forward_danmaku(tab_id, generation, receiver, cx);
         self.tab_mut().danmaku_task = Some(spawn_api_task(
             cx,
@@ -65,7 +65,7 @@ impl PlayerWindow {
         let demand = self.player.read(cx).danmaku_demand();
         self.tab_mut().danmaku_task = None;
 
-        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, receiver) = tokio::sync::watch::channel(Arc::new(Vec::new()));
         self.forward_danmaku(tab_id, generation, receiver, cx);
         self.tab_mut().danmaku_task = Some(spawn_api_task(
             cx,
@@ -78,11 +78,12 @@ impl PlayerWindow {
         &mut self,
         tab_id: u64,
         generation: u64,
-        mut receiver: tokio::sync::mpsc::UnboundedReceiver<Arc<Vec<Danmaku>>>,
+        mut receiver: tokio::sync::watch::Receiver<Arc<Vec<Danmaku>>>,
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |weak, cx| {
-            while let Some(items) = receiver.recv().await {
+            while receiver.changed().await.is_ok() {
+                let items = receiver.borrow_and_update().clone();
                 let Ok(keep) = weak.update(cx, |this, cx| {
                     if !this.is_active(tab_id, generation) {
                         return false;

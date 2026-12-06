@@ -5,7 +5,7 @@ use std::{
 };
 
 use rigili_bilibili::{ApiError, Client, Danmaku};
-use tokio::{sync::mpsc::UnboundedSender, task::JoinSet};
+use tokio::{sync::watch::Sender, task::JoinSet};
 
 use super::DanmakuDemand;
 
@@ -45,7 +45,7 @@ impl Feed {
 
     pub(crate) async fn run(
         self,
-        sender: UnboundedSender<Arc<Vec<Danmaku>>>,
+        sender: Sender<Arc<Vec<Danmaku>>>,
     ) -> Result<(), ApiError> {
         let mut tasks = JoinSet::new();
         let mut in_flight = HashSet::new();
