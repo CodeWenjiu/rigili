@@ -1,4 +1,10 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use gpui_kit::*;
 
@@ -46,6 +52,45 @@ const STORYBOARD_BUDGET_BYTES: usize = 24 * 1024 * 1024;
 const STORYBOARD_MAX_ENTRIES: usize = 2;
 
 const TIER_COUNT: usize = 7;
+// One grid frame can request more images than the budget holds, and every
+// decode keeps a full RGBA frame alive until it finishes. The LRU budget only
+// bounds finished entries, so admit a few decodes at a time and let the rest
+// wait for the next repaint.
+const MAX_CONCURRENT_DECODES: usize = 4;
+
+struct DecodeGate {
+    active: AtomicUsize,
+    max: usize,
+}
+
+impl DecodeGate {
+    const fn new(max: usize) -> Self {
+        Self {
+            active: AtomicUsize::new(0),
+            max,
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>) -> Option<DecodeSlot> {
+        self.active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < self.max).then_some(count + 1)
+            })
+            .ok()?;
+        Some(DecodeSlot(self.clone()))
+    }
+}
+
+struct DecodeSlot(Arc<DecodeGate>);
+
+impl Drop for DecodeSlot {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+static DECODES: LazyLock<Arc<DecodeGate>> =
+    LazyLock::new(|| Arc::new(DecodeGate::new(MAX_CONCURRENT_DECODES)));
 
 #[repr(usize)]
 #[derive(Clone, Copy)]
@@ -164,6 +209,18 @@ pub fn storyboards(cx: &App) -> Entity<LruImageCache> {
     Tier::Storyboards.cached(cx)
 }
 
+/// Drops storyboard sheets once the progress preview is gone.
+pub fn clear_storyboards(cx: &mut App) {
+    let cache = storyboards(cx);
+    cache.update(cx, |cache, cx| cache.clear(cx));
+}
+
+/// Drops full-size comment pictures once their viewer closes.
+pub fn clear_comment_previews(cx: &mut App) {
+    let cache = comment_previews(cx);
+    cache.update(cx, |cache, cx| cache.clear(cx));
+}
+
 /// Sizes the cover tier against what the grid actually draws.
 ///
 /// `bytes_each` is one decoded tile, `visible` the cards on screen; the budget
@@ -212,7 +269,9 @@ pub struct LruImageCache {
 }
 
 struct Entry {
-    item: ImageCacheItem,
+    resource: Resource,
+    item: Option<ImageCacheItem>,
+    slot: Option<DecodeSlot>,
     used: u64,
     bytes: usize,
 }
@@ -220,14 +279,7 @@ struct Entry {
 impl LruImageCache {
     fn with_limits(cx: &mut App, budget_bytes: usize, max_entries: usize) -> Entity<Self> {
         cx.new(|cx| {
-            cx.on_release(|cache: &mut Self, cx| {
-                for (_, entry) in std::mem::take(&mut cache.entries) {
-                    if let Some(Ok(image)) = entry.item.get() {
-                        cx.drop_image(image, None);
-                    }
-                }
-            })
-            .detach();
+            cx.on_release(|cache: &mut Self, cx| cache.clear(cx)).detach();
 
             Self {
                 entries: HashMap::new(),
@@ -251,16 +303,34 @@ impl LruImageCache {
             if entry.bytes != 0 {
                 return false;
             }
-            match entry.item.get() {
+            let Some(item) = &entry.item else {
+                return true;
+            };
+            match item.get() {
                 Some(Ok(image)) => {
                     entry.bytes = decoded_bytes(&image);
                     self.bytes += entry.bytes;
+                    entry.slot = None;
                     false
                 }
-                Some(Err(_)) => false,
+                Some(Err(_)) => {
+                    entry.slot = None;
+                    false
+                }
                 None => true,
             }
         });
+    }
+
+    /// Drops every decoded image and cancels the decodes still in flight.
+    pub fn clear(&mut self, cx: &mut App) {
+        for (_, entry) in std::mem::take(&mut self.entries) {
+            if let Some(Ok(image)) = entry.item.as_ref().and_then(|item| item.get()) {
+                cx.drop_image(image, None);
+            }
+        }
+        self.pending.clear();
+        self.bytes = 0;
     }
 
     fn evict(&mut self, keep: Option<u64>, window: &mut Window, cx: &mut App) {
@@ -285,7 +355,7 @@ impl LruImageCache {
                 break;
             };
             self.bytes = self.bytes.saturating_sub(entry.bytes);
-            if let Some(Ok(image)) = entry.item.get() {
+            if let Some(Ok(image)) = entry.item.as_ref().and_then(|item| item.get()) {
                 cx.drop_image(image, Some(window));
             }
         }
@@ -295,7 +365,7 @@ impl LruImageCache {
     pub fn get(&self, uri: &str) -> Option<Arc<RenderImage>> {
         let resource = Resource::Uri(SharedUri::from(uri.to_owned()));
         let key = hash(&resource);
-        self.entries.get(&key)?.item.get()?.ok()
+        self.entries.get(&key)?.item.as_ref()?.get()?.ok()
     }
 
     fn room(&mut self) -> usize {
@@ -331,18 +401,30 @@ impl ImageCache for LruImageCache {
         cx: &mut App,
     ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
         let key = hash(resource);
+        self.account_pending();
         self.tick += 1;
         let used = self.tick;
         let entry = self.entries.entry(key).or_insert_with(|| {
             self.pending.push(key);
             Entry {
-                item: ImageCacheItem::new(resource, cx),
+                resource: resource.clone(),
+                item: None,
+                slot: None,
                 used,
                 bytes: 0,
             }
         });
         entry.used = used;
-        let loaded = entry.item.use_image(window);
+        if entry.item.is_none()
+            && let Some(slot) = DECODES.try_acquire()
+        {
+            entry.item = Some(ImageCacheItem::new(&entry.resource, cx));
+            entry.slot = Some(slot);
+        }
+        let loaded = entry.item.as_ref().and_then(|item| item.use_image(window));
+        if loaded.is_some() {
+            entry.slot = None;
+        }
         if entry.bytes == 0
             && let Some(Ok(image)) = &loaded
         {
@@ -364,7 +446,7 @@ fn decoded_bytes(image: &RenderImage) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{Tier, cover_budget, decoded_bytes};
+    use super::{DecodeGate, Tier, cover_budget, decoded_bytes};
 
     #[test]
     fn tiers_are_indexed_in_declaration_order() {
@@ -381,6 +463,18 @@ mod tests {
         let image = RenderImage::new([frame]);
 
         assert_eq!(decoded_bytes(&image), 40 * 30 * 4);
+    }
+
+    #[test]
+    fn admits_only_a_few_decodes() {
+        let gate = std::sync::Arc::new(DecodeGate::new(2));
+        let slots: Vec<_> = (0..2).filter_map(|_| gate.try_acquire()).collect();
+        assert_eq!(slots.len(), 2);
+        assert!(gate.try_acquire().is_none());
+
+        drop(slots);
+
+        assert!(gate.try_acquire().is_some());
     }
 
     #[test]

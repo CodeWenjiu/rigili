@@ -31,7 +31,6 @@ rigili_monitor.workspace = true
 rigili_playback.workspace = true
 rigili_player.workspace = true
 anyhow.workspace = true
-bytes = "1"
 dhat = { version = "0.3", optional = true }
 log.workspace = true
 libmimalloc-sys.workspace = true
