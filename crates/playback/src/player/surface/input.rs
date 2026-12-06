@@ -81,6 +81,7 @@ impl PlayerView {
 
         Some(
             v_flex()
+                .image_cache(rigili_core::image_cache::storyboards(cx))
                 .absolute()
                 .left(px(left))
                 .bottom(relative(1.))

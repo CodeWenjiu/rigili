@@ -39,8 +39,13 @@ const COMMENT_PICTURE_MAX_ENTRIES: usize = 128;
 // and evicted the picture again; a separate tier keeps both stable.
 const COMMENT_PREVIEW_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 const COMMENT_PREVIEW_MAX_ENTRIES: usize = 4;
+// Storyboard sheets are tens of megabytes each and the pointer can cross many
+// of them while scrubbing. Two entries bound decoding concurrency: evicting a
+// pending entry cancels its decode instead of leaving every sheet in flight.
+const STORYBOARD_BUDGET_BYTES: usize = 24 * 1024 * 1024;
+const STORYBOARD_MAX_ENTRIES: usize = 2;
 
-const TIER_COUNT: usize = 6;
+const TIER_COUNT: usize = 7;
 
 #[repr(usize)]
 #[derive(Clone, Copy)]
@@ -51,6 +56,7 @@ enum Tier {
     Emotes,
     CommentPictures,
     CommentPreviews,
+    Storyboards,
 }
 
 impl Tier {
@@ -62,6 +68,7 @@ impl Tier {
             Self::Emotes => "emotes",
             Self::CommentPictures => "pics",
             Self::CommentPreviews => "preview",
+            Self::Storyboards => "storyboards",
         }
     }
 
@@ -72,6 +79,7 @@ impl Tier {
         Self::Emotes,
         Self::CommentPictures,
         Self::CommentPreviews,
+        Self::Storyboards,
     ];
 
     fn limits(self) -> (usize, usize) {
@@ -82,6 +90,7 @@ impl Tier {
             Self::Emotes => (EMOTE_BUDGET_BYTES, EMOTE_MAX_ENTRIES),
             Self::CommentPictures => (COMMENT_PICTURE_BUDGET_BYTES, COMMENT_PICTURE_MAX_ENTRIES),
             Self::CommentPreviews => (COMMENT_PREVIEW_BUDGET_BYTES, COMMENT_PREVIEW_MAX_ENTRIES),
+            Self::Storyboards => (STORYBOARD_BUDGET_BYTES, STORYBOARD_MAX_ENTRIES),
         }
     }
 
@@ -148,6 +157,11 @@ pub fn comment_pictures(cx: &App) -> Entity<LruImageCache> {
 /// Full-size pictures opened from a comment, kept apart from their thumbnails.
 pub fn comment_previews(cx: &App) -> Entity<LruImageCache> {
     Tier::CommentPreviews.cached(cx)
+}
+
+/// Storyboard sheets used by the progress-bar preview.
+pub fn storyboards(cx: &App) -> Entity<LruImageCache> {
+    Tier::Storyboards.cached(cx)
 }
 
 /// Sizes the cover tier against what the grid actually draws.
@@ -367,6 +381,13 @@ mod tests {
         let image = RenderImage::new([frame]);
 
         assert_eq!(decoded_bytes(&image), 40 * 30 * 4);
+    }
+
+    #[test]
+    fn keeps_few_storyboard_sheets() {
+        let (budget, entries) = Tier::Storyboards.limits();
+        assert_eq!(entries, 2);
+        assert!(budget <= 32 * 1024 * 1024);
     }
 
     #[test]
