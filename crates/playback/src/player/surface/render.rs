@@ -6,7 +6,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::*;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use rigili_player::{BufferedRange, PlaybackPhase, VideoSize};
+use rigili_player::{BufferedRange, PlaybackPhase, PlayerStatus, VideoSize};
 
 use super::super::controls::{PROGRESS_HEIGHT, Transport, speed_label};
 use super::{
@@ -37,12 +37,11 @@ impl Render for PlayerView {
         } else {
             self.frame.is_some()
         };
-        let buffering = matches!(
-            self.status.phase,
-            PlaybackPhase::Buffering | PlaybackPhase::Loading
-        ) || (!has_picture
-            && self.status.error.is_none()
-            && self.status.phase != PlaybackPhase::Idle);
+        let loading = loading_overlay(
+            &self.status,
+            has_picture,
+            self.selected_audio.is_some() && !self.audio_given_up,
+        );
         let notice = self.notice.map(|(notice, _)| match notice {
             Notice::Speed(speed) => speed_label(speed),
             Notice::Volume(volume) => format!("音量 {volume:.0}%"),
@@ -107,7 +106,7 @@ impl Render for PlayerView {
         if let Some(progress) = self.mini_progress(cx) {
             overlays.push(progress);
         }
-        if buffering {
+        if let Some(label) = loading {
             overlays.push(
                 div()
                     .absolute()
@@ -116,14 +115,17 @@ impl Render for PlayerView {
                     .items_center()
                     .justify_center()
                     .child(
-                        div()
-                            .size(px(64.))
-                            .flex()
+                        h_flex()
                             .items_center()
-                            .justify_center()
-                            .rounded_full()
+                            .gap_2()
+                            .px_4()
+                            .py_2()
+                            .rounded(radius)
                             .bg(OVERLAY_SCRIM)
-                            .child(Spinner::new().large().color(OVERLAY_FOREGROUND)),
+                            .text_sm()
+                            .text_color(OVERLAY_FOREGROUND)
+                            .child(Spinner::new().small().color(OVERLAY_FOREGROUND))
+                            .child(label),
                     )
                     .into_any_element(),
             );
@@ -518,11 +520,64 @@ fn buffered_fractions(
         })
 }
 
+fn loading_overlay(status: &PlayerStatus, has_picture: bool, has_audio: bool) -> Option<&'static str> {
+    if status.error.is_some()
+        || matches!(status.phase, PlaybackPhase::Idle | PlaybackPhase::Ended)
+    {
+        return None;
+    }
+    let audio_loading = has_audio
+        && status.video_size.is_some()
+        && status.audio_codec.is_none()
+        && matches!(
+            status.phase,
+            PlaybackPhase::Loading | PlaybackPhase::Playing | PlaybackPhase::Buffering
+        );
+    if audio_loading {
+        return Some("正在加载音频");
+    }
+    if matches!(
+        status.phase,
+        PlaybackPhase::Loading | PlaybackPhase::Buffering
+    ) || !has_picture
+    {
+        return Some("正在加载视频");
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
-    use rigili_player::BufferedRange;
+    use rigili_player::{BufferedRange, PlaybackPhase, PlayerStatus, VideoSize};
 
-    use super::{buffered_fractions, progress_fraction, subtitle_top};
+    use super::{buffered_fractions, loading_overlay, progress_fraction, subtitle_top};
+
+    #[test]
+    fn labels_video_and_audio_loading() {
+        let mut status = PlayerStatus {
+            phase: PlaybackPhase::Loading,
+            ..Default::default()
+        };
+        assert_eq!(loading_overlay(&status, false, true), Some("正在加载视频"));
+
+        status.phase = PlaybackPhase::Playing;
+        status.video_size = Some(VideoSize::new(1920, 1080));
+        assert_eq!(loading_overlay(&status, true, true), Some("正在加载音频"));
+
+        status.audio_codec = Some("aac".into());
+        assert_eq!(loading_overlay(&status, true, true), None);
+        assert_eq!(loading_overlay(&status, false, true), Some("正在加载视频"));
+
+        status.phase = PlaybackPhase::Buffering;
+        assert_eq!(loading_overlay(&status, true, true), Some("正在加载视频"));
+
+        status.phase = PlaybackPhase::Playing;
+        status.error = Some("failed".into());
+        assert_eq!(loading_overlay(&status, true, true), None);
+
+        status.error = None;
+        assert_eq!(loading_overlay(&status, true, false), None);
+    }
 
     #[test]
     fn keeps_a_subtitle_clear_of_the_controls() {
