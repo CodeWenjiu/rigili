@@ -22,7 +22,9 @@ use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rigili_bilibili::{ArchiveRelation, Comment, RecommendVideo, VideoInfo, VideoPage};
-use rigili_core::{format_count, format_datetime};
+use rigili_core::client;
+use rigili_core::runtime::spawn_api;
+use rigili_core::{api_error_message, api_task_error_message, format_count, format_datetime};
 
 use comments::CommentThread;
 use details::LikePress;
@@ -34,7 +36,7 @@ use crate::request::PlaybackRequest;
 pub(crate) use details::short_label;
 
 const INFO_WIDTH: Pixels = px(340.);
-const RELATED_LIMIT: usize = 20;
+const RELATED_PAGE_SIZE: u32 = 10;
 const RELATED_THUMB_WIDTH: Pixels = px(120.);
 const RELATED_THUMB_HEIGHT: Pixels = px(68.);
 const COMMENT_AVATAR: Pixels = px(28.);
@@ -159,6 +161,12 @@ pub(super) struct InfoPanel {
     related_selection: Option<usize>,
     related_focus: FocusNav,
     related_layout: Rc<RefCell<RelatedLayout>>,
+    related_more: bool,
+    related_more_loading: bool,
+    related_more_error: Option<String>,
+    related_page: u32,
+    related_generation: u64,
+    related_seen: HashSet<String>,
     description_expanded: bool,
     follow: FlagState,
     followers: Option<u64>,
@@ -295,6 +303,12 @@ impl InfoPanel {
             related_selection: None,
             related_focus: FocusNav::new(cx),
             related_layout: Rc::new(RefCell::new(RelatedLayout::default())),
+            related_more: false,
+            related_more_loading: false,
+            related_more_error: None,
+            related_page: 1,
+            related_generation: 0,
+            related_seen: HashSet::new(),
             description_expanded: false,
             follow: FlagState::default(),
             followers: None,
@@ -377,6 +391,12 @@ impl InfoPanel {
         self.busy = false;
         self.related.clear();
         self.related_selection = None;
+        self.related_more = false;
+        self.related_more_loading = false;
+        self.related_more_error = None;
+        self.related_page = 1;
+        self.related_generation = self.related_generation.wrapping_add(1);
+        self.related_seen.clear();
         self.reset_related_layout();
         self.description_expanded = false;
         self.follow = FlagState::default();
@@ -460,14 +480,84 @@ impl InfoPanel {
     }
 
     pub(super) fn set_related(&mut self, related: Vec<RecommendVideo>, cx: &mut Context<Self>) {
-        self.related = related
-            .into_iter()
-            .filter(|video| !video.bvid.is_empty() && video.cid > 0)
-            .take(RELATED_LIMIT)
-            .collect();
+        self.related_generation = self.related_generation.wrapping_add(1);
+        self.related_more = false;
+        self.related_more_loading = false;
+        self.related_more_error = None;
+        self.related_page = 1;
+        self.related.clear();
+        self.related_seen.clear();
+        let current = self
+            .details
+            .as_ref()
+            .map(|details| details.bvid.to_string())
+            .unwrap_or_default();
+        append_unique_related(&mut self.related, &mut self.related_seen, related, &current);
+        self.related_more = !self.related.is_empty()
+            && self
+                .details
+                .as_ref()
+                .is_some_and(|details| details.aid != 0 && !details.bvid.is_empty());
         self.related_selection = clamp_selection(self.related_selection, self.related.len());
         self.reset_related_layout();
         cx.notify();
+    }
+
+    fn load_more_related(&mut self, cx: &mut Context<Self>) {
+        if self.related_more_loading || !self.related_more || self.related_more_error.is_some() {
+            return;
+        }
+        let Some(details) = self.details.clone() else {
+            return;
+        };
+        if details.aid == 0 || details.bvid.is_empty() {
+            return;
+        }
+        let client = match client::get(cx) {
+            Ok(client) => client,
+            Err(error) => {
+                self.related_more_error = Some(api_error_message(error));
+                cx.notify();
+                return;
+            }
+        };
+        let page = self.related_page;
+        let generation = self.related_generation;
+        let current = details.bvid.to_string();
+        self.related_more_loading = true;
+        self.related_more_error = None;
+        cx.notify();
+
+        spawn_api(
+            cx,
+            async move { client.recommend(page, RELATED_PAGE_SIZE).await },
+            move |this, result, cx| {
+                if this.related_generation != generation
+                    || this.details.as_ref().map(|details| details.bvid.as_ref())
+                        != Some(current.as_str())
+                {
+                    return;
+                }
+                this.related_more_loading = false;
+                match result {
+                    Ok(recommend) => {
+                        let raw = recommend.item.len();
+                        let added = append_unique_related(
+                            &mut this.related,
+                            &mut this.related_seen,
+                            recommend.item,
+                            &current,
+                        );
+                        this.related_page = page.saturating_add(1);
+                        this.related_more = added > 0 && raw >= RELATED_PAGE_SIZE as usize;
+                    }
+                    Err(error) => {
+                        this.related_more_error = Some(api_task_error_message(error, cx))
+                    }
+                }
+                cx.notify();
+            },
+        );
     }
 
     pub(super) fn has_related(&self) -> bool {
@@ -634,6 +724,24 @@ impl InfoPanel {
     }
 }
 
+fn append_unique_related(
+    related: &mut Vec<RecommendVideo>,
+    seen: &mut HashSet<String>,
+    incoming: Vec<RecommendVideo>,
+    current: &str,
+) -> usize {
+    let previous = related.len();
+    for video in incoming {
+        if video.bvid.is_empty() || video.cid == 0 || video.bvid == current {
+            continue;
+        }
+        if seen.insert(video.bvid.clone()) {
+            related.push(video);
+        }
+    }
+    related.len() - previous
+}
+
 fn scroll_y_to_show(
     viewport: Bounds<Pixels>,
     row: Bounds<Pixels>,
@@ -654,6 +762,7 @@ fn scroll_y_to_show(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::sync::Arc;
 
     use gpui_kit::{
@@ -661,7 +770,52 @@ mod tests {
     };
     use rigili_bilibili::{Owner, RecommendVideo, Stat, VideoInfo, VideoPage, VideoRights};
 
-    use super::{InfoPanel, InfoSelections, VideoDetails, scroll_y_to_show};
+    use super::{InfoPanel, InfoSelections, VideoDetails, append_unique_related, scroll_y_to_show};
+
+    #[test]
+    fn related_pages_skip_duplicates_and_the_current_video() {
+        let mut related = Vec::new();
+        let mut seen = HashSet::new();
+        let added = append_unique_related(
+            &mut related,
+            &mut seen,
+            vec![
+                related_video("BV1"),
+                related_video("BV1"),
+                related_video("CURRENT"),
+                RecommendVideo::default(),
+                related_video("BV2"),
+            ],
+            "CURRENT",
+        );
+        assert_eq!(added, 2);
+        assert_eq!(
+            related
+                .iter()
+                .map(|video| video.bvid.as_str())
+                .collect::<Vec<_>>(),
+            ["BV1", "BV2"]
+        );
+
+        assert_eq!(
+            append_unique_related(
+                &mut related,
+                &mut seen,
+                vec![related_video("BV2"), related_video("BV3")],
+                "CURRENT",
+            ),
+            1
+        );
+        assert_eq!(related.len(), 3);
+    }
+
+    fn related_video(bvid: &str) -> RecommendVideo {
+        RecommendVideo {
+            bvid: bvid.into(),
+            cid: 1,
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn scrolls_only_far_enough_to_reveal_a_related_row() {

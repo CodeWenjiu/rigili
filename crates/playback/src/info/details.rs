@@ -281,6 +281,29 @@ impl InfoPanel {
             .into_any_element()
     }
 
+    fn schedule_related_more(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.related_more || self.related_more_loading || self.related_more_error.is_some() {
+            return;
+        }
+        let rem = window.rem_size();
+        let weak = cx.entity().downgrade();
+        window.defer(cx, move |_, cx| {
+            let _ = weak.update(cx, |this, cx| this.maybe_load_more_related(rem, cx));
+        });
+    }
+
+    fn maybe_load_more_related(&mut self, rem: Pixels, cx: &mut Context<Self>) {
+        if !self.related_more || self.related_more_loading || self.related_more_error.is_some() {
+            return;
+        }
+        let max = self.scroll.max_offset().y;
+        let offset = self.scroll.offset().y;
+        if offset >= px(0.) || max <= px(0.) || offset + max > rem * 10. {
+            return;
+        }
+        self.load_more_related(cx);
+    }
+
     pub(super) fn render_info_tab(
         &self,
         details: &VideoDetails,
@@ -307,6 +330,7 @@ impl InfoPanel {
             "长按点赞 2 秒，一键三连"
         };
         let share_url = format!("https://www.bilibili.com/video/{}", details.bvid);
+        self.schedule_related_more(window, cx);
 
         let owner_meta: SharedString = match (self.followers, self.owner_likes) {
             (Some(followers), Some(likes)) => {
@@ -454,6 +478,35 @@ impl InfoPanel {
                         },
                     )
                 }))
+                .when(self.related_more_loading, |this| {
+                    this.child(
+                        h_flex()
+                            .w_full()
+                            .justify_center()
+                            .gap_2()
+                            .py_2()
+                            .child(Spinner::new().small())
+                            .child(div().text_xs().text_color(muted).child("正在加载推荐…")),
+                    )
+                })
+                .when_some(self.related_more_error.clone(), |this, error| {
+                    this.child(
+                        v_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .py_2()
+                            .child(div().text_xs().text_color(danger).child(error))
+                            .child(
+                                Button::new("related-more-retry")
+                                    .small()
+                                    .label("重试")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.load_more_related(cx);
+                                    })),
+                            ),
+                    )
+                })
         });
 
         div()
@@ -465,6 +518,9 @@ impl InfoPanel {
                     .id("player-info-scroll")
                     .size_full()
                     .overflow_y_scroll()
+                    .on_scroll(cx.listener(|this, _, window, cx| {
+                        this.schedule_related_more(window, cx);
+                    }))
                     .track_scroll(&self.scroll)
                     .child(
                         v_flex()
