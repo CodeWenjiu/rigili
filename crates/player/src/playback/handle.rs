@@ -15,9 +15,10 @@ use crate::{
 };
 
 use super::{
+    overlay::OsdSlot,
     status::{PlayerStatus, StatusSlot, VideoFrame},
     sync::{lock, mutate_status},
-    worker::run_worker,
+    worker::{WorkerSlots, run_worker},
 };
 
 #[derive(Clone)]
@@ -29,6 +30,7 @@ struct PlayerInner {
     sender: Mutex<Sender<Command>>,
     frame: Arc<Mutex<Option<VideoFrame>>>,
     status: Arc<StatusSlot>,
+    osd: Arc<OsdSlot>,
     viewport: Mutex<VideoSize>,
     wake: Arc<RenderWake>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -65,7 +67,6 @@ pub(super) enum Command {
     SetVideoEnabled(bool),
     SetRendering(bool),
     SetViewport(VideoSize),
-    SetOsd(Option<OsdOverlay>),
     Redraw,
     Shutdown,
 }
@@ -87,11 +88,13 @@ impl Player {
         let status = Arc::new(StatusSlot::new(Arc::new(PlayerStatus::default())));
         let wake = Arc::new(RenderWake::default());
         let native = Arc::new(NativeSlot::default());
+        let osd = Arc::new(OsdSlot::default());
 
         let worker_frame = Arc::clone(&frame);
         let worker_status = Arc::clone(&status);
         let worker_wake = Arc::clone(&wake);
         let worker_native = Arc::clone(&native);
+        let worker_osd = Arc::clone(&osd);
         let worker = thread::Builder::new()
             .name("rigili-mpv".into())
             .spawn(move || {
@@ -99,9 +102,12 @@ impl Player {
                     receiver,
                     backend,
                     worker_wake,
-                    worker_frame,
-                    worker_status,
-                    worker_native,
+                    WorkerSlots {
+                        frame: worker_frame,
+                        status: worker_status,
+                        native: worker_native,
+                        osd: worker_osd,
+                    },
                     fonts,
                 )
             });
@@ -121,6 +127,7 @@ impl Player {
                 sender: Mutex::new(sender),
                 frame,
                 status,
+                osd,
                 viewport: Mutex::new(VideoSize::default()),
                 wake,
                 worker: Mutex::new(worker),
@@ -237,7 +244,8 @@ impl Player {
 
     /// Replaces the external ASS overlay drawn over the video, or clears it.
     pub fn set_osd(&self, overlay: Option<OsdOverlay>) {
-        self.send(Command::SetOsd(overlay));
+        self.inner.osd.put(overlay);
+        self.inner.wake.signal();
     }
 
     pub fn take_frame(&self) -> Option<VideoFrame> {

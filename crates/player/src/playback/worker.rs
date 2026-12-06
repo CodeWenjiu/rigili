@@ -13,6 +13,7 @@ use crate::{
 
 use super::{
     handle::{Command, NativeSlot, RenderBackend},
+    overlay::OsdSlot,
     status::{PlaybackPhase, StatusSlot, VideoFrame},
     sync::{lock, mutate_status},
 };
@@ -64,15 +65,26 @@ const PREVIEW_CACHE: &[(&str, &str)] = &[
     ("demuxer-max-back-bytes", "4MiB"),
 ];
 
+pub(super) struct WorkerSlots {
+    pub(super) frame: Arc<Mutex<Option<VideoFrame>>>,
+    pub(super) status: Arc<StatusSlot>,
+    pub(super) native: Arc<NativeSlot>,
+    pub(super) osd: Arc<OsdSlot>,
+}
+
 pub(super) fn run_worker(
     receiver: mpsc::Receiver<Command>,
     backend: RenderBackend,
     wake: Arc<RenderWake>,
-    frame_slot: Arc<Mutex<Option<VideoFrame>>>,
-    status: Arc<StatusSlot>,
-    native: Arc<NativeSlot>,
+    slots: WorkerSlots,
     fonts: Option<PathBuf>,
 ) {
+    let WorkerSlots {
+        frame: frame_slot,
+        status,
+        native,
+        osd,
+    } = slots;
     let mpv = match Mpv::new(
         match backend {
             RenderBackend::GpuPreferred => PLAYBACK_CACHE,
@@ -121,6 +133,13 @@ pub(super) fn run_worker(
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return,
             }
+        }
+
+        if let Some(overlay) = osd.take() {
+            if let Err(error) = mpv.set_osd_overlay(overlay.as_ref()) {
+                rigili_monitor::monitor!("mpv", "cannot update the OSD overlay: {error}");
+            }
+            state.needs_redraw = true;
         }
 
         state.restore_sync_when_due(&mpv);
@@ -594,12 +613,6 @@ impl State {
                     self.viewport = size;
                     self.needs_redraw = true;
                 }
-            }
-            Command::SetOsd(overlay) => {
-                if let Err(error) = mpv.set_osd_overlay(overlay.as_ref()) {
-                    rigili_monitor::monitor!("mpv", "cannot update the OSD overlay: {error}");
-                }
-                self.needs_redraw = true;
             }
             Command::Redraw => self.needs_redraw = true,
             Command::Shutdown => return ControlFlow::Break(()),
