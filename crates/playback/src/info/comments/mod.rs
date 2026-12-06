@@ -633,7 +633,34 @@ impl InfoPanel {
             self.expanded_comments.insert(rpid);
         }
         self.touch_row_of(rpid);
+        self.reveal_toggled_row(rpid);
         cx.notify();
+    }
+
+    /// The measured height is stale until the next layout, so a focused row
+    /// must ask to be revealed again with its expanded bounds.
+    fn reveal_toggled_row(&mut self, rpid: u64) {
+        if let Some(thread) = &self.thread {
+            let row = if thread.root.rpid == rpid {
+                Some(0)
+            } else {
+                thread
+                    .replies
+                    .iter()
+                    .position(|reply| reply.rpid == rpid)
+                    .map(|index| index + 1)
+            };
+            if row == self.thread_selection {
+                self.pending_reveal = row;
+            }
+            return;
+        }
+        let row = self.comments.iter().position(|comment| {
+            comment.rpid == rpid || comment.replies().iter().any(|reply| reply.rpid == rpid)
+        });
+        if row == self.comments_selection {
+            self.pending_reveal = row;
+        }
     }
 
     pub(crate) fn toggle_selected_comment_expand(&mut self, cx: &mut Context<Self>) {
@@ -1392,6 +1419,52 @@ mod tests {
                 panel.comments_list.logical_scroll_top().item_ix > 0,
                 "the comment list did not follow the selection"
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn expanding_the_selected_comment_keeps_its_bottom_visible(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(rigili_core::image_cache::init);
+        cx.update(rigili_core::client::init);
+        let (window, panel) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(500.), px(500.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    let selections = InfoSelections::new(window, cx);
+                    cx.new(|cx| InfoPanel::new(selections, cx))
+                },
+            )
+            .expect("open info panel window")
+        });
+
+        panel.update(cx, |panel, cx| {
+            panel.details = Some(std::sync::Arc::new(crate::info::VideoDetails::new(
+                Default::default(),
+            )));
+            panel.tab = InfoTab::Comments;
+            panel.comments = vec![long_comment(1)];
+            panel.comments_list.reset(2);
+            panel.comments_loaded = true;
+            panel.comments_selection = Some(0);
+            cx.notify();
+        });
+        draw(cx, window);
+
+        panel.update(cx, |panel, cx| panel.toggle_selected_comment_expand(cx));
+        draw(cx, window);
+        draw(cx, window);
+
+        panel.read_with(cx, |panel, _| {
+            assert!(panel.expanded_comments.contains(&1));
+            assert_row_bottom_visible(&panel.comments_list, 0, "expanded");
         });
     }
 
