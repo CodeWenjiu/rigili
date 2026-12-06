@@ -260,6 +260,7 @@ impl InfoPanel {
                     CommentPlacement::ThreadRoot,
                     thread.root.rpid,
                     width,
+                    window,
                     cx,
                 ))
                 .when(selected, |this| {
@@ -279,6 +280,7 @@ impl InfoPanel {
                     CommentPlacement::ThreadReply,
                     thread.root.rpid,
                     width,
+                    window,
                     cx,
                 ))
                 .when(selected, |this| {

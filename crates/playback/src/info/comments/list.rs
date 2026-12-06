@@ -81,6 +81,7 @@ impl InfoPanel {
                 CommentPlacement::ListRoot,
                 comment.rpid,
                 width,
+                window,
                 cx,
             ))
             .when(selected, |this| {
@@ -185,6 +186,7 @@ impl InfoPanel {
         placement: CommentPlacement,
         root: u64,
         width: Pixels,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let rpid = comment.rpid;
@@ -207,6 +209,7 @@ impl InfoPanel {
                         CommentPlacement::ListPreview,
                         comment.rpid,
                         width - px(36.),
+                        window,
                         cx,
                     )
                 })
@@ -293,7 +296,7 @@ impl InfoPanel {
                     .like(Some(like))
                     .reply(reply)
                     .collapse(Some(collapse))
-                    .render(cx),
+                    .render(window, cx),
             )
             .when(!previews.is_empty(), |this| {
                 this.child(v_flex().gap_2().pl(px(36.)).children(previews))

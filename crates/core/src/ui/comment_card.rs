@@ -130,7 +130,7 @@ impl<'a> CommentCard<'a> {
         self
     }
 
-    pub fn render(self, cx: &App) -> AnyElement {
+    pub fn render(self, window: &Window, cx: &App) -> AnyElement {
         let Self {
             comment,
             avatar_size,
@@ -197,6 +197,8 @@ impl<'a> CommentCard<'a> {
             overflows(
                 &comment.content.message,
                 collapse.width - avatar_size - px(8.),
+                window,
+                cx,
             )
         });
         let expanded = collapse.as_ref().is_some_and(|collapse| collapse.expanded);
@@ -339,20 +341,40 @@ fn like_element(
     }
 }
 
-fn overflows(message: &str, width: Pixels) -> bool {
-    let width = width.as_f32().max(1.0);
-    let mut lines = 0usize;
-    for line in message.split('\n') {
-        let units: f32 = line
-            .chars()
-            .map(|ch| if ch.is_ascii() { 8.0 } else { 16.0 })
-            .sum();
-        lines += (units / width).ceil().max(1.0) as usize;
-        if lines > COLLAPSE_LINES {
-            return true;
-        }
+fn overflows(message: &str, width: Pixels, window: &Window, cx: &App) -> bool {
+    if message.is_empty() {
+        return false;
     }
-    false
+    let theme = cx.theme();
+    let font_size = rems(COMMENT_TEXT_REMS).to_pixels(window.rem_size());
+    let run = TextRun {
+        len: message.len(),
+        font: Font {
+            family: theme.font_family.clone(),
+            weight: FontWeight::NORMAL,
+            ..Default::default()
+        },
+        color: theme.foreground,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_text(
+            message.to_owned().into(),
+            font_size,
+            &[run],
+            Some(width),
+            None,
+        )
+        .is_ok_and(|lines| {
+            lines
+                .iter()
+                .map(|line| line.wrap_boundaries().len() + 1)
+                .sum::<usize>()
+                > COLLAPSE_LINES
+        })
 }
 
 fn meta_text(comment: &Comment) -> String {
@@ -396,15 +418,41 @@ mod tests {
         }
     }
 
-    #[test]
-    fn collapses_bodies_after_six_lines() {
-        let width = px(280.);
+    #[gpui_kit::test]
+    fn collapses_bodies_after_six_lines(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            size(px(600.), px(600.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    |_, cx| {
+                        cx.new(|_| CardFixture {
+                            comment: Comment::default(),
+                        })
+                    },
+                )
+            })
+            .expect("open comment card window");
 
-        assert!(!overflows("", width));
-        assert!(!overflows("一行", width));
-        assert!(!overflows(&"评".repeat(100), width));
-        assert!(overflows(&"评".repeat(120), width));
-        assert!(overflows("line\nline\nline\nline\nline\nline\nline", width));
+        cx.update_window(window, |_, window, cx| {
+            let width = px(280.);
+            assert!(!overflows("", width, window, cx));
+            assert!(!overflows("一行", width, window, cx));
+
+            let six_lines = "评\n".repeat(5) + "评";
+            let seven_lines = "评\n".repeat(6) + "评";
+            assert!(!overflows(&six_lines, width, window, cx));
+            assert!(overflows(&seven_lines, width, window, cx));
+            assert!(overflows(&"评".repeat(1000), width, window, cx));
+        })
+        .expect("measure comment bodies");
     }
 
     #[test]
@@ -428,11 +476,11 @@ mod tests {
     }
 
     impl Render for CardFixture {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let action: super::Action = Rc::new(|_, _| {});
             CommentCard::new(&self.comment)
                 .collapse(Some(CommentCollapse::new(false, px(320.), action)))
-                .render(cx)
+                .render(window, cx)
         }
     }
 

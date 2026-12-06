@@ -215,7 +215,7 @@ impl CommentsView {
     fn render_row(
         &mut self,
         index: usize,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if let Some(comment) = self.state.items.get(index) {
@@ -224,7 +224,14 @@ impl CommentsView {
                 .border_b_1()
                 .border_color(cx.theme().border)
                 .pb_3()
-                .child(self.render_comment(comment, 0, index, COMMENT_COLLAPSE_WIDTH, cx))
+                .child(self.render_comment(
+                    comment,
+                    0,
+                    index,
+                    COMMENT_COLLAPSE_WIDTH,
+                    window,
+                    cx,
+                ))
                 .into_any_element();
         }
         self.render_tail(cx)
@@ -244,13 +251,16 @@ impl CommentsView {
         depth: usize,
         row: usize,
         width: Pixels,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let nested_views = comment
             .replies()
             .iter()
             .take(2)
-            .map(|reply| self.render_comment(reply, depth + 1, row, width - px(40.), cx))
+            .map(|reply| {
+                self.render_comment(reply, depth + 1, row, width - px(40.), window, cx)
+            })
             .collect::<Vec<_>>();
         let weak = cx.entity().downgrade();
         let rpid = comment.rpid;
@@ -269,7 +279,7 @@ impl CommentsView {
 
         v_flex()
             .gap_2()
-            .child(card.render(cx))
+            .child(card.render(window, cx))
             .when(!nested_views.is_empty(), |this| {
                 this.child(v_flex().gap_2().pl(px(40.)).children(nested_views))
             })
