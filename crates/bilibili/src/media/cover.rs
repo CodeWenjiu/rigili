@@ -58,6 +58,19 @@ fn resized(url: &str, width: u32, format: &str) -> String {
     out
 }
 
+/// Builds an exact-size URL for a storyboard sheet.
+///
+/// Sheets are decoded as full RGBA textures, so asking the CDN to scale one
+/// down keeps both the decoded image and its GPU copy small.
+pub fn sprite(url: &str, width: u32, height: u32) -> String {
+    let (prefix, rest) = image_parts(url);
+    let mut out = String::with_capacity(prefix.len() + rest.len() + 24);
+    out.push_str(prefix);
+    out.push_str(rest);
+    let _ = write!(out, "@{width}w_{height}h.webp");
+    out
+}
+
 /// Builds a width-only URL for wide images such as space banners.
 pub fn banner(url: &str, width: u32) -> String {
     scaled(url, width)
@@ -81,7 +94,7 @@ fn image_parts(url: &str) -> (&'static str, &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        avatar, banner, normalize_url, scaled, scaled_gif, scaled_png, square, thumbnail,
+        avatar, banner, normalize_url, scaled, scaled_gif, scaled_png, sprite, square, thumbnail,
     };
 
     #[test]
@@ -131,6 +144,18 @@ mod tests {
         assert_eq!(
             avatar("//i1.hdslb.com/bfs/face/a.jpg", 96),
             "https://i1.hdslb.com/bfs/face/a.jpg@96w_96h_1c.webp"
+        );
+    }
+
+    #[test]
+    fn builds_storyboard_sprite_urls() {
+        assert_eq!(
+            sprite("//bimp.hdslb.com/videoshotpvhdboss/a-0001.jpg", 3200, 1800),
+            "https://bimp.hdslb.com/videoshotpvhdboss/a-0001.jpg@3200w_1800h.webp"
+        );
+        assert_eq!(
+            sprite("https://bimp.hdslb.com/videoshotpvhdboss/a-0001.jpg@4800w_2700h.webp", 3200, 1800),
+            "https://bimp.hdslb.com/videoshotpvhdboss/a-0001.jpg@3200w_1800h.webp"
         );
     }
 

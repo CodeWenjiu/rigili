@@ -4,13 +4,15 @@ use gpui_kit::component::slider::*;
 use gpui_kit::component::*;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use rigili_bilibili::normalize_url;
+use rigili_bilibili::{VideoShotFrame, normalize_url, sprite};
 use rigili_core::format_clock;
 
 use super::{
     CONTROLS_IDLE, OVERLAY_FOREGROUND, OVERLAY_SCRIM_STRONG, PRECISE_VOLUME_STEP, PREVIEW_WIDTH,
     PlayerView, WHEEL_VOLUME_STEP,
 };
+
+const STORYBOARD_FRAME_WIDTH: f32 = 320.;
 
 impl PlayerView {
     pub(super) fn on_scroll(
@@ -72,6 +74,8 @@ impl PlayerView {
 
         let fraction = (time / self.status.duration).clamp(0., 1.);
         let scale = PREVIEW_WIDTH / frame.width as f32;
+        let (image, sprite_scale_x, sprite_scale_y) = storyboard_source(&frame);
+        let sprite_scale = (scale * sprite_scale_x, scale * sprite_scale_y);
         let card_width = PREVIEW_WIDTH;
         let left =
             (fraction as f32 * width - card_width / 2.).clamp(0., (width - card_width).max(0.));
@@ -101,12 +105,12 @@ impl PlayerView {
                         .h(px(frame.height as f32 * scale))
                         .overflow_hidden()
                         .child(
-                            img(normalize_url(frame.image))
+                            img(image)
                                 .absolute()
-                                .left(px(-(frame.x as f32) * scale))
-                                .top(px(-(frame.y as f32) * scale))
-                                .w(px(frame.sprite_width as f32 * scale))
-                                .h(px(frame.sprite_height as f32 * scale)),
+                                .left(px(-(frame.x as f32) * sprite_scale.0))
+                                .top(px(-(frame.y as f32) * sprite_scale.1))
+                                .w(px(frame.sprite_width as f32 * sprite_scale.0))
+                                .h(px(frame.sprite_height as f32 * sprite_scale.1)),
                         )
                         .child(
                             div()
@@ -227,6 +231,20 @@ impl PlayerView {
     }
 }
 
+fn storyboard_source(frame: &VideoShotFrame<'_>) -> (String, f32, f32) {
+    let fit = (STORYBOARD_FRAME_WIDTH / frame.width as f32).min(1.0);
+    if fit >= 1.0 || frame.sprite_width == 0 || frame.sprite_height == 0 {
+        return (normalize_url(frame.image), 1.0, 1.0);
+    }
+    let width = ((frame.sprite_width as f32 * fit).round() as u32).max(1);
+    let height = ((frame.sprite_height as f32 * fit).round() as u32).max(1);
+    (
+        sprite(frame.image, width, height),
+        width as f32 / frame.sprite_width as f32,
+        height as f32 / frame.sprite_height as f32,
+    )
+}
+
 fn precise_scroll(delta: ScrollDelta) -> bool {
     match delta {
         ScrollDelta::Pixels(_) => true,
@@ -253,8 +271,42 @@ fn scroll_volume_step(delta: ScrollDelta, line_height: f32) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::scroll_volume_step;
+    use super::{scroll_volume_step, storyboard_source};
     use gpui_kit::{ScrollDelta, point, px};
+    use rigili_bilibili::VideoShotFrame;
+
+    fn storyboard(width: u32, height: u32) -> VideoShotFrame<'static> {
+        VideoShotFrame {
+            image: "//bimp.hdslb.com/videoshot/a-0001.jpg",
+            x: 0,
+            y: 0,
+            width,
+            height,
+            sprite_width: width * 10,
+            sprite_height: height * 10,
+        }
+    }
+
+    #[test]
+    fn shrinks_large_storyboard_sheets() {
+        let (url, scale_x, scale_y) = storyboard_source(&storyboard(480, 270));
+        assert_eq!(
+            url,
+            "https://bimp.hdslb.com/videoshot/a-0001.jpg@3200w_1800h.webp"
+        );
+        assert!((scale_x - 3200. / 4800.).abs() < f32::EPSILON);
+        assert!((scale_y - 1800. / 2700.).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn keeps_small_storyboard_sheets() {
+        let (url, scale_x, scale_y) = storyboard_source(&storyboard(160, 90));
+        assert_eq!(
+            url,
+            "https://bimp.hdslb.com/videoshot/a-0001.jpg"
+        );
+        assert_eq!((scale_x, scale_y), (1.0, 1.0));
+    }
 
     #[test]
     fn maps_wheel_and_trackpad_scroll_to_volume() {
