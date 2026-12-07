@@ -126,13 +126,9 @@ impl DanmakuLayer {
     }
 
     pub(super) fn update(&mut self, time: f64, width: f32, height: f32) -> bool {
-        if self.state.settings().enabled {
-            return self.state.update(time, width, height);
-        }
-        if self.state.active_count() > 0 {
-            self.state.update(time, width, height);
-        }
-        false
+        let visible = self.state.settings().enabled;
+        let changed = self.state.update(time, width, height);
+        visible && changed
     }
 
     pub(super) fn ass(&self, device_scale: f32) -> String {
@@ -616,5 +612,32 @@ mod tests {
             layer.update(f64::from(step) * 0.5, 640., 360.);
         }
         assert_eq!(layer.active_count(), 0, "hidden danmaku still expire");
+    }
+
+    #[test]
+    fn a_hidden_layer_keeps_emitting_loaded_danmaku() {
+        use std::sync::Arc;
+
+        use rigili_bilibili::{Danmaku, DanmakuMode};
+
+        use crate::settings::DanmakuSettings;
+
+        let mut layer = DanmakuLayer::new(DanmakuSettings::default(), "sans".into());
+        layer.set_sorted(Arc::new(vec![Danmaku {
+            id: 1,
+            time: 1.0,
+            mode: DanmakuMode::Scroll,
+            font_size: 25,
+            color: 0x00ff_ffff,
+            text: "hello".into(),
+        }]));
+        let settings = DanmakuSettings {
+            enabled: false,
+            ..layer.settings()
+        };
+        layer.set_settings(settings, 1.0);
+
+        assert!(!layer.update(1.0, 640., 360.), "a hidden layer draws nothing");
+        assert_eq!(layer.active_count(), 1, "a hidden layer still emits");
     }
 }

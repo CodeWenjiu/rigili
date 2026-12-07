@@ -282,7 +282,6 @@ impl DanmakuState {
         self.last_time = Some(time);
 
         let mut spawned = 0;
-        let enabled = self.settings.enabled;
         for item in active.iter_mut() {
             if item.scroll && item.frozen.is_none() {
                 let elapsed = (time - item.start).max(0.) as f32;
@@ -306,8 +305,7 @@ impl DanmakuState {
                 break;
             }
             self.cursor += 1;
-            if !enabled
-                || item.time < time - SPAWN_GRACE
+            if item.time < time - SPAWN_GRACE
                 || !matches!(
                     item.mode,
                     DanmakuMode::Scroll
@@ -580,7 +578,7 @@ mod tests {
     }
 
     #[test]
-    fn disabled_danmaku_do_not_spawn() {
+    fn disabled_danmaku_still_spawn() {
         let item = |time| Danmaku {
             id: 0,
             time,
@@ -602,7 +600,7 @@ mod tests {
         state.update_settings(settings, 0.0);
 
         state.update(2.0, 640., 360.);
-        assert_eq!(state.active_count(), 0);
+        assert_eq!(state.active_count(), 1, "a hidden state still emits");
         assert_eq!(state.cursor, 2);
     }
 
