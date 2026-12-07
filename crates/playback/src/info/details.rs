@@ -68,7 +68,14 @@ fn title_needs_expansion(title: &str, window: &Window, cx: &App) -> bool {
 
 pub(super) struct LikePress {
     at: Instant,
+    holding: bool,
     fired: bool,
+}
+
+impl LikePress {
+    fn shows_ring(&self) -> bool {
+        self.holding && !self.fired
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,11 +129,34 @@ impl InfoPanel {
         self.like_press_generation = generation;
         self.like_press = Some(LikePress {
             at: Instant::now(),
+            holding: false,
             fired: false,
         });
         cx.notify();
         self.like_hold = Some(cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(TRIPLE_HOLD).await;
+            cx.background_executor().timer(LIKE_TAP).await;
+            let recognized = this
+                .update_in(cx, |this, _, cx| {
+                    if this.like_press_generation != generation {
+                        return false;
+                    }
+                    let Some(press) = this.like_press.as_mut() else {
+                        return false;
+                    };
+                    if press.holding || press.fired {
+                        return false;
+                    }
+                    press.holding = true;
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !recognized {
+                return;
+            }
+            cx.background_executor()
+                .timer(TRIPLE_HOLD.saturating_sub(LIKE_TAP))
+                .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.like_press_generation != generation {
                     return;
@@ -661,7 +691,7 @@ impl InfoPanel {
                                         if self
                                             .like_press
                                             .as_ref()
-                                            .is_some_and(|press| !press.fired)
+                                            .is_some_and(LikePress::shows_ring)
                                         {
                                             button.child(hold_ring(
                                                 self.like_press_generation,
@@ -944,7 +974,7 @@ fn hold_ring(generation: u64, fill: Hsla, track: Hsla, radius: Pixels) -> AnyEle
     ring(0.)
         .with_animation(
             ("triple-ring", generation),
-            Animation::new(TRIPLE_HOLD).with_max_fps(30.),
+            Animation::new(TRIPLE_HOLD.saturating_sub(LIKE_TAP)).with_max_fps(30.),
             move |_, delta| ring(delta),
         )
         .into_any_element()
@@ -1260,7 +1290,11 @@ mod tests {
     #[test]
     fn only_a_short_tap_or_a_full_hold_acts() {
         let now = Instant::now();
-        let press = |fired| LikePress { at: now, fired };
+        let press = |fired| LikePress {
+            at: now,
+            holding: false,
+            fired,
+        };
 
         assert_eq!(like_click(None, now), LikeClick::Like);
         assert_eq!(like_click(Some(&press(false)), now), LikeClick::Like);
@@ -1280,6 +1314,23 @@ mod tests {
             LikeClick::Triple
         );
         assert_eq!(like_click(Some(&press(true)), now), LikeClick::Ignore);
+    }
+
+    #[test]
+    fn the_ring_waits_for_the_tap_grace_period() {
+        let mut press = LikePress {
+            at: Instant::now(),
+            holding: false,
+            fired: false,
+        };
+        assert!(!press.shows_ring());
+        assert!(LIKE_TAP < TRIPLE_HOLD);
+
+        press.holding = true;
+        assert!(press.shows_ring());
+
+        press.fired = true;
+        assert!(!press.shows_ring());
     }
 
     #[gpui_kit::test]
@@ -1335,6 +1386,7 @@ mod tests {
                 panel.like.active = false;
                 panel.like_press = Some(LikePress {
                     at: Instant::now(),
+                    holding: false,
                     fired: false,
                 });
                 panel.finish_like_hold(window, cx);
