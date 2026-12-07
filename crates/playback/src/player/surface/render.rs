@@ -102,6 +102,7 @@ impl Render for PlayerView {
             );
         } else {
             self.controls_bounds.set(None);
+            self.progress_bounds = None;
         }
         if let Some(progress) = self.mini_progress(cx) {
             overlays.push(progress);
@@ -343,6 +344,9 @@ impl Render for PlayerView {
                         if this.status.error.is_some()
                             || this.bar_overlays.any_open()
                             || this.subtitle_drag.is_some()
+                            || this
+                                .progress_bounds
+                                .is_some_and(|bounds| bounds.contains(&event.up.position))
                             || this
                                 .controls_bounds
                                 .get()
