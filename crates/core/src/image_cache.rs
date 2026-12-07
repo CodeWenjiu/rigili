@@ -1,9 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{
-        Arc, LazyLock,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::Arc,
 };
 
 use gpui_kit::*;
@@ -52,45 +49,6 @@ const STORYBOARD_BUDGET_BYTES: usize = 24 * 1024 * 1024;
 const STORYBOARD_MAX_ENTRIES: usize = 2;
 
 const TIER_COUNT: usize = 7;
-// One grid frame can request more images than the budget holds, and every
-// decode keeps a full RGBA frame alive until it finishes. The LRU budget only
-// bounds finished entries, so admit a few decodes at a time and let the rest
-// wait for the next repaint.
-const MAX_CONCURRENT_DECODES: usize = 4;
-
-struct DecodeGate {
-    active: AtomicUsize,
-    max: usize,
-}
-
-impl DecodeGate {
-    const fn new(max: usize) -> Self {
-        Self {
-            active: AtomicUsize::new(0),
-            max,
-        }
-    }
-
-    fn try_acquire(self: &Arc<Self>) -> Option<DecodeSlot> {
-        self.active
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count < self.max).then_some(count + 1)
-            })
-            .ok()?;
-        Some(DecodeSlot(self.clone()))
-    }
-}
-
-struct DecodeSlot(Arc<DecodeGate>);
-
-impl Drop for DecodeSlot {
-    fn drop(&mut self) {
-        self.0.active.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-static DECODES: LazyLock<Arc<DecodeGate>> =
-    LazyLock::new(|| Arc::new(DecodeGate::new(MAX_CONCURRENT_DECODES)));
 
 #[repr(usize)]
 #[derive(Clone, Copy)]
@@ -271,7 +229,6 @@ pub struct LruImageCache {
 struct Entry {
     resource: Resource,
     item: Option<ImageCacheItem>,
-    slot: Option<DecodeSlot>,
     used: u64,
     bytes: usize,
 }
@@ -310,13 +267,9 @@ impl LruImageCache {
                 Some(Ok(image)) => {
                     entry.bytes = decoded_bytes(&image);
                     self.bytes += entry.bytes;
-                    entry.slot = None;
                     false
                 }
-                Some(Err(_)) => {
-                    entry.slot = None;
-                    false
-                }
+                Some(Err(_)) => false,
                 None => true,
             }
         });
@@ -409,22 +362,15 @@ impl ImageCache for LruImageCache {
             Entry {
                 resource: resource.clone(),
                 item: None,
-                slot: None,
                 used,
                 bytes: 0,
             }
         });
         entry.used = used;
-        if entry.item.is_none()
-            && let Some(slot) = DECODES.try_acquire()
-        {
+        if entry.item.is_none() {
             entry.item = Some(ImageCacheItem::new(&entry.resource, cx));
-            entry.slot = Some(slot);
         }
         let loaded = entry.item.as_ref().and_then(|item| item.use_image(window));
-        if loaded.is_some() {
-            entry.slot = None;
-        }
         if entry.bytes == 0
             && let Some(Ok(image)) = &loaded
         {
@@ -446,7 +392,7 @@ fn decoded_bytes(image: &RenderImage) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{DecodeGate, Tier, cover_budget, decoded_bytes};
+    use super::{Tier, cover_budget, decoded_bytes};
 
     #[test]
     fn tiers_are_indexed_in_declaration_order() {
@@ -463,18 +409,6 @@ mod tests {
         let image = RenderImage::new([frame]);
 
         assert_eq!(decoded_bytes(&image), 40 * 30 * 4);
-    }
-
-    #[test]
-    fn admits_only_a_few_decodes() {
-        let gate = std::sync::Arc::new(DecodeGate::new(2));
-        let slots: Vec<_> = (0..2).filter_map(|_| gate.try_acquire()).collect();
-        assert_eq!(slots.len(), 2);
-        assert!(gate.try_acquire().is_none());
-
-        drop(slots);
-
-        assert!(gate.try_acquire().is_some());
     }
 
     #[test]
