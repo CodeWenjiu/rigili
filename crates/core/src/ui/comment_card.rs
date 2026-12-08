@@ -14,8 +14,6 @@ pub type Action = user::Open;
 
 const COLLAPSE_LINES: usize = 6;
 const COMMENT_TEXT_REMS: f32 = 0.875;
-const COMMENT_LINE_HEIGHT: f32 = 1.5;
-const COLLAPSE_HEIGHT_REMS: f32 = COMMENT_TEXT_REMS * COMMENT_LINE_HEIGHT * COLLAPSE_LINES as f32;
 
 /// The like affordance of a comment. Without an action it is a plain count.
 pub struct CommentLike {
@@ -157,7 +155,28 @@ impl<'a> CommentCard<'a> {
             .emote
             .as_ref()
             .is_some_and(|emotes| !emotes.is_empty());
+        let body_width = collapse
+            .as_ref()
+            .map(|collapse| collapse.width - avatar_size - px(8.));
+        let overflowing = body_width.is_some_and(|width| {
+            overflows(&comment.content.message, width, window, cx)
+        });
+        let expanded = collapse.as_ref().is_some_and(|collapse| collapse.expanded);
+        let collapsed = overflowing && !expanded;
         let message = if has_emotes {
+            let view = TextView::markdown(
+                ("comment-message", comment.rpid),
+                message_markdown(&comment.content),
+            )
+            .text_sm()
+            .line_height(relative(1.5))
+            .text_color(foreground)
+            .selectable(selectable);
+            let view = if collapsed {
+                view.max_lines(COLLAPSE_LINES)
+            } else {
+                view
+            };
             div()
                 .cursor(if selectable {
                     CursorStyle::IBeam
@@ -165,51 +184,35 @@ impl<'a> CommentCard<'a> {
                     CursorStyle::Arrow
                 })
                 .image_cache(crate::image_cache::emotes(cx))
-                .child(
-                    TextView::markdown(
-                        ("comment-message", comment.rpid),
-                        message_markdown(&comment.content),
-                    )
-                    .text_sm()
-                    .line_height(relative(1.5))
-                    .text_color(foreground)
-                    .selectable(selectable),
-                )
+                .child(view)
                 .into_any_element()
         } else if selectable {
+            let text = if collapsed {
+                folded_message(
+                    &comment.content.message,
+                    body_width.unwrap_or(px(0.)),
+                    window,
+                    cx,
+                )
+            } else {
+                comment.content.message.clone().into()
+            };
             div()
                 .text_sm()
                 .line_height(relative(1.5))
                 .cursor(CursorStyle::IBeam)
                 .child(SelectableText::new(
                     ("comment-message", comment.rpid),
-                    comment.content.message.clone(),
+                    text,
                 ))
                 .into_any_element()
         } else {
             div()
                 .text_sm()
                 .line_height(relative(1.5))
+                .when(collapsed, |this| this.line_clamp(COLLAPSE_LINES).text_ellipsis())
                 .child(comment.content.message.clone())
                 .into_any_element()
-        };
-        let overflowing = collapse.as_ref().is_some_and(|collapse| {
-            overflows(
-                &comment.content.message,
-                collapse.width - avatar_size - px(8.),
-                window,
-                cx,
-            )
-        });
-        let expanded = collapse.as_ref().is_some_and(|collapse| collapse.expanded);
-        let message = if overflowing && !expanded {
-            div()
-                .max_h(rems(COLLAPSE_HEIGHT_REMS))
-                .overflow_hidden()
-                .child(message)
-                .into_any_element()
-        } else {
-            message
         };
         let collapse_toggle = match collapse {
             Some(CommentCollapse {
@@ -339,6 +342,37 @@ fn like_element(
             .child(count)
             .into_any_element(),
     }
+}
+
+fn folded_message(message: &str, width: Pixels, window: &Window, cx: &App) -> SharedString {
+    if message.is_empty() {
+        return SharedString::default();
+    }
+    let font_size = rems(COMMENT_TEXT_REMS).to_pixels(window.rem_size());
+    let font = Font {
+        family: cx.theme().font_family.clone(),
+        weight: FontWeight::NORMAL,
+        ..Default::default()
+    };
+    let run = TextRun {
+        len: message.len(),
+        font: font.clone(),
+        color: cx.theme().foreground,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let mut wrapper = window.text_system().line_wrapper(font, font_size);
+    wrapper
+        .truncate_wrapped_line(
+            message.to_owned().into(),
+            width,
+            COLLAPSE_LINES,
+            "…",
+            &[run],
+            TruncateFrom::End,
+        )
+        .0
 }
 
 fn overflows(message: &str, width: Pixels, window: &Window, cx: &App) -> bool {
