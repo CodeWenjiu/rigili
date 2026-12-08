@@ -66,6 +66,37 @@ fn title_needs_expansion(title: &str, window: &Window, cx: &App) -> bool {
         })
 }
 
+fn folded_title(title: &str, window: &Window, cx: &App) -> SharedString {
+    if title.is_empty() {
+        return SharedString::default();
+    }
+    let rem = window.rem_size();
+    let font = Font {
+        family: cx.theme().font_family.clone(),
+        weight: FontWeight::MEDIUM,
+        ..Default::default()
+    };
+    let run = TextRun {
+        len: title.len(),
+        font: font.clone(),
+        color: cx.theme().foreground,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let mut wrapper = window.text_system().line_wrapper(font, rem);
+    wrapper
+        .truncate_wrapped_line(
+            title.to_owned().into(),
+            INFO_WIDTH - rem * 2.0,
+            TITLE_LINES,
+            "…",
+            &[run],
+            TruncateFrom::End,
+        )
+        .0
+}
+
 pub(super) struct LikePress {
     at: Instant,
     holding: bool,
@@ -591,30 +622,39 @@ impl InfoPanel {
                                     .gap_2()
                                     .child(
                                         div()
+                                            .id(("info-title-wrap", aid))
+                                            .test_support()
                                             .flex_1()
                                             .min_w_0()
                                             .text_base()
                                             .font_weight(FontWeight::MEDIUM)
                                             .cursor(CursorStyle::IBeam)
                                             .child({
-                                                let title = SelectableText::with_handle(
+                                                let title = if expanded {
+                                                    details.title.clone()
+                                                } else {
+                                                    folded_title(&details.title, window, cx)
+                                                };
+                                                SelectableText::with_handle(
                                                     ("info-title", aid),
                                                     self.selections.title.clone(),
-                                                    details.title.clone(),
-                                                );
-                                                if expanded {
-                                                    title
-                                                } else {
-                                                    title.text_style(TextStyleRefinement {
-                                                        line_clamp: Some(2),
-                                                        text_overflow: Some(
-                                                            TextOverflow::Truncate("…".into()),
-                                                        ),
-                                                        ..Default::default()
-                                                    })
-                                                }
+                                                    title,
+                                                )
                                             }),
-                                    )
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_4()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(plain_stat(IconName::Play, details.views.clone()))
+                                    .child(plain_stat(
+                                        IconName::MessageCircle,
+                                        details.danmaku.clone(),
+                                    ))
+                                    .child(plain_stat(IconName::Calendar, details.pubdate.clone()))
                                     .when(expandable, |this| {
                                         this.child(rigili_core::expand::toggle(
                                             "toggle-description",
@@ -629,19 +669,6 @@ impl InfoPanel {
                                             },
                                         ))
                                     }),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_4()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(plain_stat(IconName::Play, details.views.clone()))
-                                    .child(plain_stat(
-                                        IconName::MessageCircle,
-                                        details.danmaku.clone(),
-                                    ))
-                                    .child(plain_stat(IconName::Calendar, details.pubdate.clone())),
                             )
                             .when_some(expanded_description, |this, expanded| this.child(expanded))
                             .when_some(self.refresh_error.clone(), |this, error| {
@@ -1589,6 +1616,70 @@ mod tests {
     fn labels_pages() {
         assert_eq!(short_label(&page(2, "第二局")), "P2 · 第二局");
         assert_eq!(short_label(&page(1, "")), "P1");
+    }
+
+    #[gpui_kit::test]
+    fn a_collapsed_title_still_selects(cx: &mut TestAppContext) {
+        use crate::info::{InfoPanel, InfoSelections, VideoDetails};
+        use rigili_bilibili::VideoInfo;
+
+        cx.update(gpui_kit::init);
+        cx.update(rigili_core::image_cache::init);
+        let info = VideoInfo {
+            bvid: "BV1".into(),
+            aid: 7,
+            title: "又是Claude! Levent宣布用全新的数学理论证明ABC猜想等八类重大难题!"
+                .repeat(3),
+            ..Default::default()
+        };
+        let (window, _) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            size(px(500.), px(500.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    |window, cx| {
+                        let selections = InfoSelections::new(window, cx);
+                        cx.new(|cx| {
+                            let mut panel = InfoPanel::new(selections, cx);
+                            panel.details = Some(Arc::new(VideoDetails::new(info)));
+                            panel
+                        })
+                    },
+                )
+            })
+            .expect("open info panel window");
+
+        let (bounds, line_height) = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                (
+                    window.find(("info-title-wrap", 7u64)).bounds(),
+                    window.line_height(),
+                )
+            })
+            .expect("title bounds");
+        assert!(
+            bounds.size.height <= line_height * 2.5,
+            "a folded title lays out only the visible lines: {bounds:?} line_height={line_height:?}"
+        );
+        let y = bounds.origin.y + px(8.);
+        let selected = cx
+            .update_window(window, |_, window, cx| {
+                window.drag(
+                    point(bounds.origin.x + px(1.), y),
+                    point(bounds.origin.x + bounds.size.width - px(1.), y),
+                    cx,
+                );
+                TextSelection::selected_text(window, cx)
+            })
+            .expect("select title");
+        assert!(selected.starts_with("又是Claude!"));
     }
 
     #[gpui_kit::test]
