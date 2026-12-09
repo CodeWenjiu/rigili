@@ -211,8 +211,8 @@ impl MainView {
                             .state(home_state(self.page, space_open))
                             .on_click({
                                 let weak = weak.clone();
-                                move |_, _, cx| {
-                                    let _ = weak.update_in(cx, |this, window, cx| {
+                                move |_, window, cx| {
+                                    let _ = weak.update(cx, |this, cx| {
                                         this.show_home(cx);
                                         this.focus.focus(window, cx);
                                     });
@@ -225,8 +225,8 @@ impl MainView {
                             .state(mine_state(self.page, space_open))
                             .on_click({
                                 let weak = weak.clone();
-                                move |_, _, cx| {
-                                    let _ = weak.update_in(cx, |this, window, cx| {
+                                move |_, window, cx| {
+                                    let _ = weak.update(cx, |this, cx| {
                                         this.show_mine(cx);
                                         this.focus.focus(window, cx);
                                     });
@@ -252,8 +252,8 @@ impl MainView {
                             })
                             .on_click({
                                 let weak = weak.clone();
-                                move |_, _, cx| {
-                                    let _ = weak.update_in(cx, |this, window, cx| {
+                                move |_, window, cx| {
+                                    let _ = weak.update(cx, |this, cx| {
                                         this.toggle_messages(cx);
                                         this.focus.focus(window, cx);
                                     });
@@ -442,7 +442,63 @@ impl MainView {
 
 #[cfg(test)]
 mod tests {
-    use super::{NavState, Page, home_state, mine_state};
+    use gpui_kit::assets::IconName;
+    use gpui_kit::prelude::*;
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{
+        Bounds, Context, IntoElement, Render, TestAppContext, Window, WindowBounds, WindowOptions,
+        div, point, px, size,
+    };
+
+    use super::{NavItem, NavState, Page, home_state, mine_state};
+
+    struct NavHarness {
+        clicked: bool,
+    }
+
+    impl Render for NavHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let weak = cx.entity().downgrade();
+            div().w(px(55.)).h(px(60.)).child(
+                NavItem::new("我的", IconName::CircleUser)
+                    .on_click(move |_, _, cx| {
+                        let weak = weak.clone();
+                        let _ = weak.update(cx, |this, _| this.clicked = true);
+                    })
+                    .render("nav-mine", cx),
+            )
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_nav_item_reacts_to_a_click(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, harness) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(120.), px(120.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |_, cx| cx.new(|_| NavHarness { clicked: false }),
+            )
+            .expect("open nav window")
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            let at = point(px(27.), px(30.));
+            window.drag(at, at, cx);
+        })
+        .expect("click the nav item");
+
+        assert!(
+            cx.update(|cx| harness.read(cx).clicked),
+            "the nav button should receive the click"
+        );
+    }
 
     #[test]
     fn marks_navigation_state() {
