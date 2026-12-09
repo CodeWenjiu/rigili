@@ -393,6 +393,7 @@ pub fn rows(cx: &App) -> Vec<(String, String)> {
     let documents = cx.action_documentation();
     COMMANDS
         .iter()
+        .filter(|command| shows_in_help(command))
         .map(|command| {
             let action = (command.action)();
             let label = documents
@@ -404,13 +405,19 @@ pub fn rows(cx: &App) -> Vec<(String, String)> {
         .collect()
 }
 
+fn shows_in_help(command: &Command) -> bool {
+    !matches!(command.context, RELATED | COMMENTS | PLAYLIST)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
 
     use gpui_kit::{KeyBinding, KeyBindingContextPredicate, KeyContext, Keystroke, Modifiers};
 
-    use super::{COMMANDS, COMMENTS, INFO, PLAYLIST, PLAYER, RELATED, binding_predicate};
+    use super::{
+        COMMANDS, COMMENTS, INFO, PLAYLIST, PLAYER, RELATED, binding_predicate, shows_in_help,
+    };
 
     #[test]
     fn commands_parse_and_do_not_conflict() {
@@ -599,7 +606,8 @@ mod tests {
         }
 
         let rows = cx.update(|cx| super::rows(cx));
-        assert_eq!(rows.len(), COMMANDS.len());
+        let visible = COMMANDS.iter().filter(|command| shows_in_help(command)).count();
+        assert_eq!(rows.len(), visible);
         assert!(
             rows.iter()
                 .all(|(keys, label)| !keys.is_empty() && !label.is_empty())
