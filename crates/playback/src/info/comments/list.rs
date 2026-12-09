@@ -1,3 +1,4 @@
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::*;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::spinner::Spinner;
@@ -5,6 +6,7 @@ use gpui_kit::component::*;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rigili_bilibili::Comment;
+use rigili_bilibili::api::comment::CommentSort;
 use rigili_core::client;
 use rigili_core::comment_card::{Action as CardAction, CommentCard, CommentCollapse, CommentLike};
 use rigili_core::format_count;
@@ -26,11 +28,13 @@ impl InfoPanel {
         self.list_viewport = self.comments_list.viewport_bounds();
         self.maybe_load_earlier_comments(window, cx);
         let composer = self.render_composer(window, cx);
+        let header = self.render_comments_header(cx);
         let comments_active = self.comments_focus.focused(window);
         v_flex()
             .flex_1()
             .min_h_0()
             .child(composer)
+            .child(header)
             .child(
                 div()
                     .relative()
@@ -51,6 +55,41 @@ impl InfoPanel {
                         .size_full(),
                     )
                     .child(Scrollbar::vertical(&self.comments_list)),
+            )
+            .into_any_element()
+    }
+
+    fn render_comments_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let (current, next) = match self.comment_sort {
+            CommentSort::Hot => ("热门评论", CommentSort::Latest),
+            CommentSort::Latest => ("最新评论", CommentSort::Hot),
+        };
+        let next_label = match next {
+            CommentSort::Hot => "按热度",
+            CommentSort::Latest => "按时间",
+        };
+        let loading = self.comments_loading
+            || self.comments_more_loading
+            || self.comments_earlier_loading;
+
+        h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .px_4()
+            .py_2()
+            .child(div().text_xs().text_color(muted).child(current))
+            .child(
+                Button::new("comment-sort")
+                    .ghost()
+                    .xsmall()
+                    .disabled(loading)
+                    .label(next_label)
+                    .child(Icon::new(IconName::ArrowUpDown).size(px(12.)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_comment_sort(next, cx);
+                    })),
             )
             .into_any_element()
     }

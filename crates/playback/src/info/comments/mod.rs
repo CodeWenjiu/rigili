@@ -154,6 +154,7 @@ impl InfoPanel {
             }
         };
         let aid = details.aid;
+        let sort = self.comment_sort;
         self.comments_loading = true;
         self.comments_loaded = false;
         self.comments_error = None;
@@ -180,7 +181,7 @@ impl InfoPanel {
             cx,
             async move {
                 client
-                    .comments(1, &aid.to_string(), 1, CommentSort::Hot)
+                    .comments(1, &aid.to_string(), 1, sort)
                     .await
             },
             move |this, result, cx| {
@@ -212,6 +213,14 @@ impl InfoPanel {
         );
     }
 
+    fn set_comment_sort(&mut self, sort: CommentSort, cx: &mut Context<Self>) {
+        if self.comment_sort == sort {
+            return;
+        }
+        self.comment_sort = sort;
+        self.load_comments(cx);
+    }
+
     fn load_more_comments(&mut self, cx: &mut Context<Self>) {
         if self.comments_loading || self.comments_more_loading || !self.comments_more {
             return;
@@ -224,6 +233,7 @@ impl InfoPanel {
         };
         let aid = details.aid;
         let requested = self.comments_page + 1;
+        let sort = self.comment_sort;
         self.comments_more_loading = true;
         self.comments_more_error = None;
         self.touch_comment_tail();
@@ -233,7 +243,7 @@ impl InfoPanel {
             cx,
             async move {
                 client
-                    .comments(1, &aid.to_string(), requested, CommentSort::Hot)
+                    .comments(1, &aid.to_string(), requested, sort)
                     .await
             },
             move |this, result, cx| {
@@ -318,6 +328,7 @@ impl InfoPanel {
         };
         let aid = details.aid;
         let requested = self.comments_first_page - 1;
+        let sort = self.comment_sort;
         self.comments_earlier_loading = true;
         self.comments_earlier_error = None;
         cx.notify();
@@ -326,7 +337,7 @@ impl InfoPanel {
             cx,
             async move {
                 client
-                    .comments(1, &aid.to_string(), requested, CommentSort::Hot)
+                    .comments(1, &aid.to_string(), requested, sort)
                     .await
             },
             move |this, result, cx| {
@@ -843,6 +854,7 @@ mod tests {
         Bounds, Entity, ListState, Pixels, TestAppContext, Window, WindowBounds, WindowOptions, div,
         point, px, size,
     };
+    use rigili_bilibili::api::comment::CommentSort;
     use rigili_bilibili::{Comment, CommentPicture, EmoteItem, EmotePackage, EmotePanel};
     use std::collections::VecDeque;
 
@@ -1210,6 +1222,36 @@ mod tests {
         let mut pages = VecDeque::from(vec![20; COMMENT_RETAIN_PAGES + 3]);
         assert_eq!(drain_back_pages(&mut pages), (3, 60));
         assert_eq!(pages.len(), COMMENT_RETAIN_PAGES);
+    }
+
+    #[gpui_kit::test]
+    fn switches_the_comment_sort(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(rigili_core::image_cache::init);
+        let (_, panel) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            size(px(500.), px(500.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    |window, cx| {
+                        let selections = InfoSelections::new(window, cx);
+                        cx.new(|cx| InfoPanel::new(selections, cx))
+                    },
+                )
+            })
+            .expect("open info panel window");
+
+        panel.update(cx, |panel, cx| {
+            assert_eq!(panel.comment_sort, CommentSort::Hot);
+            panel.set_comment_sort(CommentSort::Latest, cx);
+            assert_eq!(panel.comment_sort, CommentSort::Latest);
+        });
     }
 
     #[gpui_kit::test]

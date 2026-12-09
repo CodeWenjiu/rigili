@@ -21,6 +21,7 @@ use gpui_kit::base::{TextSelection, TextSelectionHandle};
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use rigili_bilibili::api::comment::CommentSort;
 use rigili_bilibili::{ArchiveRelation, Comment, RecommendVideo, VideoInfo, VideoPage};
 use rigili_core::client;
 use rigili_core::runtime::spawn_api;
@@ -197,6 +198,7 @@ pub(super) struct InfoPanel {
     thread_list: ListState,
     comments_loading: bool,
     comments_loaded: bool,
+    comment_sort: CommentSort,
     comments_more: bool,
     comments_page: u32,
     comments_total: u64,
@@ -339,6 +341,7 @@ impl InfoPanel {
             thread_list: ListState::new(1, ListAlignment::Top, COMMENT_LIST_OVERDRAW),
             comments_loading: false,
             comments_loaded: false,
+            comment_sort: CommentSort::default(),
             comments_more: false,
             comments_page: 1,
             comments_total: 0,
