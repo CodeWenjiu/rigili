@@ -155,9 +155,9 @@ impl<'a> CommentCard<'a> {
             .emote
             .as_ref()
             .is_some_and(|emotes| !emotes.is_empty());
-        let body_width = collapse
-            .as_ref()
-            .map(|collapse| collapse.width - avatar_size - px(8.));
+        let body_width = collapse.as_ref().map(|collapse| {
+            collapse.width - avatar_size - rems(0.5).to_pixels(window.rem_size())
+        });
         let overflowing = body_width.is_some_and(|width| {
             overflows(&comment.content.message, width, window, cx)
         });
@@ -354,16 +354,21 @@ fn folded_message(message: &str, width: Pixels, window: &Window, cx: &App) -> Sh
         weight: FontWeight::NORMAL,
         ..Default::default()
     };
+    let color = cx.theme().foreground;
+    if shaped_lines(message, width, &font, font_size, color, window) <= COLLAPSE_LINES {
+        return message.to_owned().into();
+    }
+
     let run = TextRun {
         len: message.len(),
         font: font.clone(),
-        color: cx.theme().foreground,
+        color,
         background_color: None,
         underline: None,
         strikethrough: None,
     };
-    let mut wrapper = window.text_system().line_wrapper(font, font_size);
-    wrapper
+    let mut wrapper = window.text_system().line_wrapper(font.clone(), font_size);
+    let candidate = wrapper
         .truncate_wrapped_line(
             message.to_owned().into(),
             width,
@@ -372,23 +377,50 @@ fn folded_message(message: &str, width: Pixels, window: &Window, cx: &App) -> Sh
             &[run],
             TruncateFrom::End,
         )
-        .0
+        .0;
+    if shaped_lines(&candidate, width, &font, font_size, color, window) == COLLAPSE_LINES {
+        return candidate;
+    }
+
+    // The wrapper sums per-character advances, which can differ from the
+    // shaped widths, so keep the longest prefix that actually fits.
+    let mut kept = 0;
+    let mut high = message.chars().count();
+    while kept < high {
+        let middle = kept + (high - kept).div_ceil(2);
+        if shaped_lines(&fold_at(message, middle), width, &font, font_size, color, window)
+            <= COLLAPSE_LINES
+        {
+            kept = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    fold_at(message, kept)
 }
 
-fn overflows(message: &str, width: Pixels, window: &Window, cx: &App) -> bool {
-    if message.is_empty() {
-        return false;
-    }
-    let theme = cx.theme();
-    let font_size = rems(COMMENT_TEXT_REMS).to_pixels(window.rem_size());
+fn fold_at(message: &str, kept: usize) -> SharedString {
+    let end = message
+        .char_indices()
+        .nth(kept)
+        .map_or(message.len(), |(index, _)| index);
+    let kept = message[..end]
+        .trim_end_matches(|ch: char| ch.is_whitespace() || ch.is_ascii_punctuation());
+    format!("{kept}…").into()
+}
+
+fn shaped_lines(
+    message: &str,
+    width: Pixels,
+    font: &Font,
+    font_size: Pixels,
+    color: Hsla,
+    window: &Window,
+) -> usize {
     let run = TextRun {
         len: message.len(),
-        font: Font {
-            family: theme.font_family.clone(),
-            weight: FontWeight::NORMAL,
-            ..Default::default()
-        },
-        color: theme.foreground,
+        font: font.clone(),
+        color,
         background_color: None,
         underline: None,
         strikethrough: None,
@@ -402,13 +434,26 @@ fn overflows(message: &str, width: Pixels, window: &Window, cx: &App) -> bool {
             Some(width),
             None,
         )
-        .is_ok_and(|lines| {
+        .map_or(usize::MAX, |lines| {
             lines
                 .iter()
                 .map(|line| line.wrap_boundaries().len() + 1)
-                .sum::<usize>()
-                > COLLAPSE_LINES
+                .sum()
         })
+}
+
+fn overflows(message: &str, width: Pixels, window: &Window, cx: &App) -> bool {
+    if message.is_empty() {
+        return false;
+    }
+    let theme = cx.theme();
+    let font_size = rems(COMMENT_TEXT_REMS).to_pixels(window.rem_size());
+    let font = Font {
+        family: theme.font_family.clone(),
+        weight: FontWeight::NORMAL,
+        ..Default::default()
+    };
+    shaped_lines(message, width, &font, font_size, theme.foreground, window) > COLLAPSE_LINES
 }
 
 fn meta_text(comment: &Comment) -> String {
@@ -434,11 +479,12 @@ fn location_text(location: &str) -> &str {
 mod tests {
     use std::rc::Rc;
 
-    use super::{CommentCard, CommentCollapse, meta_text, overflows};
+    use super::{COLLAPSE_LINES, COMMENT_TEXT_REMS, CommentCard, CommentCollapse, meta_text, overflows};
+    use gpui_kit::component::ActiveTheme;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{
-        AppContext, Bounds, Context, IntoElement, Render, TestAppContext, Window, WindowBounds,
-        WindowOptions, px, size,
+        AppContext, Bounds, Context, Font, FontWeight, IntoElement, Render, TestAppContext, Window,
+        WindowBounds, WindowOptions, px, rems, size,
     };
     use rigili_bilibili::{Comment, CommentControl};
 
@@ -489,6 +535,64 @@ mod tests {
         .expect("measure comment bodies");
     }
 
+    #[gpui_kit::test]
+    fn folded_bodies_fill_six_shaped_lines(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            size(px(600.), px(600.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    |_, cx| {
+                        cx.new(|_| CardFixture {
+                            comment: Comment::default(),
+                        })
+                    },
+                )
+            })
+            .expect("open comment card window");
+
+        cx.update_window(window, |_, window, cx| {
+            let sentence = "老是拿苏德互不侵犯这是说事，钢铁雄心4里，苏联有两条国策，集体安全政策和单独安全政策。现实里就是苏联先走的集体安全这条路，让各国左翼团结积极组织人民阵线，联合围剿";
+            let font = Font {
+                family: cx.theme().font_family.clone(),
+                weight: FontWeight::NORMAL,
+                ..Default::default()
+            };
+            let font_size = rems(COMMENT_TEXT_REMS).to_pixels(window.rem_size());
+
+            for width in (200..=360).step_by(8).map(|width| px(width as f32)) {
+                for chars in [100, 200, 300] {
+                    let message = sentence.repeat(10).chars().take(chars).collect::<String>();
+                    if !overflows(&message, width, window, cx) {
+                        continue;
+                    }
+                    let folded = super::folded_message(&message, width, window, cx);
+                    assert_eq!(
+                        super::shaped_lines(
+                            &folded,
+                            width,
+                            &font,
+                            font_size,
+                            cx.theme().foreground,
+                            window
+                        ),
+                        COLLAPSE_LINES,
+                        "{width:?} {chars}"
+                    );
+                }
+            }
+        })
+        .expect("measure folded comment");
+    }
+
+
     #[test]
     fn joins_the_time_and_bare_location() {
         assert_eq!(
@@ -517,6 +621,7 @@ mod tests {
                 .render(window, cx)
         }
     }
+
 
     fn long_comment() -> Comment {
         Comment {
