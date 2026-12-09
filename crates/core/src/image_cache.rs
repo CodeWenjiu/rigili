@@ -97,6 +97,14 @@ impl Tier {
         }
     }
 
+    fn max_loads(self) -> usize {
+        match self {
+            Self::Covers | Self::Avatars => 8,
+            Self::Related | Self::Emotes | Self::CommentPictures => 4,
+            Self::CommentPreviews | Self::Storyboards => 1,
+        }
+    }
+
     fn cached(self, cx: &App) -> Entity<LruImageCache> {
         cx.global::<ImageCacheState>().tiers[self as usize].clone()
     }
@@ -111,7 +119,7 @@ impl Global for ImageCacheState {}
 pub fn init(cx: &mut App) {
     let tiers = Tier::ALL.map(|tier| {
         let (budget_bytes, max_entries) = tier.limits();
-        LruImageCache::with_limits(cx, budget_bytes, max_entries)
+        LruImageCache::with_limits(cx, budget_bytes, max_entries, tier.max_loads())
     });
     cx.set_global(ImageCacheState { tiers });
 }
@@ -124,6 +132,7 @@ pub struct TierStats {
     pub name: &'static str,
     pub bytes: usize,
     pub entries: usize,
+    pub loads: usize,
 }
 
 pub fn stats(cx: &App) -> [TierStats; TIER_COUNT] {
@@ -134,6 +143,7 @@ pub fn stats(cx: &App) -> [TierStats; TIER_COUNT] {
             name: tier.name(),
             bytes: cache.bytes,
             entries: cache.entries.len(),
+            loads: cache.loads,
         }
     })
 }
@@ -201,7 +211,8 @@ pub fn cover_budget(visible: usize, bytes_each: usize) -> (usize, usize) {
 
 /// How many covers the tier can still take before it starts evicting. A
 /// look-ahead wider than this evicts what it just started, so the next frame
-/// re-requests the same URLs; callers use it to bound their prefetch.
+/// re-requests the same URLs; callers use it to bound their prefetch. Half the
+/// load slots stay reserved for images already on screen.
 pub fn room(cx: &mut App) -> usize {
     let covers = get(cx);
     covers.update(cx, |cache, _| cache.room())
@@ -222,19 +233,34 @@ pub struct LruImageCache {
     pending: Vec<u64>,
     tick: u64,
     bytes: usize,
+    loads: usize,
     budget_bytes: usize,
     max_entries: usize,
+    max_loads: usize,
 }
 
 struct Entry {
     resource: Resource,
     item: Option<ImageCacheItem>,
+    loading: bool,
     used: u64,
     bytes: usize,
 }
 
+fn release_load(entry: &mut Entry, loads: &mut usize) {
+    if entry.loading {
+        entry.loading = false;
+        *loads = loads.saturating_sub(1);
+    }
+}
+
 impl LruImageCache {
-    fn with_limits(cx: &mut App, budget_bytes: usize, max_entries: usize) -> Entity<Self> {
+    fn with_limits(
+        cx: &mut App,
+        budget_bytes: usize,
+        max_entries: usize,
+        max_loads: usize,
+    ) -> Entity<Self> {
         cx.new(|cx| {
             cx.on_release(|cache: &mut Self, cx| cache.clear(cx)).detach();
 
@@ -243,8 +269,10 @@ impl LruImageCache {
                 pending: Vec::new(),
                 tick: 0,
                 bytes: 0,
+                loads: 0,
                 budget_bytes,
                 max_entries,
+                max_loads,
             }
         })
     }
@@ -267,9 +295,13 @@ impl LruImageCache {
                 Some(Ok(image)) => {
                     entry.bytes = decoded_bytes(&image);
                     self.bytes += entry.bytes;
+                    release_load(entry, &mut self.loads);
                     false
                 }
-                Some(Err(_)) => false,
+                Some(Err(_)) => {
+                    release_load(entry, &mut self.loads);
+                    false
+                }
                 None => true,
             }
         });
@@ -284,6 +316,7 @@ impl LruImageCache {
         }
         self.pending.clear();
         self.bytes = 0;
+        self.loads = 0;
     }
 
     fn evict(&mut self, keep: Option<u64>, window: &mut Window, cx: &mut App) {
@@ -304,10 +337,11 @@ impl LruImageCache {
             else {
                 break;
             };
-            let Some(entry) = self.entries.remove(&victim) else {
+            let Some(mut entry) = self.entries.remove(&victim) else {
                 break;
             };
             self.bytes = self.bytes.saturating_sub(entry.bytes);
+            release_load(&mut entry, &mut self.loads);
             if let Some(Ok(image)) = entry.item.as_ref().and_then(|item| item.get()) {
                 cx.drop_image(image, Some(window));
             }
@@ -326,7 +360,13 @@ impl LruImageCache {
         if self.bytes > self.budget_bytes {
             0
         } else {
-            self.max_entries.saturating_sub(self.entries.len())
+            let prefetch_loads = self
+                .max_loads
+                .saturating_sub(self.max_loads.div_ceil(2))
+                .saturating_sub(self.loads);
+            self.max_entries
+                .saturating_sub(self.entries.len())
+                .min(prefetch_loads)
         }
     }
 
@@ -344,6 +384,33 @@ impl LruImageCache {
         self.max_entries = max_entries;
         self.evict(None, window, cx);
     }
+
+    fn begin(&mut self, resource: &Resource, cx: &mut App) -> Option<u64> {
+        let key = hash(resource);
+        self.account_pending();
+        self.tick += 1;
+        let used = self.tick;
+        if !self.entries.contains_key(&key) && self.loads >= self.max_loads {
+            return None;
+        }
+        let entry = self.entries.entry(key).or_insert_with(|| {
+            self.pending.push(key);
+            Entry {
+                resource: resource.clone(),
+                item: None,
+                loading: false,
+                used,
+                bytes: 0,
+            }
+        });
+        entry.used = used;
+        if entry.item.is_none() && self.loads < self.max_loads {
+            entry.item = Some(ImageCacheItem::new(&entry.resource, cx));
+            entry.loading = true;
+            self.loads += 1;
+        }
+        Some(key)
+    }
 }
 
 impl ImageCache for LruImageCache {
@@ -353,24 +420,12 @@ impl ImageCache for LruImageCache {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
-        let key = hash(resource);
-        self.account_pending();
-        self.tick += 1;
-        let used = self.tick;
-        let entry = self.entries.entry(key).or_insert_with(|| {
-            self.pending.push(key);
-            Entry {
-                resource: resource.clone(),
-                item: None,
-                used,
-                bytes: 0,
-            }
-        });
-        entry.used = used;
-        if entry.item.is_none() {
-            entry.item = Some(ImageCacheItem::new(&entry.resource, cx));
-        }
+        let key = self.begin(resource, cx)?;
+        let entry = self.entries.get_mut(&key).expect("begun entry");
         let loaded = entry.item.as_ref().and_then(|item| item.use_image(window));
+        if loaded.is_some() {
+            release_load(entry, &mut self.loads);
+        }
         if entry.bytes == 0
             && let Some(Ok(image)) = &loaded
         {
@@ -392,8 +447,8 @@ fn decoded_bytes(image: &RenderImage) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{Tier, cover_budget, decoded_bytes};
-    use gpui_kit::RenderImage;
+    use super::{LruImageCache, Tier, cover_budget, decoded_bytes};
+    use gpui_kit::{RenderImage, Resource, TestAppContext};
     use image::{Frame, Rgba, RgbaImage};
 
     #[test]
@@ -409,6 +464,41 @@ mod tests {
         let (budget, entries) = Tier::Storyboards.limits();
         assert_eq!(entries, 2);
         assert!(budget <= 32 * 1024 * 1024);
+    }
+
+    #[gpui_kit::test]
+    fn caps_concurrent_loads(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = std::env::temp_dir().join(format!("rigili-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let paths = (0..12)
+            .map(|index| {
+                let path = dir.join(format!("{index}.png"));
+                RgbaImage::from_pixel(2, 2, Rgba([0, 0, 0, 255]))
+                    .save(&path)
+                    .expect("png");
+                path
+            })
+            .collect::<Vec<_>>();
+
+        let cache = cx.update(|cx| LruImageCache::with_limits(cx, 1024 * 1024, 64, 3));
+        for (index, path) in paths.iter().enumerate() {
+            let resource = Resource::Path(path.clone().into());
+            let started = cx.update(|cx| {
+                cache.update(cx, |cache, cx| cache.begin(&resource, cx).is_some())
+            });
+            assert_eq!(started, index < 3);
+        }
+
+        let (loads, entries) = cx.update(|cx| {
+            let cache = cache.read(cx);
+            (cache.loads, cache.entries.len())
+        });
+        assert_eq!((loads, entries), (3, 3));
+
+        drop(cache);
+        cx.run_until_parked();
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

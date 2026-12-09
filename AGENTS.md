@@ -81,7 +81,7 @@ just run-heap-profile                                     # dhat 堆剖析，退
 monitor 构建另有上述 30 秒日志。
 `heap-profile` 构建用 dhat 替换全局分配器，快捷键界面会标注 dhat，属正常；
 正常关闭窗口后堆剖析写入 `$XDG_DATA_HOME/rigili/dhat-heap.json`，不要用 `kill` 结束进程。
-monitor 日志每 30 秒还有一行 `mem-img:`，记录六个图片缓存 tier 的已解码字节和条目数。
+monitor 日志每 30 秒还有一行 `mem-img:`，记录七个图片缓存 tier 的已解码字节、条目数和在途加载数。
 
 性能分析（dev shell 内，`perf` 需要以子进程方式启动应用）：
 

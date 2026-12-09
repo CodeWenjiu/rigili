@@ -33,10 +33,11 @@ fn log_image_tiers(cx: &App) {
             line.push(' ');
         }
         line.push_str(&format!(
-            "{}={}KB/{}",
+            "{}={}KB/{}+{}",
             tier.name,
             tier.bytes / 1024,
-            tier.entries
+            tier.entries,
+            tier.loads
         ));
     }
     rigili_monitor::monitor!("mem-img", "{line}");
