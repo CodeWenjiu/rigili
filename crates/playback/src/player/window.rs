@@ -134,7 +134,7 @@ impl PlayerWindow {
             |this, _, event: &PlayerEvent, window, cx| match event {
                 PlayerEvent::SelectPage(cid) => this.select_page(*cid, cx),
                 PlayerEvent::RequestSubtitle(index) => this.request_subtitle(*index, cx),
-                PlayerEvent::Ended => this.schedule_playlist_advance(window, cx),
+                PlayerEvent::Ended => this.schedule_advance(window, cx),
             },
         );
         // Key bindings are looked up along the focused node's context stack, so
@@ -820,24 +820,26 @@ impl PlayerWindow {
         info.update(cx, |info, cx| info.remove_selected_playlist(cx));
     }
 
-    fn schedule_playlist_advance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn schedule_advance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tab_id = self.tab().id;
         let generation = self.tab().generation;
         let weak = cx.entity().downgrade();
         window.defer(cx, move |_, cx| {
-            let _ = weak.update(cx, |this, cx| this.advance_playlist(tab_id, generation, cx));
+            let _ = weak.update(cx, |this, cx| this.advance_after_end(tab_id, generation, cx));
         });
     }
 
-    fn advance_playlist(&mut self, tab_id: u64, generation: u64, cx: &mut Context<Self>) {
+    fn advance_after_end(&mut self, tab_id: u64, generation: u64, cx: &mut Context<Self>) {
         if !self.is_active(tab_id, generation) || self.tab().is_live {
             return;
         }
+        let next_page = self.player.read(cx).adjacent_page(1);
         let info = self.tab().info.clone();
-        let Some(request) = info.update(cx, |info, cx| info.next_video(cx)) else {
-            return;
-        };
-        self.start_active(request, cx);
+        match choose_advance(next_page, || info.update(cx, |info, cx| info.next_video(cx))) {
+            Some(Advance::Page(cid)) => self.select_page(cid, cx),
+            Some(Advance::Entry(request)) => self.start_active(request, cx),
+            None => {}
+        }
     }
 
     fn open_related_author(&mut self, cx: &mut Context<Self>) {
@@ -1593,6 +1595,21 @@ fn can_focus_panel(show_info: bool, is_live: bool, roomy: bool) -> bool {
     show_info && !is_live && roomy
 }
 
+enum Advance<T> {
+    Page(u64),
+    Entry(T),
+}
+
+fn choose_advance<T>(
+    next_page: Option<u64>,
+    next_entry: impl FnOnce() -> Option<T>,
+) -> Option<Advance<T>> {
+    if let Some(cid) = next_page {
+        return Some(Advance::Page(cid));
+    }
+    next_entry().map(Advance::Entry)
+}
+
 fn same_source(a: &PlaybackSource, b: &PlaybackSource) -> bool {
     match (a, b) {
         (PlaybackSource::Video { bvid: a, .. }, PlaybackSource::Video { bvid: b, .. }) => a == b,
@@ -1669,10 +1686,27 @@ mod tests {
     use rigili_player::{PlaybackPhase, PlayerStatus};
 
     use super::{
-        InfoTab, PlaybackSource, apply_preferred_quality, can_focus_panel, display_title,
-        keeps_background_audio, panel_visibility, same_source, stash_resume,
+        Advance, InfoTab, PlaybackSource, apply_preferred_quality, can_focus_panel, choose_advance,
+        display_title, keeps_background_audio, panel_visibility, same_source, stash_resume,
     };
     use crate::request::{Streams, VideoQuality};
+
+    #[test]
+    fn a_finished_page_advances_before_the_playlist() {
+        let mut asked = false;
+        let target = choose_advance(Some(2), || {
+            asked = true;
+            Some("next")
+        });
+        assert!(matches!(target, Some(Advance::Page(2))));
+        assert!(!asked, "the playlist must not advance while a page remains");
+
+        assert!(matches!(
+            choose_advance(None, || Some("next")),
+            Some(Advance::Entry("next"))
+        ));
+        assert!(choose_advance::<&str>(None, || None).is_none());
+    }
 
     #[test]
     fn panel_navigation_requires_the_open_panel() {
