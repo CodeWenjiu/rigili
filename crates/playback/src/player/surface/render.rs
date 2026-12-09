@@ -343,6 +343,10 @@ impl Render for PlayerView {
                             || this.bar_overlays.any_open()
                             || this.subtitle_drag.is_some()
                             || this
+                                .pin_bounds
+                                .get()
+                                .is_some_and(|bounds| bounds.contains(&event.down.position))
+                            || this
                                 .progress_bounds
                                 .is_some_and(|bounds| bounds.contains(&event.up.position))
                             || this

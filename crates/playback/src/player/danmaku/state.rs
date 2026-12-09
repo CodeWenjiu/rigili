@@ -150,6 +150,17 @@ impl DanmakuState {
         true
     }
 
+    pub(super) fn set_pinned_x(&mut self, id: u64, x: f32) {
+        if let Some(item) = self
+            .active
+            .iter_mut()
+            .find(|item| item.id == id && item.frozen.is_some())
+        {
+            item.position.0 = x;
+            self.dirty = true;
+        }
+    }
+
     pub(super) fn unpin(&mut self, time: f64) -> bool {
         let speed = self.settings.scroll_seconds;
         let width = self.area.map_or(0., |(width, _)| width);
@@ -721,6 +732,19 @@ mod tests {
         let item = &state.active[0];
         assert_eq!(item.start, 5.0);
         assert!((item.expires - item.start - lifetime).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_pin_adopts_the_rendered_position() {
+        let mut state = state_with_one_danmaku();
+        let (x, y) = state.active[0].position;
+        assert!(state.pin_at(x + 2., y + 2., 0.0, false));
+
+        state.set_pinned_x(7, 123.);
+        assert_eq!(state.pinned().expect("pinned").position.0, 123.);
+
+        state.set_pinned_x(999, 5.);
+        assert_eq!(state.pinned().expect("pinned").position.0, 123.);
     }
 
     #[test]

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::Icon;
 use gpui_kit::component::input::InputEvent;
@@ -194,7 +195,16 @@ impl DanmakuLayer {
     }
 
     fn pin_at(&mut self, x: f32, y: f32, time: f64, hold: bool) -> bool {
-        self.state.pin_at(x, y, time, hold)
+        let changed = self.state.pin_at(x, y, time, hold);
+        if changed {
+            let pinned = self.state.pinned().map(|pin| pin.id);
+            if let Some(id) = pinned
+                && let Some(x) = self.frame.borrow().rendered_x(id)
+            {
+                self.state.set_pinned_x(id, x);
+            }
+        }
+        changed
     }
 
     fn unpin(&mut self, time: f64) -> bool {
@@ -518,7 +528,10 @@ impl PlayerView {
     }
 
     pub(super) fn pinned_danmaku(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let pin = self.danmaku_layer.pinned()?;
+        let Some(pin) = self.danmaku_layer.pinned() else {
+            self.pin_bounds.set(None);
+            return None;
+        };
         let style = TextStyleRefinement {
             font_family: Some(pin.font_family.clone()),
             font_size: Some(px(pin.font_size).into()),
@@ -529,6 +542,7 @@ impl PlayerView {
         };
         let (left, top) = pin.position;
         let id = ElementId::NamedInteger("danmaku-pinned".into(), pin.id);
+        let bounds_cell = self.pin_bounds.clone();
         let mut row = div()
             .absolute()
             .left(px(left))
@@ -537,7 +551,7 @@ impl PlayerView {
             .items_center()
             .gap_1()
             .font_family(pin.font_family.clone())
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_prepaint(move |bounds, _, _| bounds_cell.set(Some(bounds)))
             .child(
                 div()
                     .cursor(CursorStyle::IBeam)

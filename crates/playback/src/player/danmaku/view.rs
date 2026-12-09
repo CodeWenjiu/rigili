@@ -26,6 +26,7 @@ pub(super) struct DanmakuFrame {
     opacity: f32,
     enabled: bool,
     shaped: HashMap<u64, ShapedDanmaku>,
+    rendered: HashMap<u64, f32>,
 }
 
 struct DanmakuItem {
@@ -106,6 +107,7 @@ impl DanmakuFrame {
             opacity: 1.,
             enabled: true,
             shaped: HashMap::new(),
+            rendered: HashMap::new(),
         }
     }
 
@@ -143,14 +145,20 @@ impl DanmakuFrame {
                 ));
         }
 
-        let active: HashSet<u64> = self.items.iter().map(|item| item.id).collect();
+        let active: HashSet<u64> = state.active().iter().map(|item| item.id).collect();
         self.shaped.retain(|id, _| active.contains(id));
+        self.rendered.retain(|id, _| active.contains(id));
     }
 
     pub(super) fn clear(&mut self) {
         self.items.clear();
         self.shaped.clear();
+        self.rendered.clear();
         self.clock.playing = false;
+    }
+
+    pub(super) fn rendered_x(&self, id: u64) -> Option<f32> {
+        self.rendered.get(&id).copied()
     }
 
     pub(super) fn jump_to(&mut self, time: f64) {
@@ -195,6 +203,7 @@ fn paint(
         scroll_seconds,
         opacity,
         shaped,
+        rendered,
         ..
     } = &mut *frame;
     let animating = clock.playing && items.iter().any(|item| item.scroll);
@@ -221,6 +230,7 @@ fn paint(
             } else {
                 (width - shaped.width) / 2.
             };
+            rendered.insert(item.id, x);
             if x > width || x + shaped.width < 0. {
                 continue;
             }
@@ -425,5 +435,10 @@ mod tests {
             window.render_frame(cx);
         })
         .expect("render danmaku");
+
+        assert!(
+            frame.borrow().rendered_x(1).is_some(),
+            "a painted danmaku must expose where it landed"
+        );
     }
 }
