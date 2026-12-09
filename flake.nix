@@ -23,7 +23,7 @@
           };
           lib = pkgs.lib;
 
-          version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
+          version = (fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
 
           rustToolchain = pkgs.rust-bin.stable.latest.default.override {
             extensions = [ "rust-src" ];
