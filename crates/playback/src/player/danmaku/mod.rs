@@ -532,10 +532,11 @@ impl PlayerView {
             self.pin_bounds.set(None);
             return None;
         };
+        let line_height = px(pin.font_size * 1.2);
         let style = TextStyleRefinement {
             font_family: Some(pin.font_family.clone()),
             font_size: Some(px(pin.font_size).into()),
-            line_height: Some(px(pin.font_size * 1.2).into()),
+            line_height: Some(line_height.into()),
             color: Some(rgb(pin.color).into()),
             white_space: Some(WhiteSpace::Nowrap),
             ..Default::default()
@@ -547,6 +548,7 @@ impl PlayerView {
             .absolute()
             .left(px(left))
             .top(px(top))
+            .h(line_height)
             .flex()
             .items_center()
             .gap_1()
