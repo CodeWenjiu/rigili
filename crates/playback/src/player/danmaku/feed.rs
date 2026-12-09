@@ -195,6 +195,7 @@ mod tests {
             mode: DanmakuMode::Scroll,
             font_size: 25,
             color: 0x00ff_ffff,
+            likes: 0,
             text: String::new(),
         };
         let mut segments = BTreeMap::new();

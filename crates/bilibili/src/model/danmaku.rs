@@ -1,4 +1,3 @@
-use serde::Deserialize;
 use thiserror::Error;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -32,22 +31,8 @@ pub struct Danmaku {
     pub mode: DanmakuMode,
     pub font_size: u8,
     pub color: u32,
-    pub text: String,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-pub struct DanmakuLike {
-    #[serde(default)]
     pub likes: u32,
-    #[serde(default, rename = "user_like", deserialize_with = "flag")]
-    pub liked: bool,
-}
-
-fn flag<'de, D>(deserializer: D) -> Result<bool, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(u8::deserialize(deserializer)? != 0)
+    pub text: String,
 }
 
 #[derive(Clone, Copy, Debug, Error)]
@@ -78,6 +63,8 @@ fn parse_elem(bytes: &[u8]) -> Result<Option<Danmaku>, DanmakuError> {
     let mut mode = 1;
     let mut font_size = 25;
     let mut color = 0x00ff_ffff;
+    let mut likes = 0;
+    let mut id_str = None;
     let mut text = String::new();
 
     while !reader.done() {
@@ -88,10 +75,16 @@ fn parse_elem(bytes: &[u8]) -> Result<Option<Danmaku>, DanmakuError> {
             (3, 0) => mode = reader.varint()? as u8,
             (4, 0) => font_size = reader.varint()?.clamp(1, u8::MAX as u64) as u8,
             (5, 0) => color = (reader.varint()? & 0x00ff_ffff) as u32,
+            (15, 0) => likes = reader.varint()?.min(u64::from(u32::MAX)) as u32,
             (7, 2) => {
                 text = std::str::from_utf8(reader.length_delimited()?)
                     .map_err(|_| DanmakuError)?
                     .replace(['\n', '\r'], " ");
+            }
+            (12, 2) => {
+                id_str = std::str::from_utf8(reader.length_delimited()?)
+                    .ok()
+                    .and_then(|value| value.parse().ok());
             }
             _ => reader.skip(wire)?,
         }
@@ -105,11 +98,12 @@ fn parse_elem(bytes: &[u8]) -> Result<Option<Danmaku>, DanmakuError> {
     }
 
     Ok(Some(Danmaku {
-        id,
+        id: if id == 0 { id_str.unwrap_or(0) } else { id },
         time: progress as f64 / 1000.0,
         mode: DanmakuMode::from(mode),
         font_size,
         color,
+        likes,
         text,
     }))
 }
@@ -184,7 +178,7 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Danmaku, DanmakuLike, DanmakuMode, parse_segment};
+    use super::{Danmaku, DanmakuMode, parse_segment};
 
     fn varint(mut value: u64, out: &mut Vec<u8>) {
         loop {
@@ -238,6 +232,7 @@ mod tests {
                     mode: DanmakuMode::Scroll,
                     font_size: 25,
                     color: 0xff0000,
+                    likes: 0,
                     text: "前方高能".into(),
                 },
                 Danmaku {
@@ -246,6 +241,7 @@ mod tests {
                     mode: DanmakuMode::Top,
                     font_size: 36,
                     color: 0xffffff,
+                    likes: 0,
                     text: "顶部弹幕".into(),
                 },
             ]
@@ -283,6 +279,14 @@ mod tests {
 
         assert!(!items.is_empty());
         assert!(items.iter().any(|item| item.id != 0));
+        assert!(
+            items.iter().all(|item| item.id != 0),
+            "video danmaku must carry a dmid"
+        );
+        assert!(
+            items.iter().any(|item| item.likes > 0),
+            "the segment fixture should carry like counts"
+        );
         for item in &items {
             assert!(!item.text.is_empty());
             assert!(
@@ -307,15 +311,25 @@ mod tests {
     }
 
     #[test]
-    fn deserializes_danmaku_like_stats() {
-        let like: DanmakuLike =
-            serde_json::from_str(r#"{"id_str":"1","likes":12,"user_like":1}"#).expect("like");
-        assert_eq!(like.likes, 12);
-        assert!(like.liked);
+    fn falls_back_to_the_id_string_when_the_number_is_missing() {
+        let mut bytes = elem(0, 1_500, 1, 25, 0xffffff, "hi");
+        field_bytes(12, b"9999", &mut bytes);
+        let mut segment = Vec::new();
+        field_bytes(1, &bytes, &mut segment);
 
-        let like: DanmakuLike = serde_json::from_str(r#"{"likes":3}"#).expect("like");
-        assert_eq!(like.likes, 3);
-        assert!(!like.liked);
+        let items = parse_segment(&segment).expect("segment");
+        assert_eq!(items[0].id, 9999);
+    }
+
+    #[test]
+    fn parses_the_segment_like_count() {
+        let mut bytes = elem(42, 1_500, 1, 25, 0xffffff, "hi");
+        field_varint(15, 1234, &mut bytes);
+        let mut segment = Vec::new();
+        field_bytes(1, &bytes, &mut segment);
+
+        let items = parse_segment(&segment).expect("segment");
+        assert_eq!(items[0].likes, 1234);
     }
 
     #[test]

@@ -40,6 +40,8 @@ pub(super) struct ActiveDanmaku {
     pub(super) text: SharedString,
     pub(super) font_size: f32,
     pub(super) color: u32,
+    pub(super) likes: u32,
+    pub(super) liked: bool,
     pub(super) position: (f32, f32),
     pub(super) width: f32,
     pub(super) start: f64,
@@ -55,6 +57,8 @@ pub(super) struct Pinned<'a> {
     pub(super) text: &'a str,
     pub(super) font_family: &'a SharedString,
     pub(super) color: u32,
+    pub(super) likes: u32,
+    pub(super) liked: bool,
     pub(super) font_size: f32,
     pub(super) position: (f32, f32),
     pub(super) width: f32,
@@ -117,6 +121,8 @@ impl DanmakuState {
             text: item.text.as_str(),
             font_family: &self.font_family,
             color: item.color,
+            likes: item.likes,
+            liked: item.liked,
             font_size: item.font_size,
             position: item.position,
             width: item.width,
@@ -150,13 +156,22 @@ impl DanmakuState {
         true
     }
 
-    pub(super) fn set_pinned_x(&mut self, id: u64, x: f32) {
+    pub(super) fn set_pinned_geometry(&mut self, id: u64, x: f32, width: f32) {
         if let Some(item) = self
             .active
             .iter_mut()
             .find(|item| item.id == id && item.frozen.is_some())
         {
             item.position.0 = x;
+            item.width = width;
+            self.dirty = true;
+        }
+    }
+
+    pub(super) fn set_liked(&mut self, id: u64, liked: bool, likes: u32) {
+        if let Some(item) = self.active.iter_mut().find(|item| item.id == id) {
+            item.liked = liked;
+            item.likes = likes;
             self.dirty = true;
         }
     }
@@ -394,6 +409,8 @@ impl DanmakuState {
             text: item.text.replace(['\n', '\r'], " ").into(),
             font_size,
             color: item.color,
+            likes: item.likes,
+            liked: false,
             position: (x, y),
             width: text_width,
             start: item.time,
@@ -556,6 +573,7 @@ mod tests {
             mode: DanmakuMode::Scroll,
             font_size: 25,
             color: 0x00ff_ffff,
+            likes: 0,
             text: "hello".into(),
         };
         let mut state = DanmakuState {
@@ -583,6 +601,7 @@ mod tests {
             mode: DanmakuMode::Scroll,
             font_size: 25,
             color: 0x00ff_ffff,
+            likes: 0,
             text: "hello".into(),
         };
         let mut state = DanmakuState {
@@ -632,6 +651,7 @@ mod tests {
             mode: DanmakuMode::Scroll,
             font_size: 25,
             color: 0x00ff_ffff,
+            likes: 0,
             text: String::new(),
         };
         let mut state = DanmakuState {
@@ -682,6 +702,7 @@ mod tests {
             mode: DanmakuMode::Scroll,
             font_size: 25,
             color: 0x00ff_0000,
+            likes: 9,
             text: "hello".into(),
         };
         let mut active = Vec::new();
@@ -697,6 +718,7 @@ mod tests {
             mode: DanmakuMode::Scroll,
             font_size: 25,
             color: 0x00ff_ffff,
+            likes: 0,
             text: "world".into(),
         }
     }
@@ -711,6 +733,7 @@ mod tests {
         let pinned = state.pinned().expect("pinned");
         assert_eq!(pinned.id, 7);
         assert_eq!(pinned.text, "hello");
+        assert_eq!(pinned.likes, 9);
         assert_eq!(state.lanes[state.active[0].lane], f64::INFINITY);
     }
 
@@ -735,16 +758,32 @@ mod tests {
     }
 
     #[test]
-    fn a_pin_adopts_the_rendered_position() {
+    fn a_pin_adopts_the_rendered_geometry() {
         let mut state = state_with_one_danmaku();
         let (x, y) = state.active[0].position;
         assert!(state.pin_at(x + 2., y + 2., 0.0, false));
 
-        state.set_pinned_x(7, 123.);
-        assert_eq!(state.pinned().expect("pinned").position.0, 123.);
+        state.set_pinned_geometry(7, 123., 42.);
+        let pinned = state.pinned().expect("pinned");
+        assert_eq!(pinned.position.0, 123.);
+        assert_eq!(pinned.width, 42.);
 
-        state.set_pinned_x(999, 5.);
-        assert_eq!(state.pinned().expect("pinned").position.0, 123.);
+        state.set_pinned_geometry(999, 5., 6.);
+        let pinned = state.pinned().expect("pinned");
+        assert_eq!(pinned.position.0, 123.);
+        assert_eq!(pinned.width, 42.);
+    }
+
+    #[test]
+    fn a_successful_like_updates_the_pinned_state() {
+        let mut state = state_with_one_danmaku();
+        let (x, y) = state.active[0].position;
+        assert!(state.pin_at(x + 2., y + 2., 0.0, false));
+
+        state.set_liked(7, true, 10);
+        let pinned = state.pinned().expect("pinned");
+        assert!(pinned.liked);
+        assert_eq!(pinned.likes, 10);
     }
 
     #[test]

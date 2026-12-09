@@ -124,7 +124,7 @@ impl PlayerView {
         self.danmaku_demand.set_position(self.playback_time());
 
         changed |= self.pump_danmaku();
-        self.sync_danmaku_like(window, cx);
+        self.sync_danmaku_like(cx);
 
         let cue = self.active_subtitle_index();
         if cue != self.subtitle_cue {

@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tokio::sync::Notify;
 
@@ -31,12 +31,28 @@ use self::state::DanmakuState;
 use self::view::DanmakuFrame;
 
 const DANMAKU_MAX_LEN: usize = 100;
+const THUMBS_UP_FILLED: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/><path d="M7 10v12"/></svg>"#;
 // The like affordance trails the text, so a danmaku close to the right edge
 // would hang it outside the video.
 const DANMAKU_LIKE_SPACE: f32 = 88.;
-// A pointer sweeping across the video crosses many danmaku; only a pause long
-// enough to read one deserves a stats request.
-const DANMAKU_LIKE_DELAY: Duration = Duration::from_millis(300);
+const DANMAKU_LIKE_GAP: f32 = 6.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LikeSide {
+    After,
+    Before,
+    RightEdge,
+}
+
+fn like_side(left: f32, width: f32, video_width: f32) -> LikeSide {
+    if left + width + DANMAKU_LIKE_SPACE <= video_width {
+        LikeSide::After
+    } else if left >= DANMAKU_LIKE_SPACE + DANMAKU_LIKE_GAP {
+        LikeSide::Before
+    } else {
+        LikeSide::RightEdge
+    }
+}
 
 pub(crate) struct DanmakuDemand {
     enabled: AtomicBool,
@@ -199,9 +215,9 @@ impl DanmakuLayer {
         if changed {
             let pinned = self.state.pinned().map(|pin| pin.id);
             if let Some(id) = pinned
-                && let Some(x) = self.frame.borrow().rendered_x(id)
+                && let Some((x, width)) = self.frame.borrow().rendered_geometry(id)
             {
-                self.state.set_pinned_x(id, x);
+                self.state.set_pinned_geometry(id, x, width);
             }
         }
         changed
@@ -209,6 +225,10 @@ impl DanmakuLayer {
 
     fn unpin(&mut self, time: f64) -> bool {
         self.state.unpin(time)
+    }
+
+    fn set_liked(&mut self, id: u64, liked: bool, likes: u32) {
+        self.state.set_liked(id, liked, likes);
     }
 
     fn pinned(&self) -> Option<state::Pinned<'_>> {
@@ -262,7 +282,6 @@ impl PlayerView {
         if !settings.enabled {
             self.danmaku_layer.unpin(time);
             self.danmaku_pin = None;
-            self.danmaku_like_generation = self.danmaku_like_generation.wrapping_add(1);
         }
         self.danmaku_layer.set_settings(settings, time);
         crate::settings::update(cx, |persisted| persisted.danmaku = settings);
@@ -402,6 +421,7 @@ impl PlayerView {
         let x = f32::from(position.x - bounds.left());
         let y = f32::from(position.y - bounds.top());
         if self.danmaku_layer.pin_at(x, y, self.playback_time(), held) {
+            self.sync_danmaku_like(cx);
             self.pump_danmaku();
             cx.notify();
         }
@@ -409,78 +429,50 @@ impl PlayerView {
 
     pub(super) fn leave_danmaku(&mut self, cx: &mut Context<Self>) {
         if self.danmaku_layer.unpin(self.playback_time()) {
+            self.sync_danmaku_like(cx);
             self.pump_danmaku();
             cx.notify();
         }
     }
 
-    fn danmaku_like_fits(&self, pin: &state::Pinned<'_>) -> bool {
-        self.video_bounds.get().is_some_and(|bounds| {
-            pin.position.0 + pin.width + DANMAKU_LIKE_SPACE <= f32::from(bounds.size.width)
-        })
-    }
-
     /// Keeps the like state in step with whatever the pointer is hovering.
-    pub(super) fn sync_danmaku_like(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn sync_danmaku_like(&mut self, cx: &mut Context<Self>) {
         let pin = self.danmaku_layer.pinned();
         let pinned = pin
             .as_ref()
-            .filter(|pin| pin.id != 0 && self.danmaku_like_fits(pin))
-            .map(|pin| pin.id);
-        if pinned == self.danmaku_pin.as_ref().map(|pin| pin.dmid) {
+            .filter(|pin| pin.id != 0)
+            .map(|pin| (pin.id, pin.likes, pin.liked));
+        if pinned.map(|(dmid, _, _)| dmid) == self.danmaku_pin.as_ref().map(|pin| pin.dmid) {
             return;
         }
-        self.danmaku_pin = pinned.map(|dmid| DanmakuPin {
+        self.danmaku_pin = pinned.map(|(dmid, likes, liked)| DanmakuPin {
             dmid,
-            likes: None,
-            liked: false,
+            likes: Some(likes),
+            liked,
             pending: false,
         });
         cx.notify();
-
-        let (Some(dmid), Some(source)) = (pinned, self.danmaku_source.clone()) else {
-            return;
-        };
-        let cid = source.cid;
-        let generation = self.danmaku_like_generation.wrapping_add(1);
-        self.danmaku_like_generation = generation;
-        let task = cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(DANMAKU_LIKE_DELAY).await;
-            let _ = this.update_in(cx, |this, _, cx| {
-                if this.danmaku_like_generation != generation {
-                    return;
-                }
-                let client = source.client.clone();
-                spawn_api(
-                    cx,
-                    async move { client.danmaku_like_stats(cid, dmid).await },
-                    move |this, result, cx| {
-                        if this.danmaku_like_generation != generation {
-                            return;
-                        }
-                        let Ok(Some(stats)) = result else {
-                            return;
-                        };
-                        let Some(pin) = this.danmaku_pin.as_mut() else {
-                            return;
-                        };
-                        if pin.dmid != dmid {
-                            return;
-                        }
-                        pin.likes = Some(stats.likes);
-                        pin.liked = stats.liked;
-                        cx.notify();
-                    },
-                );
-            });
-        });
-        task.detach();
     }
 
     pub(super) fn like_danmaku(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(source) = self.danmaku_source.clone() else {
             return;
         };
+        if self.danmaku_pin.is_none() {
+            let fallback = self
+                .danmaku_layer
+                .pinned()
+                .filter(|pin| pin.id != 0)
+                .map(|pin| (pin.id, pin.likes, pin.liked));
+            if let Some((dmid, likes, liked)) = fallback {
+                self.danmaku_pin = Some(DanmakuPin {
+                    dmid,
+                    likes: Some(likes),
+                    liked,
+                    pending: false,
+                });
+            }
+        }
         let Some(pin) = self.danmaku_pin.as_mut() else {
             return;
         };
@@ -489,19 +481,8 @@ impl PlayerView {
         }
         let dmid = pin.dmid;
         let liked = !pin.liked;
-        let previous = pin.likes;
-        pin.liked = liked;
-        pin.likes = pin.likes.map(|likes| {
-            if liked {
-                likes.saturating_add(1)
-            } else {
-                likes.saturating_sub(1)
-            }
-        });
+        let likes = pin.likes.unwrap_or_default();
         pin.pending = true;
-        // A like answers the same question as the stats request, so drop any
-        // response that was already in flight.
-        self.danmaku_like_generation = self.danmaku_like_generation.wrapping_add(1);
         cx.notify();
 
         let cid = source.cid;
@@ -510,17 +491,30 @@ impl PlayerView {
             cx,
             async move { source.client.danmaku_thumbup(cid, dmid, liked).await },
             move |this, result, cx| {
-                let Some(pin) = this.danmaku_pin.as_mut().filter(|pin| pin.dmid == dmid) else {
-                    return;
-                };
-                pin.pending = false;
-                if let Err(error) = result {
-                    pin.liked = !liked;
-                    pin.likes = previous;
-                    let message = api_task_error_message(error, cx);
-                    let _ = window_handle.update(cx, |_, window, cx| {
-                        toast::push(window, cx, Notification::error(message));
-                    });
+                if let Some(pin) = this.danmaku_pin.as_mut().filter(|pin| pin.dmid == dmid) {
+                    pin.pending = false;
+                }
+                match result {
+                    Ok(()) => {
+                        let likes = if liked {
+                            likes.saturating_add(1)
+                        } else {
+                            likes.saturating_sub(1)
+                        };
+                        this.danmaku_layer.set_liked(dmid, liked, likes);
+                        if let Some(pin) =
+                            this.danmaku_pin.as_mut().filter(|pin| pin.dmid == dmid)
+                        {
+                            pin.liked = liked;
+                            pin.likes = Some(likes);
+                        }
+                    }
+                    Err(error) => {
+                        let message = api_task_error_message(error, cx);
+                        let _ = window_handle.update(cx, |_, window, cx| {
+                            toast::push(window, cx, Notification::error(message));
+                        });
+                    }
                 }
                 cx.notify();
             },
@@ -530,6 +524,7 @@ impl PlayerView {
     pub(super) fn pinned_danmaku(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let Some(pin) = self.danmaku_layer.pinned() else {
             self.pin_bounds.set(None);
+            self.like_bounds.set(None);
             return None;
         };
         let line_height = px(pin.font_size * 1.2);
@@ -543,64 +538,89 @@ impl PlayerView {
         };
         let (left, top) = pin.position;
         let id = ElementId::NamedInteger("danmaku-pinned".into(), pin.id);
-        let bounds_cell = self.pin_bounds.clone();
-        let mut row = div()
+        let text_bounds = self.pin_bounds.clone();
+        let text = div()
             .absolute()
             .left(px(left))
             .top(px(top))
             .h(line_height)
             .flex()
             .items_center()
-            .gap_1()
             .font_family(pin.font_family.clone())
-            .on_prepaint(move |bounds, _, _| bounds_cell.set(Some(bounds)))
+            .on_prepaint(move |bounds, _, _| text_bounds.set(Some(bounds)))
             .child(
                 div()
                     .cursor(CursorStyle::IBeam)
+                    .flex_shrink_0()
                     .child(SelectableText::new(id, pin.text.to_owned()).text_style(style)),
             );
+        let mut overlay = div().absolute().inset_0().overflow_hidden().child(text);
 
-        if let Some(like) = self.danmaku_pin.as_ref().filter(|like| like.dmid == pin.id) {
-            let color = if like.liked {
+        if pin.id != 0 {
+            let like_state = self.danmaku_pin.as_ref().filter(|like| like.dmid == pin.id);
+            let liked = like_state.map_or(pin.liked, |like| like.liked);
+            let likes = like_state
+                .and_then(|like| like.likes)
+                .unwrap_or(pin.likes);
+            let color = if liked {
                 cx.theme().accent
             } else {
                 OVERLAY_FOREGROUND
             };
-            row = row.child(
-                div()
-                    .id("danmaku-like")
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_1()
-                    .line_height(relative(1.))
-                    .cursor_pointer()
-                    .text_xs()
-                    .text_color(color)
-                    .on_click(cx.listener(|this, _, window, cx| this.like_danmaku(window, cx)))
-                    .child(
-                        Icon::new(IconName::ThumbsUp)
-                            .size(px(16.))
-                            .text_color(color),
-                    )
-                    .when_some(like.likes, |this, likes| this.child(likes.to_string())),
-            );
+            let icon = if liked {
+                Icon::default().data(THUMBS_UP_FILLED)
+            } else {
+                Icon::new(IconName::ThumbsUp)
+            };
+            let video_width = self
+                .video_bounds
+                .get()
+                .map_or(f32::MAX, |bounds| f32::from(bounds.size.width));
+            let gap = px(DANMAKU_LIKE_GAP);
+            let like_bounds = self.like_bounds.clone();
+            let mut like_row = div()
+                .id("danmaku-like")
+                .absolute()
+                .top(px(top))
+                .h(line_height)
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_1()
+                .px_1()
+                .line_height(relative(1.))
+                .cursor_pointer()
+                .text_xs()
+                .text_color(color)
+                .on_prepaint(move |bounds, _, _| like_bounds.set(Some(bounds)))
+                .on_click(cx.listener(|this, _, window, cx| this.like_danmaku(window, cx)))
+                .child(icon.size(px(16.)).text_color(color))
+                .child(likes.to_string());
+
+            like_row = match like_side(left, pin.width, video_width) {
+                LikeSide::After => like_row.left(px(left + pin.width) + gap),
+                LikeSide::Before => like_row.right(px(video_width - left) + gap),
+                LikeSide::RightEdge => like_row.right_0(),
+            };
+            overlay = overlay.child(like_row);
+        } else {
+            self.like_bounds.set(None);
         }
 
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .overflow_hidden()
-                .child(row)
-                .into_any_element(),
-        )
+        Some(overlay.into_any_element())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DanmakuDemand, DanmakuLayer};
+    use super::{DanmakuDemand, DanmakuLayer, LikeSide, like_side};
+
+    #[test]
+    fn places_the_like_control_on_the_side_with_room() {
+        assert_eq!(like_side(100., 200., 800.), LikeSide::After);
+        assert_eq!(like_side(600., 100., 700.), LikeSide::Before);
+        assert_eq!(like_side(50., 600., 700.), LikeSide::RightEdge);
+    }
 
     #[test]
     fn loads_only_while_playing_and_enabled() {
@@ -633,6 +653,7 @@ mod tests {
             mode: DanmakuMode::Scroll,
             font_size: 25,
             color: 0x00ff_ffff,
+            likes: 0,
             text: "hello".into(),
         }]));
         assert!(layer.update(0.0, 640., 360.));
@@ -668,6 +689,7 @@ mod tests {
             mode: DanmakuMode::Scroll,
             font_size: 25,
             color: 0x00ff_ffff,
+            likes: 0,
             text: "hello".into(),
         }]));
         let settings = DanmakuSettings {

@@ -23,7 +23,7 @@ pub(super) struct DanmakuFrame {
     opacity: f32,
     enabled: bool,
     shaped: HashMap<u64, ShapedDanmaku>,
-    rendered: HashMap<u64, f32>,
+    rendered: HashMap<u64, (f32, f32)>,
 }
 
 struct DanmakuItem {
@@ -153,7 +153,7 @@ impl DanmakuFrame {
         self.clock.playing = false;
     }
 
-    pub(super) fn rendered_x(&self, id: u64) -> Option<f32> {
+    pub(super) fn rendered_geometry(&self, id: u64) -> Option<(f32, f32)> {
         self.rendered.get(&id).copied()
     }
 
@@ -226,7 +226,7 @@ fn paint(
             } else {
                 (width - shaped.width) / 2.
             };
-            rendered.insert(item.id, x);
+            rendered.insert(item.id, (x, shaped.width));
             if x > width || x + shaped.width < 0. {
                 continue;
             }
@@ -384,6 +384,7 @@ mod tests {
             mode: DanmakuMode::Scroll,
             font_size: 25,
             color: 0x00ff_ffff,
+            likes: 0,
             text: "hello\nworld".into(),
         }]));
         state.update(0.5, 640., 360.);
@@ -415,7 +416,7 @@ mod tests {
         .expect("render danmaku");
 
         assert!(
-            frame.borrow().rendered_x(1).is_some(),
+            frame.borrow().rendered_geometry(1).is_some(),
             "a painted danmaku must expose where it landed"
         );
     }

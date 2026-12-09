@@ -1,11 +1,8 @@
-use std::collections::BTreeMap;
-
-use crate::{ApiError, Client, Danmaku, DanmakuLike, parse_segment};
+use crate::{ApiError, Client, Danmaku, parse_segment};
 
 const SEGMENT_URL: &str = "https://api.bilibili.com/x/v2/dm/web/seg.so";
 const POST_URL: &str = "https://api.bilibili.com/x/v2/dm/post";
 const THUMBUP_URL: &str = "https://api.bilibili.com/x/v2/dm/thumbup/add";
-const THUMBUP_STATS_URL: &str = "https://api.bilibili.com/x/v2/dm/thumbup/stats";
 const WHITE: u32 = 0x00ff_ffff;
 
 impl Client {
@@ -36,20 +33,6 @@ impl Client {
         let csrf = self.csrf()?;
         self.post_form_ack(THUMBUP_URL, &thumbup_form(cid, dmid, like, &csrf))
             .await
-    }
-
-    pub async fn danmaku_like_stats(
-        &self,
-        cid: u64,
-        dmid: u64,
-    ) -> Result<Option<DanmakuLike>, ApiError> {
-        let stats: BTreeMap<String, DanmakuLike> = self
-            .get_json_or_default(
-                THUMBUP_STATS_URL,
-                &[("oid", cid.to_string()), ("ids", dmid.to_string())],
-            )
-            .await?;
-        Ok(stats.get(&dmid.to_string()).copied())
     }
 }
 
