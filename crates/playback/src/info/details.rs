@@ -31,41 +31,6 @@ const RING_STROKE: Pixels = px(2.);
 const RING_STEP: f32 = 2.5;
 const TITLE_LINES: usize = 2;
 
-fn title_needs_expansion(title: &str, window: &Window, cx: &App) -> bool {
-    if title.is_empty() {
-        return false;
-    }
-    let rem = window.rem_size();
-    let run = TextRun {
-        len: title.len(),
-        font: Font {
-            family: cx.theme().font_family.clone(),
-            weight: FontWeight::MEDIUM,
-            ..Default::default()
-        },
-        color: cx.theme().foreground,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    window
-        .text_system()
-        .shape_text(
-            title.to_owned().into(),
-            rem,
-            &[run],
-            Some(INFO_WIDTH - rem * 2.0),
-            None,
-        )
-        .is_ok_and(|lines| {
-            lines
-                .iter()
-                .map(|line| line.wrap_boundaries().len() + 1)
-                .sum::<usize>()
-                > TITLE_LINES
-        })
-}
-
 fn folded_title(title: &str, window: &Window, cx: &App) -> SharedString {
     if title.is_empty() {
         return SharedString::default();
@@ -429,49 +394,43 @@ impl InfoPanel {
         });
 
         let has_description = !details.description.is_empty();
-        let expandable =
-            has_description || title_needs_expansion(&details.title, window, cx);
-        let expanded = expandable && self.description_expanded;
-        let expanded_description = (expanded && has_description).then(|| {
-            v_flex()
+        let expanded = self.description_expanded;
+        let expanded_bvid = expanded.then(|| {
+            h_flex()
+                .items_center()
                 .gap_2()
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(
-                            div()
-                                .cursor(CursorStyle::IBeam)
-                                .child(SelectableText::with_handle(
-                                    ("info-bvid", aid),
-                                    self.selections.bvid.clone(),
-                                    details.bvid.clone(),
-                                )),
-                        )
-                        .when(details.no_reprint, |this| {
-                            this.child(Icon::new(IconName::Ban).size(px(12.)).text_color(danger))
-                                .child(div().cursor(CursorStyle::IBeam).child(
-                                    SelectableText::with_handle(
-                                        ("info-no-reprint", aid),
-                                        self.selections.no_reprint.clone(),
-                                        "未经作者授权，禁止转载",
-                                    ),
-                                ))
-                        }),
-                )
+                .text_xs()
+                .text_color(muted)
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(muted)
                         .cursor(CursorStyle::IBeam)
                         .child(SelectableText::with_handle(
-                            ("info-description", aid),
-                            self.selections.description.clone(),
-                            details.description.clone(),
+                            ("info-bvid", aid),
+                            self.selections.bvid.clone(),
+                            details.bvid.clone(),
                         )),
                 )
+                .when(details.no_reprint, |this| {
+                    this.child(Icon::new(IconName::Ban).size(px(12.)).text_color(danger))
+                        .child(div().cursor(CursorStyle::IBeam).child(
+                            SelectableText::with_handle(
+                                ("info-no-reprint", aid),
+                                self.selections.no_reprint.clone(),
+                                "未经作者授权，禁止转载",
+                            ),
+                        ))
+                })
+        });
+        let expanded_description = (expanded && has_description).then(|| {
+            div()
+                .text_sm()
+                .text_color(muted)
+                .cursor(CursorStyle::IBeam)
+                .child(SelectableText::with_handle(
+                    ("info-description", aid),
+                    self.selections.description.clone(),
+                    details.description.clone(),
+                ))
         });
 
         let pages = (details.pages.len() > 1).then(|| self.render_pages(details, cx));
@@ -644,33 +603,41 @@ impl InfoPanel {
                                     ),
                             )
                             .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_4()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(plain_stat(IconName::Play, details.views.clone()))
-                                    .child(plain_stat(
-                                        IconName::MessageCircle,
-                                        details.danmaku.clone(),
-                                    ))
-                                    .child(plain_stat(IconName::Calendar, details.pubdate.clone()))
-                                    .when(expandable, |this| {
-                                        this.child(rigili_core::expand::toggle(
-                                            "toggle-description",
-                                            self.description_expanded,
-                                            {
-                                                let weak = weak.clone();
-                                                move |_, cx| {
-                                                    let _ = weak.update(cx, |this, cx| {
-                                                        this.toggle_description(cx);
-                                                    });
-                                                }
-                                            },
-                                        ))
-                                    }),
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_4()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(plain_stat(IconName::Play, details.views.clone()))
+                                            .child(plain_stat(
+                                                IconName::MessageCircle,
+                                                details.danmaku.clone(),
+                                            ))
+                                            .child(plain_stat(
+                                                IconName::Calendar,
+                                                details.pubdate.clone(),
+                                            ))
+                                            .child(rigili_core::expand::toggle(
+                                                "toggle-description",
+                                                self.description_expanded,
+                                                {
+                                                    let weak = weak.clone();
+                                                    move |_, cx| {
+                                                        let _ = weak.update(cx, |this, cx| {
+                                                            this.toggle_description(cx);
+                                                        });
+                                                    }
+                                                },
+                                            )),
+                                    )
+                                    .when_some(expanded_bvid, |this, bvid| this.child(bvid)),
                             )
-                            .when_some(expanded_description, |this, expanded| this.child(expanded))
+                            .when_some(expanded_description, |this, description| {
+                                this.child(description)
+                            })
                             .when_some(self.refresh_error.clone(), |this, error| {
                                 this.child(div().text_xs().text_color(danger).child(error))
                             })
@@ -1297,7 +1264,7 @@ pub(crate) fn short_label(page: &VideoPage) -> String {
 mod tests {
     use super::{
         LIKE_TAP, LikeClick, LikePress, SelectableText, TRIPLE_HOLD, like_click, ring_polygon,
-        short_label, title_needs_expansion, triple_pop_scale,
+        short_label, triple_pop_scale,
     };
     use crate::info::InfoSelections;
     use gpui_kit::base::{TextSelection, TextSelectionHandle};
@@ -1573,43 +1540,6 @@ mod tests {
             })
             .expect("inside drag");
         assert!(!selected.is_empty());
-    }
-
-    #[gpui_kit::test]
-    fn long_titles_need_expansion(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        cx.update(|cx| {
-            let font = std::borrow::Cow::Borrowed(rigili_core::fonts::bytes());
-            cx.text_system().add_fonts(vec![font]).expect("load ui font");
-            gpui_kit::component::theme::Theme::update(cx, |theme| {
-                theme.font_family = "LXGW Neo XiHei".into();
-            });
-        });
-        let (window, _) = cx
-            .update(|cx| {
-                gpui_kit::open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                            Default::default(),
-                            size(px(400.), px(200.)),
-                        ))),
-                        ..Default::default()
-                    },
-                    cx,
-                    |window, cx| {
-                        let selection = TextSelectionHandle::new("", cx);
-                        selection.refresh_window_on_change(window, cx).detach();
-                        cx.new(|_| Fixture { selection })
-                    },
-                )
-            })
-            .expect("open measurement window");
-
-        cx.update_window(window, |_, window, cx| {
-            assert!(!title_needs_expansion("短标题", window, cx));
-            assert!(title_needs_expansion(&"长标题".repeat(80), window, cx));
-        })
-        .expect("measure titles");
     }
 
     #[test]
