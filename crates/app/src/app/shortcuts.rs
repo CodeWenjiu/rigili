@@ -198,21 +198,13 @@ fn shows_in_help(command: &Command) -> bool {
 
 pub(crate) fn open_help(window: &mut Window, cx: &mut App) {
     let shortcuts = rows(cx);
-    rigili_core::open_shortcut_help(window, cx, "主界面快捷键", shortcuts, memory_details());
-}
-
-fn memory_details() -> Option<String> {
-    let snapshot = rigili_monitor::snapshot();
-    if snapshot.rss_mb == 0 {
-        return None;
-    }
-    let details = format!(
-        "RSS {} MB · 峰值 {} MB",
-        snapshot.rss_mb, snapshot.rss_peak_mb
+    rigili_core::open_shortcut_help(
+        window,
+        cx,
+        "主界面快捷键",
+        shortcuts,
+        rigili_monitor::memory_details(),
     );
-    #[cfg(feature = "heap-profile")]
-    let details = format!("{details} · dhat");
-    Some(details)
 }
 
 fn binding_predicate(context: &str) -> KeyBindingContextPredicate {

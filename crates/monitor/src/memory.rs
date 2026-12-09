@@ -37,9 +37,28 @@ pub fn snapshot() -> MemorySnapshot {
     }
 }
 
+pub fn memory_details() -> Option<String> {
+    format_details(snapshot())
+}
+
+fn format_details(snapshot: MemorySnapshot) -> Option<String> {
+    if snapshot.rss_mb == 0 {
+        return None;
+    }
+    let details = format!(
+        "RSS {} MB · 峰值 {} MB",
+        snapshot.rss_mb, snapshot.rss_peak_mb
+    );
+    if cfg!(feature = "heap-profile") {
+        Some(format!("{details} · dhat"))
+    } else {
+        Some(details)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{MemorySnapshot, record, snapshot};
+    use super::{MemorySnapshot, format_details, record, snapshot};
 
     #[test]
     fn records_the_latest_snapshot() {
@@ -53,5 +72,25 @@ mod tests {
         };
         record(expected);
         assert_eq!(snapshot(), expected);
+    }
+
+    #[test]
+    fn empty_samples_have_no_details() {
+        assert_eq!(format_details(MemorySnapshot::default()), None);
+    }
+
+    #[test]
+    fn formats_rss_and_its_peak() {
+        let details = format_details(MemorySnapshot {
+            rss_mb: 128,
+            rss_peak_mb: 160,
+            ..Default::default()
+        });
+        let expected = if cfg!(feature = "heap-profile") {
+            "RSS 128 MB · 峰值 160 MB · dhat"
+        } else {
+            "RSS 128 MB · 峰值 160 MB"
+        };
+        assert_eq!(details.as_deref(), Some(expected));
     }
 }

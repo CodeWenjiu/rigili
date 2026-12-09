@@ -323,7 +323,13 @@ impl Render for PlayerWindow {
             .on_action(
                 cx.listener(|_, _: &rigili_core::ShowShortcuts, window, cx| {
                     let rows = crate::shortcuts::rows(cx);
-                    rigili_core::open_shortcut_help(window, cx, "播放器快捷键", rows, None);
+                    rigili_core::open_shortcut_help(
+                        window,
+                        cx,
+                        "播放器快捷键",
+                        rows,
+                        rigili_monitor::memory_details(),
+                    );
                 }),
             )
             .when(!fullscreen, |this| {

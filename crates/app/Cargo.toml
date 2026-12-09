@@ -9,7 +9,7 @@ repository.workspace = true
 readme.workspace = true
 
 [features]
-heap-profile = ["dep:dhat"]
+heap-profile = ["dep:dhat", "rigili_monitor/heap-profile"]
 video-monitor = [
     "rigili_monitor/video-monitor",
     "rigili_playback/video-monitor",

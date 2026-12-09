@@ -8,6 +8,7 @@ repository.workspace = true
 
 [features]
 video-monitor = ["dep:tracing"]
+heap-profile = []
 
 [dependencies]
 rigili_macro.workspace = true
