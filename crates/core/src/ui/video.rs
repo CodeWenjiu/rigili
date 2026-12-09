@@ -258,11 +258,12 @@ impl From<FavItem> for VideoCard {
 impl From<HistoryItem> for VideoCard {
     fn from(item: HistoryItem) -> Self {
         let id = SharedString::from(item.history.bvid.as_str());
+        let cid = (item.history.cid != 0).then_some(item.history.cid);
 
         Self {
             id,
             bvid: item.history.bvid,
-            cid: None,
+            cid,
             cover: item.cover,
             title: item.title,
             author: item.author_name.clone(),
@@ -382,6 +383,25 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(card.author_mid(), Some(44));
+    }
+
+    #[test]
+    fn history_cards_open_the_watched_page() {
+        let card = VideoCard::from(HistoryItem {
+            title: "看过的视频".into(),
+            cover: String::new(),
+            author_name: String::new(),
+            author_mid: 0,
+            duration: 0,
+            view_at: 0,
+            history: HistoryRef {
+                bvid: "BV1".into(),
+                cid: 9,
+                business: "archive".into(),
+            },
+        });
+        assert_eq!(card.cid(), Some(9));
+        assert_eq!(card.open().cid, Some(9));
     }
 
     #[test]

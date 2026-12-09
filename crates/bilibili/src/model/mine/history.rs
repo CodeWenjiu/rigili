@@ -64,6 +64,8 @@ pub struct HistoryRef {
     #[serde(default)]
     pub bvid: String,
     #[serde(default)]
+    pub cid: u64,
+    #[serde(default)]
     pub business: String,
 }
 
@@ -83,7 +85,7 @@ mod tests {
                     "author_mid": 42,
                     "duration": 90,
                     "view_at": 1762646400,
-                    "history": {"bvid": "BV1xx411c7mD", "business": "archive"}
+                    "history": {"bvid": "BV1xx411c7mD", "cid": 1602741036, "business": "archive"}
                 }]
             }"#,
         )
@@ -93,6 +95,7 @@ mod tests {
         assert_eq!(page.cursor.view_at, 1_762_646_400);
         assert_eq!(page.list.len(), 1);
         assert_eq!(page.list[0].history.bvid, "BV1xx411c7mD");
+        assert_eq!(page.list[0].history.cid, 1_602_741_036);
         assert_eq!(page.list[0].author_name, "UP 主");
         assert_eq!(page.list[0].author_mid, 42);
     }
