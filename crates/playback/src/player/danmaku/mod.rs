@@ -127,6 +127,12 @@ pub(super) struct DanmakuSource {
     cid: u64,
 }
 
+impl DanmakuSource {
+    pub(super) fn online_target(&self) -> (Arc<Client>, u64, String, u64) {
+        (self.client.clone(), self.aid, self.bvid.clone(), self.cid)
+    }
+}
+
 pub(super) struct DanmakuPin {
     dmid: u64,
     likes: Option<u32>,
@@ -297,6 +303,7 @@ impl PlayerView {
         cid: u64,
         cx: &mut Context<Self>,
     ) {
+        self.reset_online();
         self.danmaku_source = Some(DanmakuSource {
             client,
             aid,
@@ -308,6 +315,7 @@ impl PlayerView {
     }
 
     pub(crate) fn clear_danmaku_source(&mut self, cx: &mut Context<Self>) {
+        self.reset_online();
         if self.danmaku_source.take().is_some() {
             self.danmaku_sending = false;
             cx.notify();

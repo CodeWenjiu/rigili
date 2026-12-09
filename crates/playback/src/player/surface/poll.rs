@@ -147,6 +147,8 @@ impl PlayerView {
             changed = true;
         }
 
+        self.refresh_online(cx);
+
         self.sync_native_bounds(window, cx);
 
         if changed {

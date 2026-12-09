@@ -1,4 +1,4 @@
-rigili_macro::mod_prv!(input, native, overlays, poll, render);
+rigili_macro::mod_prv!(input, native, online, overlays, poll, render);
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -159,6 +159,7 @@ pub(super) struct PlayerView {
     pub(super) danmaku_sending: bool,
     pub(super) danmaku_input_focused: bool,
     pub(super) danmaku_pin: Option<danmaku::DanmakuPin>,
+    online: online::OnlineState,
     last_pump: Instant,
     pump_ticks: u32,
     pump_since: Instant,
@@ -342,6 +343,7 @@ impl PlayerView {
             danmaku_sending: false,
             danmaku_input_focused: false,
             danmaku_pin: None,
+            online: online::OnlineState::default(),
             last_pump: Instant::now(),
             pump_ticks: 0,
             pump_since: Instant::now(),

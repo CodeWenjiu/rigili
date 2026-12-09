@@ -61,6 +61,9 @@ impl Render for PlayerView {
         if let Some(pinned) = self.pinned_danmaku(cx) {
             overlays.push(pinned);
         }
+        if let Some(online) = self.online_badge() {
+            overlays.push(online);
+        }
         if let Some(subtitle) = self.subtitle_element(cx) {
             overlays.push(subtitle);
         }
