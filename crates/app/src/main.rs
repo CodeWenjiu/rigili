@@ -94,7 +94,6 @@ fn create_log_file(path: &std::path::Path) -> std::io::Result<()> {
         .map(drop)
 }
 
-#[cfg(feature = "video-monitor")]
 fn watch_memory() {
     // Long sessions grow on both sides of the FFI boundary. RSS is the kernel's
     // resident footprint; mimalloc reports its own committed estimate, so use
@@ -149,10 +148,6 @@ fn watch_memory() {
         .ok();
 }
 
-#[cfg(not(feature = "video-monitor"))]
-fn watch_memory() {}
-
-#[cfg(feature = "video-monitor")]
 fn status_kb(status: &str, name: &str) -> u64 {
     status
         .lines()

@@ -27,8 +27,9 @@ pub fn open_shortcut_help(
     cx: &mut App,
     title: &'static str,
     rows: Vec<(String, String)>,
+    memory: Option<String>,
 ) {
-    let help = cx.new(|cx| ShortcutHelp::new(rows, cx));
+    let help = cx.new(|cx| ShortcutHelp::new(rows, memory, cx));
     window.open_dialog(cx, move |dialog, _, _| {
         dialog.title(title).w(px(560.)).child(help.clone())
     });
@@ -74,14 +75,16 @@ struct ShortcutHelp {
     focus: FocusHandle,
     focus_once: bool,
     rows: Vec<(String, String)>,
+    memory: Option<String>,
 }
 
 impl ShortcutHelp {
-    fn new(rows: Vec<(String, String)>, cx: &mut Context<Self>) -> Self {
+    fn new(rows: Vec<(String, String)>, memory: Option<String>, cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(),
             focus_once: true,
             rows,
+            memory,
         }
     }
 }
@@ -146,11 +149,14 @@ impl Render for ShortcutHelp {
                     )
             }))
             .child(
-                div()
-                    .pt_3()
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .pt_2()
                     .text_xs()
                     .text_color(muted)
-                    .child("按 E 返回；输入框内仍用 Esc 取消输入"),
+                    .child("按 E 返回")
+                    .when_some(self.memory.clone(), |this, memory| this.child(memory)),
             )
     }
 }

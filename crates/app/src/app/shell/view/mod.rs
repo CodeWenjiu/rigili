@@ -44,7 +44,6 @@ pub struct MainView {
     card_focus: FocusHandle,
     spaces: Vec<SpaceRoute>,
     playback: Option<Playback>,
-    memory: Entity<memory::MemoryStatus>,
     window_handle: AnyWindowHandle,
 }
 
@@ -110,8 +109,9 @@ impl MainView {
         let messages = cx.new(|_| MessagesView::new());
         let mine = cx.new(|cx| MineView::new(card_focus.clone(), window, cx));
         let space = cx.new(|cx| SpaceView::new(card_focus.clone(), window, cx));
-        let memory = cx.new(|cx| memory::MemoryStatus::new(window, cx));
         let search_box = SearchBox::new(window, cx);
+        #[cfg(feature = "video-monitor")]
+        memory::spawn_image_tier_logger(window, cx);
         login::restore(window, cx);
 
         cx.on_focus(&card_focus, window, |_, _, cx| cx.notify())
@@ -215,7 +215,6 @@ impl MainView {
             card_focus,
             spaces: Vec::new(),
             playback: None,
-            memory,
             window_handle: window.window_handle(),
         }
     }

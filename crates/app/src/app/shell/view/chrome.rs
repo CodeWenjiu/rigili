@@ -322,9 +322,6 @@ impl MainView {
                     .justify_center()
                     .child(self.render_search(window, cx)),
             )
-            .when(cfg!(feature = "video-monitor"), |this| {
-                this.child(self.memory.clone())
-            })
             .child(
                 Button::new("window-close")
                     .ghost()
