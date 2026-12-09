@@ -560,7 +560,7 @@ impl PlayerWindow {
     }
 
     fn new_player() -> Player {
-        Player::new(rigili_core::fonts::osd_dir().as_deref())
+        Player::new(None)
     }
 
     fn stash_session(&mut self, cx: &mut Context<Self>) {

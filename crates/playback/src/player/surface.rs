@@ -10,7 +10,7 @@ use gpui_kit::component::slider::*;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rigili_bilibili::{Chapter, SubtitleFile, SubtitleTrack, VideoPage, VideoShot};
-use rigili_player::{OsdOverlay, PlaybackPhase, Player, PlayerStatus};
+use rigili_player::{PlaybackPhase, Player, PlayerStatus};
 
 use super::cdn;
 use super::controls::VolumePopup;
@@ -178,10 +178,6 @@ pub(super) enum PlayerEvent {
 impl EventEmitter<PlayerEvent> for PlayerView {}
 
 impl PlayerView {
-    pub(super) fn set_danmaku_overlay(&mut self, overlay: Option<OsdOverlay>) {
-        self.player.set_osd(overlay);
-    }
-
     pub(super) fn set_video_enabled(&mut self, enabled: bool) {
         self.player.set_video_enabled(enabled);
     }
@@ -262,7 +258,7 @@ impl PlayerView {
             }
         });
 
-        let player = Player::new(rigili_core::fonts::osd_dir().as_deref());
+        let player = Player::new(None);
         let speed = SPEEDS
             .iter()
             .copied()
@@ -595,6 +591,9 @@ impl PlayerView {
         self.anchor_clock();
         self.player.toggle_pause();
         self.status.paused = !self.status.paused;
+        let playing = self.status.phase == PlaybackPhase::Playing && !self.status.paused;
+        self.danmaku_layer.set_clock(playing, self.status.speed);
+        self.danmaku_layer.refresh(self.playback_time());
         cx.notify();
     }
 

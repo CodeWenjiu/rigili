@@ -55,6 +55,9 @@ impl Render for PlayerView {
         let player = self.player.clone();
 
         let mut overlays: Vec<AnyElement> = Vec::new();
+        if let Some(danmaku) = self.danmaku_layer.view() {
+            overlays.push(danmaku);
+        }
         if let Some(pinned) = self.pinned_danmaku(cx) {
             overlays.push(pinned);
         }
@@ -306,7 +309,7 @@ impl Render for PlayerView {
                     } else {
                         CursorStyle::Arrow
                     })
-                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                         if this.subtitle_drag.is_some() {
                             if event.pressed_button == Some(MouseButton::Left) {
                                 this.drag_subtitle(event.position, cx);
@@ -317,23 +320,18 @@ impl Render for PlayerView {
                             return;
                         }
                         this.pointer_moved(cx);
-                        this.hover_danmaku(
-                            event.position,
-                            event.pressed_button.is_some(),
-                            window,
-                            cx,
-                        );
+                        this.hover_danmaku(event.position, event.pressed_button.is_some(), cx);
                     }))
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| this.end_subtitle_drag(cx)),
                     )
-                    .on_hover(cx.listener(|this, hovered, window, cx| {
+                    .on_hover(cx.listener(|this, hovered, _, cx| {
                         if *hovered {
                             this.pointer_moved(cx);
                         } else {
                             this.pointer_left_video(cx);
-                            this.leave_danmaku(window, cx);
+                            this.leave_danmaku(cx);
                         }
                     }))
                     .hover_listener_mode(HoverListenerMode::InputModalityIndependent)

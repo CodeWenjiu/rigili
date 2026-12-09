@@ -123,7 +123,7 @@ impl PlayerView {
             .set_playing(self.status.phase == PlaybackPhase::Playing && !self.status.paused);
         self.danmaku_demand.set_position(self.playback_time());
 
-        self.pump_danmaku(window);
+        changed |= self.pump_danmaku();
         self.sync_danmaku_like(window, cx);
 
         let cue = self.active_subtitle_index();
@@ -154,15 +154,17 @@ impl PlayerView {
         }
     }
 
-    pub(crate) fn pump_danmaku(&mut self, window: &Window) {
+    pub(crate) fn pump_danmaku(&mut self) -> bool {
         let Some(area) = self.video_bounds.get() else {
-            return;
+            return false;
         };
         let time = self.playback_time();
         let width = f32::from(area.size.width);
         let height = f32::from(area.size.height);
+        let playing = self.status.phase == PlaybackPhase::Playing && !self.status.paused;
+        self.danmaku_layer.set_clock(playing, self.status.speed);
         let started = Instant::now();
-        self.update_danmaku(time, width, height, window.scale_factor());
+        let changed = self.update_danmaku(time, width, height);
         let elapsed = started.elapsed();
         if elapsed > Duration::from_millis(2) {
             rigili_monitor::monitor!(
@@ -171,6 +173,7 @@ impl PlayerView {
                 self.danmaku_layer.active_count()
             );
         }
+        changed
     }
 
     fn rebuild_progress(

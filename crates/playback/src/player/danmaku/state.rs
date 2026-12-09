@@ -1,4 +1,4 @@
-use std::{fmt::Write as _, sync::Arc};
+use std::sync::Arc;
 
 use gpui_kit::*;
 use rigili_bilibili::{Danmaku, DanmakuMode};
@@ -35,19 +35,19 @@ pub(super) struct DanmakuState {
     dirty: bool,
 }
 
-struct ActiveDanmaku {
-    id: u64,
-    text: String,
-    font_size: f32,
-    color: u32,
-    position: (f32, f32),
-    width: f32,
-    start: f64,
-    expires: f64,
-    scroll: bool,
-    lane: usize,
-    bottom: bool,
-    frozen: Option<f64>,
+pub(super) struct ActiveDanmaku {
+    pub(super) id: u64,
+    pub(super) text: SharedString,
+    pub(super) font_size: f32,
+    pub(super) color: u32,
+    pub(super) position: (f32, f32),
+    pub(super) width: f32,
+    pub(super) start: f64,
+    pub(super) expires: f64,
+    pub(super) scroll: bool,
+    pub(super) lane: usize,
+    pub(super) bottom: bool,
+    pub(super) frozen: Option<f64>,
 }
 
 pub(super) struct Pinned<'a> {
@@ -98,6 +98,14 @@ impl DanmakuState {
         self.settings
     }
 
+    pub(super) fn active(&self) -> &[ActiveDanmaku] {
+        &self.active
+    }
+
+    pub(super) fn last_time(&self) -> f64 {
+        self.last_time.unwrap_or(0.)
+    }
+
     pub(super) fn active_count(&self) -> usize {
         self.active.len()
     }
@@ -106,7 +114,7 @@ impl DanmakuState {
         let item = self.active.iter().find(|item| item.frozen.is_some())?;
         Some(Pinned {
             id: item.id,
-            text: &item.text,
+            text: item.text.as_str(),
             font_family: &self.font_family,
             color: item.color,
             font_size: item.font_size,
@@ -332,31 +340,6 @@ impl DanmakuState {
         changed
     }
 
-    pub(super) fn ass(&self, device_scale: f32) -> String {
-        let alpha = ((1. - self.settings.opacity.clamp(0.05, 1.)) * 255.).round() as u8;
-        let em_scale = rigili_core::fonts::libass_em_scale();
-        let mut out = String::with_capacity(self.active.len() * 64);
-        for item in self.active.iter().filter(|item| item.frozen.is_none()) {
-            let red = ((item.color >> 16) & 0xff) as u8;
-            let green = ((item.color >> 8) & 0xff) as u8;
-            let blue = (item.color & 0xff) as u8;
-            let font_size = item.font_size * device_scale * em_scale;
-            let _ = writeln!(
-                out,
-                "{{\\an7\\pos({:.1},{:.1})\\fn{}\\fs{font_size:.1}\\c&H{:02X}{:02X}{:02X}&\\3c&H000000&\\bord{:.1}\\shad0\\alpha&H{alpha:02X}&}}{}",
-                item.position.0 * device_scale,
-                item.position.1 * device_scale,
-                self.font_family,
-                blue,
-                green,
-                red,
-                outline_width(font_size),
-                escape_ass(&item.text)
-            );
-        }
-        out
-    }
-
     fn reset_at(&mut self, time: f64) {
         self.active.clear();
         self.lanes.fill(0.);
@@ -397,7 +380,7 @@ impl DanmakuState {
 
         active.push(ActiveDanmaku {
             id: item.id,
-            text: item.text.clone(),
+            text: item.text.replace(['\n', '\r'], " ").into(),
             font_size,
             color: item.color,
             position: (x, y),
@@ -463,32 +446,12 @@ fn pinned_hit(item: &ActiveDanmaku, x: f32, y: f32) -> bool {
         && y <= top + height + PIN_PADDING
 }
 
-// Danmaku sit on arbitrary video frames, so the glyphs need their own dark edge
-// to stay legible where the background happens to share their colour.
-fn outline_width(font_size: f32) -> f32 {
-    (font_size * 0.04).max(1.)
-}
-
 fn active_limit(lanes: usize) -> usize {
     (lanes * ACTIVE_PER_LANE).clamp(MIN_ACTIVE, MAX_ACTIVE)
 }
 
-fn escape_ass(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '\\' => {}
-            '{' => out.push_str("\\{"),
-            '}' => out.push_str("\\}"),
-            '\n' | '\r' => out.push(' '),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-// libass needs a text width before anything is rendered, and shaping it here
-// would mean carrying a text system into the player thread.
+// The simulation needs a width before the view shapes the text; a cheap estimate
+// keeps the model independent of the text system.
 fn estimate_width(text: &str, font_size: f32) -> f32 {
     let units: f32 = text.chars().map(char_units).sum();
     units * font_size / 2.
@@ -515,10 +478,7 @@ fn is_wide(ch: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        DanmakuState, MAX_ACTIVE, MIN_ACTIVE, active_limit, escape_ass, is_discontinuity,
-        outline_width,
-    };
+    use super::{DanmakuState, MAX_ACTIVE, MIN_ACTIVE, active_limit, is_discontinuity};
     use crate::settings::DanmakuSettings;
     use rigili_bilibili::{Danmaku, DanmakuMode};
     use std::sync::Arc;
@@ -699,55 +659,6 @@ mod tests {
         assert!((state.font_size(64) - 64.).abs() < 0.01);
     }
 
-    #[test]
-    fn writes_ass_events_with_position_and_colour() {
-        let mut state = DanmakuState {
-            area: Some((1280., 720.)),
-            ..DanmakuState::default()
-        };
-        state.apply_metrics();
-
-        let mut active = Vec::new();
-        let item = Danmaku {
-            id: 2,
-            time: 1.0,
-            mode: DanmakuMode::Scroll,
-            font_size: 25,
-            color: 0x00ff_0000,
-            text: "hi".into(),
-        };
-        assert!(state.spawn(&item, 1.0, 1280., &mut active));
-        state.active = active;
-
-        let ass = state.ass(1.);
-        assert!(ass.contains("\\an7"));
-        assert!(ass.contains("\\pos("));
-        assert!(ass.contains("\\c&H0000FF&"));
-        assert!(ass.contains("\\3c&H000000&"));
-        assert!(
-            ass.contains(&format!(
-                "\\fs{:.1}",
-                25. * super::FONT_SIZE_FACTOR * rigili_core::fonts::libass_em_scale()
-            )),
-            "{ass}"
-        );
-        assert!(ass.contains("\\bord"));
-        assert!(!ass.contains("\\bord0"));
-        assert!(ass.ends_with("}hi\n"), "{ass}");
-    }
-
-    #[test]
-    fn outlines_scale_with_the_rendered_font_size() {
-        assert!((outline_width(25.) - 1.).abs() < 0.01);
-        assert!((outline_width(50.) - 2.).abs() < 0.01);
-        assert_eq!(outline_width(4.), 1.);
-    }
-
-    #[test]
-    fn escapes_ass_override_braces() {
-        assert_eq!(escape_ass("a{b}c\\d"), "a\\{b\\}cd");
-    }
-
     fn state_with_one_danmaku() -> DanmakuState {
         let mut state = DanmakuState {
             area: Some((640., 360.)),
@@ -789,7 +700,6 @@ mod tests {
         let pinned = state.pinned().expect("pinned");
         assert_eq!(pinned.id, 7);
         assert_eq!(pinned.text, "hello");
-        assert!(state.ass(1.).is_empty());
         assert_eq!(state.lanes[state.active[0].lane], f64::INFINITY);
     }
 
@@ -811,7 +721,6 @@ mod tests {
         let item = &state.active[0];
         assert_eq!(item.start, 5.0);
         assert!((item.expires - item.start - lifetime).abs() < 0.001);
-        assert!(!state.ass(1.).is_empty());
     }
 
     #[test]

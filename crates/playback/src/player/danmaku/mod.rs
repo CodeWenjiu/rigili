@@ -1,6 +1,9 @@
 rigili_macro::mod_prv!(state);
+rigili_macro::mod_prv!(view);
 rigili_macro::mod_pub!(super, bar, feed, live);
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -19,12 +22,12 @@ use rigili_bilibili::{Client, Danmaku};
 use rigili_core::api_task_error_message;
 use rigili_core::runtime::spawn_api;
 use rigili_core::toast;
-use rigili_player::OsdOverlay;
 
 use crate::player::surface::{OVERLAY_FOREGROUND, PlayerView};
 use crate::settings::DanmakuSettings;
 
 use self::state::DanmakuState;
+use self::view::DanmakuFrame;
 
 const DANMAKU_MAX_LEN: usize = 100;
 // The like affordance trails the text, so a danmaku close to the right edge
@@ -116,35 +119,65 @@ pub(super) struct DanmakuPin {
 
 pub(super) struct DanmakuLayer {
     state: DanmakuState,
+    frame: Rc<RefCell<DanmakuFrame>>,
+    playing: bool,
+    speed: f64,
 }
 
 impl DanmakuLayer {
     pub(super) fn new(settings: DanmakuSettings, font_family: SharedString) -> Self {
+        let frame = Rc::new(RefCell::new(DanmakuFrame::new(font_family.clone())));
         Self {
             state: DanmakuState::with_settings(settings, font_family),
+            frame,
+            playing: false,
+            speed: 1.,
         }
     }
 
     pub(super) fn update(&mut self, time: f64, width: f32, height: f32) -> bool {
         let visible = self.state.settings().enabled;
         let changed = self.state.update(time, width, height);
+        self.sync_view(time);
         visible && changed
     }
 
-    pub(super) fn ass(&self, device_scale: f32) -> String {
-        self.state.ass(device_scale)
+    pub(super) fn set_clock(&mut self, playing: bool, speed: f64) {
+        self.playing = playing;
+        self.speed = speed;
+    }
+
+    pub(super) fn refresh(&mut self, time: f64) {
+        self.sync_view(time);
+    }
+
+    pub(super) fn view(&self) -> Option<AnyElement> {
+        self.state
+            .settings()
+            .enabled
+            .then(|| DanmakuFrame::element(self.frame.clone()))
+    }
+
+    fn sync_view(&mut self, time: f64) {
+        self.frame
+            .borrow_mut()
+            .sync(&self.state, time, self.speed, self.playing);
     }
 
     pub(super) fn clear(&mut self) {
         self.state.clear();
+        self.frame.borrow_mut().clear();
     }
 
     pub(super) fn set_sorted(&mut self, items: Arc<Vec<Danmaku>>) {
         self.state.set_sorted(items);
+        self.sync_view(self.state.last_time());
     }
 
     pub(super) fn seek(&mut self, time: f64) {
         self.state.seek(time);
+        self.frame.borrow_mut().jump_to(time);
+        self.sync_view(time);
     }
 
     pub(super) fn settings(&self) -> DanmakuSettings {
@@ -157,6 +190,7 @@ impl DanmakuLayer {
 
     pub(super) fn set_settings(&mut self, settings: DanmakuSettings, time: f64) {
         self.state.update_settings(settings, time);
+        self.sync_view(time);
     }
 
     fn pin_at(&mut self, x: f32, y: f32, time: f64, hold: bool) -> bool {
@@ -176,7 +210,6 @@ impl PlayerView {
     pub(crate) fn clear_danmaku(&mut self, cx: &mut Context<Self>) {
         self.danmaku_demand.set_position(0.);
         self.danmaku_layer.clear();
-        self.set_danmaku_overlay(None);
         cx.notify();
     }
 
@@ -185,14 +218,8 @@ impl PlayerView {
         cx.notify();
     }
 
-    pub(super) fn update_danmaku(&mut self, time: f64, width: f32, height: f32, device_scale: f32) {
-        if self.danmaku_layer.update(time, width, height) {
-            self.set_danmaku_overlay(Some(OsdOverlay {
-                data: self.danmaku_layer.ass(device_scale),
-                width: (width * device_scale).round() as u32,
-                height: (height * device_scale).round() as u32,
-            }));
-        }
+    pub(super) fn update_danmaku(&mut self, time: f64, width: f32, height: f32) -> bool {
+        self.danmaku_layer.update(time, width, height)
     }
 
     pub(super) fn seek_danmaku(&mut self, time: f64, cx: &mut Context<Self>) {
@@ -228,9 +255,6 @@ impl PlayerView {
             self.danmaku_like_generation = self.danmaku_like_generation.wrapping_add(1);
         }
         self.danmaku_layer.set_settings(settings, time);
-        if !settings.enabled {
-            self.set_danmaku_overlay(None);
-        }
         crate::settings::update(cx, |persisted| persisted.danmaku = settings);
         self.last_activity = Instant::now();
         cx.notify();
@@ -357,7 +381,6 @@ impl PlayerView {
         &mut self,
         position: Point<Pixels>,
         held: bool,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.danmaku_layer.settings().enabled {
@@ -369,14 +392,14 @@ impl PlayerView {
         let x = f32::from(position.x - bounds.left());
         let y = f32::from(position.y - bounds.top());
         if self.danmaku_layer.pin_at(x, y, self.playback_time(), held) {
-            self.pump_danmaku(window);
+            self.pump_danmaku();
             cx.notify();
         }
     }
 
-    pub(super) fn leave_danmaku(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn leave_danmaku(&mut self, cx: &mut Context<Self>) {
         if self.danmaku_layer.unpin(self.playback_time()) {
-            self.pump_danmaku(window);
+            self.pump_danmaku();
             cx.notify();
         }
     }
@@ -499,7 +522,7 @@ impl PlayerView {
         let style = TextStyleRefinement {
             font_family: Some(pin.font_family.clone()),
             font_size: Some(px(pin.font_size).into()),
-            line_height: Some(px(rigili_core::fonts::baseline_line_height(pin.font_size)).into()),
+            line_height: Some(px(pin.font_size * 1.2).into()),
             color: Some(rgb(pin.color).into()),
             white_space: Some(WhiteSpace::Nowrap),
             ..Default::default()
