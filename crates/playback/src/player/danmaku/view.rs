@@ -14,9 +14,6 @@ const LINE_HEIGHT: f32 = 1.2;
 // The engine reports its clock about every 100ms, and that sample can be a
 // whole frame stale, so re-anchoring on every pump reads as the layer twitching.
 const RESYNC_SECONDS: f64 = 0.25;
-// Danmaku sit on arbitrary video frames, so the glyphs need their own dark edge
-// to stay legible where the background happens to share their colour.
-const OUTLINE_OFFSETS: [(f32, f32); 4] = [(-1., 0.), (1., 0.), (0., -1.), (0., 1.)];
 
 pub(super) struct DanmakuFrame {
     items: Vec<DanmakuItem>,
@@ -89,7 +86,6 @@ struct ShapedDanmaku {
     key: ShapeKey,
     width: f32,
     main: ShapedLine,
-    outline: ShapedLine,
 }
 
 impl DanmakuFrame {
@@ -236,16 +232,6 @@ fn paint(
             }
 
             let line_height = px(item.font_size * LINE_HEIGHT);
-            for (dx, dy) in OUTLINE_OFFSETS {
-                let _ = shaped.outline.paint(
-                    glyph_origin(area, x + dx, item.top + dy),
-                    line_height,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
-            }
             let _ = shaped.main.paint(
                 glyph_origin(area, x, item.top),
                 line_height,
@@ -276,24 +262,16 @@ fn shape(
     let font_size = px(key.font_size);
     let main_color: Hsla = rgb(key.color).into();
     let main_color = main_color.opacity(key.opacity);
-    let outline_color = Hsla::black().opacity(key.opacity);
     let main = window.text_system().shape_line(
         text.clone(),
         font_size,
         &[run(&text, font_family, main_color)],
         None,
     );
-    let outline = window.text_system().shape_line(
-        text.clone(),
-        font_size,
-        &[run(&text, font_family, outline_color)],
-        None,
-    );
     ShapedDanmaku {
         key,
         width: f32::from(main.width()),
         main,
-        outline,
     }
 }
 
