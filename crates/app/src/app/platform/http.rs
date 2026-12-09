@@ -23,6 +23,14 @@ struct ImageHttpClient {
     requests: Arc<Semaphore>,
 }
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl ImageHttpClient {
     fn new(handle: tokio::runtime::Handle) -> Self {
         let mut headers = http::HeaderMap::new();
@@ -62,7 +70,7 @@ impl HttpClient for ImageHttpClient {
         let requests = Arc::clone(&self.requests);
         Box::pin(async move {
             let (sender, receiver) = futures::channel::oneshot::channel();
-            handle.spawn(async move {
+            let task = handle.spawn(async move {
                 let result = async {
                     let _permit = requests
                         .acquire()
@@ -93,6 +101,7 @@ impl HttpClient for ImageHttpClient {
                 .await;
                 let _ = sender.send(result);
             });
+            let _abort = AbortOnDrop(task);
 
             receiver
                 .await
