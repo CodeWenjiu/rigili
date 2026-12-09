@@ -811,15 +811,12 @@ mod tests {
     }
 
     #[test]
-    fn toggles_only_when_my_space_is_on_top() {
+    fn routes_the_shell_state() {
         assert!(!my_space_is_on_top(&[], 1));
         assert!(my_space_is_on_top(&[route(1)], 1));
         assert!(!my_space_is_on_top(&[route(1), route(2)], 1));
         assert!(my_space_is_on_top(&[route(2), route(1)], 1));
-    }
 
-    #[test]
-    fn routes_search_by_context() {
         assert_eq!(search_host_for(Page::Home, false), SearchHost::Global);
         assert_eq!(search_host_for(Page::Search, false), SearchHost::Global);
         assert_eq!(search_host_for(Page::Mine, false), SearchHost::Mine);

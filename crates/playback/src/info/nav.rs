@@ -67,17 +67,14 @@ mod tests {
     use super::{clamp_selection, stepped_selection};
 
     #[test]
-    fn steps_a_selection_within_bounds() {
+    fn steps_and_clamps_a_selection() {
         assert_eq!(stepped_selection(None, 1, 0), None);
         assert_eq!(stepped_selection(None, -1, 3), Some(0));
         assert_eq!(stepped_selection(Some(1), 1, 3), Some(2));
         assert_eq!(stepped_selection(Some(1), -1, 3), Some(0));
         assert_eq!(stepped_selection(Some(0), -1, 3), Some(0));
         assert_eq!(stepped_selection(Some(2), 1, 3), Some(2));
-    }
 
-    #[test]
-    fn clamps_a_selection_to_the_list() {
         assert_eq!(clamp_selection(None, 0), None);
         assert_eq!(clamp_selection(Some(2), 0), None);
         assert_eq!(clamp_selection(Some(2), 3), Some(2));

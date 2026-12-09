@@ -237,24 +237,18 @@ mod tests {
     }
 
     #[test]
-    fn selects_the_requested_item_within_bounds() {
+    fn selects_and_moves_within_the_card_grid() {
         assert_eq!(selected(0, 0, 3).index(), None);
         assert_eq!(selected(0, 1, 3).index(), Some(0));
         assert_eq!(selected(4, 8, 3).index(), Some(4));
         assert_eq!(selected(9, 8, 3).index(), Some(7));
-    }
 
-    #[test]
-    fn horizontal_moves_stop_at_the_row_edges() {
         let mut selection = selected(3, 8, 3);
         assert_eq!(selection.step(CardMotion::Left, 8, 3), None);
         assert_eq!(selection.step(CardMotion::Right, 8, 3), Some(4));
         assert_eq!(selection.step(CardMotion::Right, 8, 3), Some(5));
         assert_eq!(selection.step(CardMotion::Right, 8, 3), None);
-    }
 
-    #[test]
-    fn vertical_moves_keep_the_column_and_clamp_short_rows() {
         let mut selection = selected(5, 8, 3);
         assert_eq!(selection.step(CardMotion::Down, 8, 3), Some(7));
         assert_eq!(selection.step(CardMotion::Down, 8, 3), None);
@@ -264,16 +258,13 @@ mod tests {
     }
 
     #[test]
-    fn shrinking_the_list_clamps_the_selection() {
+    fn reclamps_and_seeds_a_cleared_selection() {
         let mut selection = selected(7, 8, 3);
         assert!(selection.ensure(4, 3, 0));
         assert_eq!(selection.index(), Some(3));
         assert!(selection.ensure(0, 3, 0));
         assert_eq!(selection.index(), None);
-    }
 
-    #[test]
-    fn a_cleared_selection_is_seeded_from_the_first_visible_row() {
         let mut selection = CardSelection::default();
         const START: usize = 6;
         assert!(selection.ensure(20, 3, START));

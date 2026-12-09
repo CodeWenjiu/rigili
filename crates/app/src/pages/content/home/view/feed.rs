@@ -168,7 +168,7 @@ mod tests {
     use rigili_bilibili::{PgcIndex, PgcItem, Popular, PopularVideo, Recommend, RecommendVideo};
 
     #[test]
-    fn stops_when_the_feed_is_empty_or_exhausted() {
+    fn derives_feed_paging() {
         let empty = Popular {
             list: Vec::new(),
             no_more: false,
@@ -186,6 +186,27 @@ mod tests {
             no_more: false,
         };
         assert!(has_more(&more));
+
+        let page = pgc_page(
+            PgcIndex {
+                has_next: 1,
+                list: vec![pgc_item(1)],
+                total: 2,
+            },
+            1,
+        );
+        assert!(page.has_more);
+        assert_eq!(page.items.len(), 1);
+
+        let page = pgc_page(
+            PgcIndex {
+                has_next: 0,
+                list: vec![pgc_item(1)],
+                total: 1,
+            },
+            1,
+        );
+        assert!(!page.has_more);
     }
 
     #[test]
@@ -214,30 +235,6 @@ mod tests {
         );
         assert!(!page.has_more);
         assert_eq!(page.meta, 1);
-    }
-
-    #[test]
-    fn follows_pgc_has_next() {
-        let page = pgc_page(
-            PgcIndex {
-                has_next: 1,
-                list: vec![pgc_item(1)],
-                total: 2,
-            },
-            1,
-        );
-        assert!(page.has_more);
-        assert_eq!(page.items.len(), 1);
-
-        let page = pgc_page(
-            PgcIndex {
-                has_next: 0,
-                list: vec![pgc_item(1)],
-                total: 1,
-            },
-            1,
-        );
-        assert!(!page.has_more);
     }
 
     fn popular_video(bvid: &str) -> PopularVideo {

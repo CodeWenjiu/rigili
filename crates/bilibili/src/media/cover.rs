@@ -98,7 +98,7 @@ mod tests {
     };
 
     #[test]
-    fn normalizes_protocol_relative_urls() {
+    fn builds_feed_and_banner_urls() {
         assert_eq!(
             normalize_url("//i0.hdslb.com/bfs/archive/a.jpg"),
             "https://i0.hdslb.com/bfs/archive/a.jpg"
@@ -108,10 +108,7 @@ mod tests {
             "https://i0.hdslb.com/bfs/archive/a.jpg"
         );
         assert_eq!(normalize_url(""), "");
-    }
 
-    #[test]
-    fn builds_thumbnail_and_banner_urls() {
         assert_eq!(
             thumbnail("http://i0.hdslb.com/cover.jpg", 480),
             "https://i0.hdslb.com/cover.jpg@480w_270h_1c.webp"
@@ -136,7 +133,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_square_avatar_urls() {
+    fn builds_square_and_scaled_urls() {
         assert_eq!(
             avatar("http://i0.hdslb.com/bfs/face/a.jpg", 64),
             "https://i0.hdslb.com/bfs/face/a.jpg@64w_64h_1c.webp"
@@ -145,10 +142,7 @@ mod tests {
             avatar("//i1.hdslb.com/bfs/face/a.jpg", 96),
             "https://i1.hdslb.com/bfs/face/a.jpg@96w_96h_1c.webp"
         );
-    }
 
-    #[test]
-    fn builds_storyboard_sprite_urls() {
         assert_eq!(
             sprite("//bimp.hdslb.com/videoshotpvhdboss/a-0001.jpg", 3200, 1800),
             "https://bimp.hdslb.com/videoshotpvhdboss/a-0001.jpg@3200w_1800h.webp"
@@ -157,10 +151,7 @@ mod tests {
             sprite("https://bimp.hdslb.com/videoshotpvhdboss/a-0001.jpg@4800w_2700h.webp", 3200, 1800),
             "https://bimp.hdslb.com/videoshotpvhdboss/a-0001.jpg@3200w_1800h.webp"
         );
-    }
 
-    #[test]
-    fn builds_square_and_scaled_urls_for_comment_pictures() {
         assert_eq!(
             square("//i0.hdslb.com/bfs/new_dyn/a.png", 192),
             "https://i0.hdslb.com/bfs/new_dyn/a.png@192w_192h_1c.webp"

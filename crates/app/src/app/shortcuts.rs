@@ -243,7 +243,6 @@ mod tests {
     use std::collections::BTreeSet;
 
     use gpui_kit::{KeyBinding, KeyBindingContextPredicate, KeyContext, Keystroke, Modifiers};
-    use rigili_core::ShowShortcuts;
 
     use super::{CARD, COMMANDS, MAIN, binding_predicate, shows_in_help};
 
@@ -271,6 +270,14 @@ mod tests {
             assert!(command.context == MAIN || command.context == CARD);
         }
 
+        assert!(COMMANDS
+            .iter()
+            .filter(|command| command.context == CARD)
+            .all(|command| !shows_in_help(command)));
+        assert!(COMMANDS
+            .iter()
+            .any(|command| command.context == MAIN && shows_in_help(command)));
+
         let keys = COMMANDS
             .iter()
             .map(|command| command.keys)
@@ -285,27 +292,45 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn shift_o_matches_the_platform_keystroke(cx: &mut gpui_kit::TestAppContext) {
+    fn shifted_keys_match_what_the_platform_reports(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
-        let command = COMMANDS
-            .iter()
-            .find(|command| command.keys == "shift-o")
-            .expect("shift-o binding");
-        let binding = cx
-            .update(|cx| {
-                KeyBinding::load(command.keys, (command.action)(), None, false, None, cx)
-            })
-            .expect("static keystroke");
-        let typed = Keystroke {
-            key: "o".into(),
-            key_char: Some("O".into()),
-            modifiers: Modifiers {
-                shift: true,
-                ..Default::default()
-            },
-        };
+        let cases = [
+            ("!", "!", None, false),
+            ("@", "@", None, false),
+            ("{", "{", None, false),
+            ("}", "}", None, false),
+            ("?", "/", Some("?"), true),
+            ("shift-o", "o", Some("O"), true),
+        ];
 
-        assert_eq!(binding.match_keystrokes(&[typed]), Some(false));
+        for (keys, key, key_char, shifted) in cases {
+            let command = COMMANDS
+                .iter()
+                .find(|command| command.keys == keys)
+                .expect("shifted binding");
+            let binding = cx
+                .update(|cx| {
+                    KeyBinding::load(keys, (command.action)(), None, false, None, cx)
+                })
+                .expect("static keystroke");
+            let typed = Keystroke {
+                key: key.into(),
+                key_char: key_char.map(str::to_owned),
+                modifiers: if shifted {
+                    Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    }
+                } else {
+                    Modifiers::none()
+                },
+            };
+            assert_eq!(
+                binding.match_keystrokes(&[typed]),
+                Some(false),
+                "{keys} does not match the keystroke the platform reports"
+            );
+        }
     }
 
     #[test]
@@ -339,50 +364,6 @@ mod tests {
             .find(|command| command.keys == "o")
             .expect("open binding");
         assert_eq!(open.context, CARD);
-    }
-
-    #[test]
-    fn question_mark_binding_accepts_shift_slash() {
-        let binding = KeyBinding::new("?", ShowShortcuts, Some(MAIN));
-        let typed = Keystroke {
-            key: "/".into(),
-            key_char: Some("?".into()),
-            modifiers: Modifiers {
-                shift: true,
-                ..Default::default()
-            },
-        };
-
-        assert!(binding.match_keystrokes(&[typed]).is_some());
-    }
-
-    #[gpui_kit::test]
-    fn shifted_symbols_match_what_the_platform_reports(cx: &mut gpui_kit::TestAppContext) {
-        cx.update(gpui_kit::init);
-        let shifted = COMMANDS
-            .iter()
-            .filter(|command| matches!(command.keys, "!" | "@" | "{" | "}"))
-            .collect::<Vec<_>>();
-        assert_eq!(shifted.len(), 4);
-
-        for command in shifted {
-            let typed = Keystroke {
-                key: command.keys.to_owned(),
-                key_char: Some(command.keys.to_owned()),
-                modifiers: Modifiers::none(),
-            };
-            let binding = cx
-                .update(|cx| {
-                    KeyBinding::load(command.keys, (command.action)(), None, false, None, cx)
-                })
-                .expect("static keystroke");
-            assert_eq!(
-                binding.match_keystrokes(&[typed]),
-                Some(false),
-                "{} does not match the keystroke the platform reports",
-                command.keys
-            );
-        }
     }
 
     #[gpui_kit::test]

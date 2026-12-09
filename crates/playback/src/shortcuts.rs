@@ -449,148 +449,74 @@ mod tests {
                 || command.context == COMMENTS
                 || command.context == PLAYLIST
         }));
+        assert!(!COMMANDS
+            .iter()
+            .any(|command| command.keys == "right" && command.context == PLAYER));
+
+        for command in COMMANDS {
+            let hidden = matches!(command.context, RELATED | COMMENTS | PLAYLIST);
+            assert_eq!(shows_in_help(command), !hidden, "{}", command.keys);
+        }
     }
 
     #[test]
-    fn like_comment_is_bound_to_u_in_the_comment_list() {
-        let command = COMMANDS
-            .iter()
-            .find(|command| command.context == COMMENTS && command.keys == "u")
-            .expect("u is bound to the comment list");
-        assert_eq!((command.action)().name(), "player::LikeComment");
-    }
+    fn list_commands_only_apply_in_their_own_context() {
+        let player = KeyContext::parse(PLAYER).expect("player context");
+        for (context, expected) in [(COMMENTS, 7), (PLAYLIST, 7), (RELATED, 6)] {
+            let panel = KeyContext::parse(context).expect("panel context");
+            let commands = COMMANDS
+                .iter()
+                .filter(|command| command.context == context)
+                .collect::<Vec<_>>();
+            assert_eq!(commands.len(), expected, "{context}");
 
-    #[test]
-    fn e_toggles_comment_expansion_in_the_comment_list() {
-        let command = COMMANDS
-            .iter()
-            .find(|command| command.context == COMMENTS && command.keys == "e")
-            .expect("e is bound to the comment list");
+            for command in commands {
+                let predicate = binding_predicate(command.context);
+                assert!(
+                    predicate.depth_of(std::slice::from_ref(&player)).is_none(),
+                    "{} must not reach the player context",
+                    command.keys
+                );
+                assert!(
+                    predicate
+                        .depth_of(&[player.clone(), panel.clone()])
+                        .is_some(),
+                    "{} must reach the {context} context",
+                    command.keys
+                );
+            }
+        }
+
+        let action = |keys: &str| {
+            COMMANDS
+                .iter()
+                .find(|command| command.context == COMMENTS && command.keys == keys)
+                .map(|command| (command.action)().name())
+        };
+        assert_eq!(action("u"), Some("player::LikeComment"));
         assert_eq!(
-            (command.action)().name(),
-            "player::ToggleCommentExpand"
+            action("e"),
+            Some("player::ToggleCommentExpand")
         );
     }
 
     #[test]
-    fn comment_commands_only_apply_while_the_comment_list_is_focused() {
+    fn focused_panel_bindings_outrank_the_player_bindings() {
         let player = KeyContext::parse(PLAYER).expect("player context");
-        let comments = KeyContext::parse(COMMENTS).expect("comments context");
-        let comment_commands = COMMANDS
-            .iter()
-            .filter(|command| command.context == COMMENTS)
-            .collect::<Vec<_>>();
-        assert_eq!(comment_commands.len(), 7);
+        for (keys, context) in [("a", RELATED), ("e", INFO)] {
+            let panel = KeyContext::parse(context).expect("panel context");
+            let stack = [player.clone(), panel];
+            let depth = |context: &str| {
+                COMMANDS
+                    .iter()
+                    .find(|command| command.keys == keys && command.context == context)
+                    .map(|command| binding_predicate(command.context).depth_of(&stack))
+                    .expect("binding")
+                    .expect("context depth")
+            };
 
-        for command in comment_commands {
-            let predicate = binding_predicate(command.context);
-            assert!(
-                predicate.depth_of(std::slice::from_ref(&player)).is_none(),
-                "{} must not reach the player context",
-                command.keys
-            );
-            assert!(
-                predicate
-                    .depth_of(&[player.clone(), comments.clone()])
-                    .is_some(),
-                "{} must reach the comments context",
-                command.keys
-            );
+            assert!(depth(context) > depth(PLAYER), "{keys}");
         }
-    }
-
-    #[test]
-    fn playlist_commands_only_apply_while_the_playlist_is_focused() {
-        let player = KeyContext::parse(PLAYER).expect("player context");
-        let playlist = KeyContext::parse(PLAYLIST).expect("playlist context");
-        let playlist_commands = COMMANDS
-            .iter()
-            .filter(|command| command.context == PLAYLIST)
-            .collect::<Vec<_>>();
-        assert_eq!(playlist_commands.len(), 7);
-
-        for command in playlist_commands {
-            let predicate = binding_predicate(command.context);
-            assert!(
-                predicate.depth_of(std::slice::from_ref(&player)).is_none(),
-                "{} must not reach the player context",
-                command.keys
-            );
-            assert!(
-                predicate
-                    .depth_of(&[player.clone(), playlist.clone()])
-                    .is_some(),
-                "{} must reach the playlist context",
-                command.keys
-            );
-        }
-    }
-
-    #[test]
-    fn the_related_author_binding_outranks_the_video_author_binding() {
-        let player = KeyContext::parse(PLAYER).expect("player context");
-        let related = KeyContext::parse(RELATED).expect("related context");
-        let stack = [player, related];
-        let depth = |keys: &str, context: &str| {
-            COMMANDS
-                .iter()
-                .find(|command| command.keys == keys && command.context == context)
-                .map(|command| binding_predicate(command.context).depth_of(&stack))
-                .expect("binding")
-                .expect("context depth")
-        };
-
-        assert!(depth("a", RELATED) > depth("a", PLAYER));
-    }
-
-    #[test]
-    fn the_info_description_binding_outranks_the_player_binding() {
-        let player = KeyContext::parse(PLAYER).expect("player context");
-        let info = KeyContext::parse(INFO).expect("info context");
-        let stack = [player, info];
-        let depth = |keys: &str, context: &str| {
-            COMMANDS
-                .iter()
-                .find(|command| command.keys == keys && command.context == context)
-                .map(|command| binding_predicate(command.context).depth_of(&stack))
-                .expect("binding")
-                .expect("context depth")
-        };
-
-        assert!(depth("e", INFO) > depth("e", PLAYER));
-    }
-
-    #[test]
-    fn related_commands_only_apply_while_the_related_list_is_focused() {
-        let player = KeyContext::parse(PLAYER).expect("player context");
-        let related = KeyContext::parse(RELATED).expect("related context");
-        let related_commands = COMMANDS
-            .iter()
-            .filter(|command| command.context == RELATED)
-            .collect::<Vec<_>>();
-        assert_eq!(related_commands.len(), 6);
-
-        for command in related_commands {
-            let predicate = binding_predicate(command.context);
-            assert!(
-                predicate.depth_of(std::slice::from_ref(&player)).is_none(),
-                "{} must not reach the player context",
-                command.keys
-            );
-            assert!(
-                predicate
-                    .depth_of(&[player.clone(), related.clone()])
-                    .is_some(),
-                "{} must reach the related context",
-                command.keys
-            );
-        }
-
-        let open = COMMANDS
-            .iter()
-            .find(|command| command.keys == "o" && command.context == RELATED)
-            .expect("related open binding");
-        assert_eq!(open.context, RELATED);
     }
 
     #[gpui_kit::test]
@@ -612,13 +538,6 @@ mod tests {
             rows.iter()
                 .all(|(keys, label)| !keys.is_empty() && !label.is_empty())
         );
-    }
-
-    #[test]
-    fn right_arrow_stays_with_the_video_surface() {
-        assert!(!COMMANDS
-            .iter()
-            .any(|command| command.keys == "right" && command.context == PLAYER));
     }
 
     #[gpui_kit::test]

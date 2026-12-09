@@ -111,7 +111,7 @@ mod tests {
     use super::{CoinState, FlagState, ToggleState};
 
     #[test]
-    fn toggle_tracks_count_and_ignores_stale_server_state() {
+    fn tracks_interactions_with_server_state() {
         let mut toggle = ToggleState::with_count(10);
         toggle.accept(true);
         assert!(toggle.active);
@@ -132,10 +132,7 @@ mod tests {
         assert!(toggle.active);
         toggle.accept_count(99);
         assert_eq!(toggle.count, 20);
-    }
 
-    #[test]
-    fn coin_grants_at_most_two_coins() {
         let mut coin = CoinState::with_count(5);
         coin.accept(1);
         assert_eq!(coin.given, 1);
@@ -147,10 +144,7 @@ mod tests {
 
         coin.accept(0);
         assert_eq!(coin.given, 2);
-    }
 
-    #[test]
-    fn flag_accepts_server_state_until_touched() {
         let mut flag = FlagState::default();
         flag.accept(true);
         assert!(flag.active);

@@ -445,17 +445,14 @@ mod tests {
     use super::{NavState, Page, home_state, mine_state};
 
     #[test]
-    fn home_is_active_only_at_its_root() {
+    fn marks_navigation_state() {
         assert_eq!(home_state(Page::Home, false), NavState::Active);
         assert_eq!(home_state(Page::Search, false), NavState::Return);
         assert_eq!(home_state(Page::Mine, false), NavState::Idle);
         assert_eq!(home_state(Page::Home, true), NavState::Return);
         assert_eq!(home_state(Page::Search, true), NavState::Return);
         assert_eq!(home_state(Page::Mine, true), NavState::Idle);
-    }
 
-    #[test]
-    fn mine_returns_only_from_its_own_spaces() {
         assert_eq!(mine_state(Page::Mine, false), NavState::Active);
         assert_eq!(mine_state(Page::Mine, true), NavState::Return);
         assert_eq!(mine_state(Page::Home, false), NavState::Idle);

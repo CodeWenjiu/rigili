@@ -393,26 +393,19 @@ fn decoded_bytes(image: &RenderImage) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{Tier, cover_budget, decoded_bytes};
-
-    #[test]
-    fn tiers_are_indexed_in_declaration_order() {
-        for (index, tier) in Tier::ALL.iter().enumerate() {
-            assert_eq!(*tier as usize, index);
-        }
-    }
     use gpui_kit::RenderImage;
     use image::{Frame, Rgba, RgbaImage};
 
     #[test]
-    fn counts_decoded_pixels() {
+    fn tiers_index_and_bound_decoded_bytes() {
+        for (index, tier) in Tier::ALL.iter().enumerate() {
+            assert_eq!(*tier as usize, index);
+        }
+
         let frame = Frame::new(RgbaImage::from_pixel(40, 30, Rgba([0, 0, 0, 0])));
         let image = RenderImage::new([frame]);
-
         assert_eq!(decoded_bytes(&image), 40 * 30 * 4);
-    }
 
-    #[test]
-    fn keeps_few_storyboard_sheets() {
         let (budget, entries) = Tier::Storyboards.limits();
         assert_eq!(entries, 2);
         assert!(budget <= 32 * 1024 * 1024);

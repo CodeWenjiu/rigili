@@ -75,19 +75,17 @@ mod tests {
     }
 
     #[test]
-    fn reopens_the_last_watched_episode() {
+    fn picks_the_last_watched_or_first_playable_episode() {
         let episodes = [episode(1, "BV1"), episode(2, "BV2")];
         let progress = PgcProgress {
             last_ep_id: 2,
             last_time_seconds: 30.,
         };
+        assert_eq!(
+            target_episode(&episodes, Some(&progress)).map(|ep| ep.ep_id),
+            Some(2)
+        );
 
-        let picked = target_episode(&episodes, Some(&progress)).expect("episode");
-        assert_eq!(picked.ep_id, 2);
-    }
-
-    #[test]
-    fn falls_back_to_the_first_playable_episode() {
         let episodes = [episode(1, ""), episode(2, "BV2")];
         assert_eq!(target_episode(&episodes, None).map(|ep| ep.ep_id), Some(2));
 
@@ -102,7 +100,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_the_season_and_episode_identity() {
+    fn keeps_the_episode_identity_and_title() {
         let video = episode_open_video(
             "鬼灭之刃 柱训练篇".into(),
             47_836,
@@ -125,10 +123,7 @@ mod tests {
                 season_id: 47_836,
             })
         );
-    }
 
-    #[test]
-    fn falls_back_to_the_season_title_for_a_plain_episode() {
         let video = episode_open_video(
             "某电影".into(),
             7,

@@ -270,20 +270,15 @@ mod tests {
     }
 
     #[test]
-    fn matches_dynamic_text_author_and_video_title() {
+    fn matches_dynamic_sources() {
         let item = dynamic("今天聊聊 Rust", "小明", Some("GPUI 入门"));
-
         assert!(dynamic_matches(&item, "rust"));
         assert!(dynamic_matches(&item, "小明"));
         assert!(dynamic_matches(&item, "gpui"));
         assert!(!dynamic_matches(&item, "kotlin"));
-    }
 
-    #[test]
-    fn matches_forwarded_dynamic() {
         let mut item = dynamic("转发", "UP主", None);
         item.orig = Some(Box::new(dynamic("", "", Some("被转发的视频"))));
-
         assert!(dynamic_matches(&item, "被转发"));
     }
 }

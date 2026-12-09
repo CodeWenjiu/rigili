@@ -238,15 +238,12 @@ mod tests {
     }
 
     #[test]
-    fn caps_thumbnail_requests_at_the_bucket_limit() {
+    fn thumbnails_follow_the_requested_size() {
         assert_eq!(thumbnail_width(px(50.), 1.), 160);
         assert_eq!(thumbnail_width(px(300.), 1.), 320);
         assert_eq!(thumbnail_width(px(300.), 2.), 608);
         assert_eq!(thumbnail_width(px(900.), 2.), 640);
-    }
 
-    #[test]
-    fn thumbnail_bytes_follow_the_requested_size() {
         assert_eq!(thumb_bytes(320), 320 * 180 * 4);
         assert_eq!(thumb_bytes(640), 640 * 360 * 4);
     }

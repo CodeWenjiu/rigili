@@ -54,7 +54,7 @@ mod tests {
     use gpui_kit::AssetSource;
 
     #[test]
-    fn serves_default_and_extra_icons() {
+    fn serves_every_bundled_icon() {
         assert!(AppAssets.load("icons/play.svg").unwrap().is_some());
         assert!(AppAssets.load("icons/clock.svg").unwrap().is_some());
         assert!(AppAssets.load("icons/mail.svg").unwrap().is_some());
@@ -64,10 +64,7 @@ mod tests {
         assert!(AppAssets.load("icons/sticker.svg").unwrap().is_some());
         assert!(AppAssets.load("icons/list-video.svg").unwrap().is_some());
         assert!(AppAssets.load("icons/zoom-in.svg").unwrap().is_none());
-    }
 
-    #[test]
-    fn serves_every_icon_the_app_draws() {
         use gpui_kit::assets::IconName;
 
         for icon in [

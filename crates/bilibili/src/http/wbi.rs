@@ -125,12 +125,9 @@ mod tests {
     }
 
     #[test]
-    fn builds_mixin_key() {
-        assert_eq!(signer().mixin_key, "ea1db124af3c7062474693fa704f4ff8");
-    }
-
-    #[test]
     fn signs_sorted_query() {
+        assert_eq!(signer().mixin_key, "ea1db124af3c7062474693fa704f4ff8");
+
         let params = vec![
             ("foo".to_owned(), "114".to_owned()),
             ("bar".to_owned(), "514".to_owned()),

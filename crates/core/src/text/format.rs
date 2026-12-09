@@ -191,21 +191,15 @@ mod tests {
     }
 
     #[test]
-    fn formats_counts() {
+    fn formats_counts_and_playback_positions() {
         assert_eq!(format_count(999), "999");
         assert_eq!(format_count(12_345), "1.2万");
         assert_eq!(format_count(123_456_789), "1.2亿");
-    }
 
-    #[test]
-    fn formats_list_durations() {
         assert_eq!(format_duration(0), "00:00");
         assert_eq!(format_duration(156), "02:36");
         assert_eq!(format_duration(3_600), "1:00:00");
-    }
 
-    #[test]
-    fn formats_playback_clock() {
         assert_eq!(format_clock(0.0), "0:00");
         assert_eq!(format_clock(65.4), "1:05");
         assert_eq!(format_clock(65.9), "1:05");
@@ -216,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn formats_publish_dates() {
+    fn formats_dates_and_relative_times() {
         assert_eq!(format_date(1_762_646_400), "11-9");
         assert_eq!(format_ymd(1_762_646_400), "2025-11-09");
         assert_eq!(format_datetime(1_762_646_400), "2025-11-09 08:00");
@@ -224,10 +218,7 @@ mod tests {
             format_datetime(1_762_646_400 + 13 * 3600 + 16 * 60),
             "2025-11-09 21:16"
         );
-    }
 
-    #[test]
-    fn formats_comment_times() {
         let now = 1_762_646_400;
         assert_eq!(
             format_comment_time_at(now - 600, "10分钟前发布", now),
@@ -254,11 +245,7 @@ mod tests {
             "2025-11-05"
         );
         assert_eq!(format_comment_time_at(0, "", now), "");
-    }
 
-    #[test]
-    fn formats_message_times() {
-        let now = 1_762_646_400;
         assert_eq!(format_message_time_at(now, now), "08:00");
         assert_eq!(format_message_time_at(now - 86_400, now), "昨天");
         assert_eq!(format_message_time_at(now - 39 * 86_400, now), "10月1日");

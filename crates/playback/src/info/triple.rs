@@ -187,7 +187,7 @@ mod tests {
     use super::TriplePlan;
 
     #[test]
-    fn plans_only_the_parts_that_are_missing() {
+    fn plans_only_the_missing_parts_within_the_coin_limit() {
         assert_eq!(
             TriplePlan::new(false, 0, false),
             TriplePlan {
@@ -205,10 +205,7 @@ mod tests {
             }
         );
         assert!(TriplePlan::new(true, 2, true).is_empty());
-    }
 
-    #[test]
-    fn never_asks_for_more_than_two_coins() {
         assert_eq!(TriplePlan::new(true, 0, true).coins, 2);
         assert_eq!(TriplePlan::new(true, 1, true).coins, 1);
         assert_eq!(TriplePlan::new(true, 2, true).coins, 0);

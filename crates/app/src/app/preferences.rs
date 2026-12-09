@@ -234,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn records_keywords_most_recent_first_and_dedupes() {
+    fn tracks_recent_keywords() {
         let mut preferences = Preferences::default();
         preferences.insert_search("first");
         preferences.insert_search("second");
@@ -242,17 +242,9 @@ mod tests {
 
         assert_eq!(preferences.search_history, ["first", "second"]);
         assert!(!preferences.insert_search("   "));
-        assert_eq!(preferences.search_history, ["first", "second"]);
         assert!(!preferences.insert_search("first"));
-    }
 
-    #[test]
-    fn removes_a_single_keyword() {
-        let mut preferences = Preferences::default();
-        for keyword in ["first", "second", "third"] {
-            preferences.insert_search(keyword);
-        }
-
+        assert!(preferences.insert_search("third"));
         assert!(preferences.remove_search("second"));
         assert_eq!(preferences.search_history, ["third", "first"]);
         assert!(!preferences.remove_search("missing"));
