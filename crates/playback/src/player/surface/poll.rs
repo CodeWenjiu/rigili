@@ -107,7 +107,11 @@ impl PlayerView {
             {
                 self.speed_target = None;
             }
-            self.play_anchor = Some((self.status.time_pos, Instant::now()));
+            // Pausing must leave the animation clock where the last frame was
+            // drawn; the engine's pause position trails it by a poll tick.
+            if !self.status.paused {
+                self.play_anchor = Some((self.status.time_pos, Instant::now()));
+            }
             if ended && !self.live {
                 cx.emit(PlayerEvent::Ended);
             }

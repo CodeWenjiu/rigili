@@ -471,7 +471,15 @@ impl State {
                     if self.loading {
                         self.pending_pause = !paused;
                     }
-                    mutate_status(status, |status| status.paused = !paused);
+                    // The periodic snapshot can be a tick old; publish the
+                    // position the pause landed on so nobody sees a stale time.
+                    let position = mpv.get_property_double("time-pos");
+                    mutate_status(status, |status| {
+                        status.paused = !paused;
+                        if let Some(position) = position {
+                            status.time_pos = position;
+                        }
+                    });
                 }
             }
             Command::Stop => {
