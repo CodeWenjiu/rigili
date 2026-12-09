@@ -245,6 +245,9 @@ impl InfoPanel {
 
     pub(crate) fn toggle_description(&mut self, cx: &mut Context<Self>) {
         self.description_expanded = !self.description_expanded;
+        if self.description_expanded {
+            self.load_tags(cx);
+        }
         cx.notify();
     }
 
@@ -432,6 +435,11 @@ impl InfoPanel {
                     details.description.clone(),
                 ))
         });
+        let expanded_tags = if expanded {
+            self.render_tags(cx)
+        } else {
+            None
+        };
 
         let pages = (details.pages.len() > 1).then(|| self.render_pages(details, cx));
 
@@ -638,6 +646,7 @@ impl InfoPanel {
                             .when_some(expanded_description, |this, description| {
                                 this.child(description)
                             })
+                            .when_some(expanded_tags, |this, tags| this.child(tags))
                             .when_some(self.refresh_error.clone(), |this, error| {
                                 this.child(div().text_xs().text_color(danger).child(error))
                             })

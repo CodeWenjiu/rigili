@@ -26,6 +26,18 @@ pub struct PopularVideo {
     #[serde(default)]
     pub stat: Stat,
 }
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct VideoTag {
+    #[serde(default)]
+    pub tag_id: u64,
+    #[serde(default)]
+    pub tag_name: String,
+    #[serde(default)]
+    pub tag_type: String,
+    #[serde(default)]
+    pub jump_url: String,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct VideoInfo {
     pub bvid: String,
@@ -516,7 +528,7 @@ pub struct RecommendVideo {
 mod tests {
     use super::{
         ArchiveRelation, Dash, DashAudio, DashVideo, PlayerInfo, RecommendVideo, SubtitleFile,
-        VideoDetail, VideoShot,
+        VideoDetail, VideoShot, VideoTag,
     };
 
     fn video(codecid: u32, bandwidth: u64) -> DashVideo {
@@ -863,6 +875,13 @@ mod tests {
         assert!(relation.favorite);
         assert!(!relation.attention);
         assert_eq!(relation.coin, 2);
+
+        let tags: Vec<VideoTag> = serde_json::from_str(
+            r#"[{"tag_id":1,"tag_name":"原创","tag_type":"old_channel","jump_url":""}]"#,
+        )
+        .unwrap();
+        assert_eq!(tags[0].tag_name, "原创");
+        assert_eq!(tags[0].tag_type, "old_channel");
 
         let shot: VideoShot = serde_json::from_str(
             r#"{

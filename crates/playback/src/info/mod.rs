@@ -9,6 +9,7 @@ rigili_macro::mod_prv!(
     nav,
     playlist,
     render,
+    tags,
     triple
 );
 
@@ -74,6 +75,9 @@ pub(super) enum InfoEvent {
     OpenSpace {
         mid: u64,
         name: String,
+    },
+    Search {
+        keyword: String,
     },
     PlayPlaylistEntry(PlaybackRequest),
     PlaylistChanged,
@@ -169,6 +173,11 @@ pub(super) struct InfoPanel {
     related_generation: u64,
     related_seen: HashSet<String>,
     description_expanded: bool,
+    tags: Vec<String>,
+    tags_loaded: bool,
+    tags_loading: bool,
+    tags_error: Option<String>,
+    tags_generation: u64,
     follow: FlagState,
     followers: Option<u64>,
     owner_likes: Option<u64>,
@@ -312,6 +321,11 @@ impl InfoPanel {
             related_generation: 0,
             related_seen: HashSet::new(),
             description_expanded: false,
+            tags: Vec::new(),
+            tags_loaded: false,
+            tags_loading: false,
+            tags_error: None,
+            tags_generation: 0,
             follow: FlagState::default(),
             followers: None,
             owner_likes: None,
@@ -402,6 +416,7 @@ impl InfoPanel {
         self.related_seen.clear();
         self.reset_related_layout();
         self.description_expanded = false;
+        self.reset_tags();
         self.follow = FlagState::default();
         self.followers = None;
         self.owner_likes = None;
@@ -433,7 +448,12 @@ impl InfoPanel {
         let cid = info.cid;
         let details = VideoDetails::new(info);
         let pages = details.pages.clone();
+        let bvid = details.bvid.clone();
+        let previous_bvid = self.details.as_ref().map(|details| details.bvid.clone());
         self.details = Some(Arc::new(details));
+        if previous_bvid.as_ref() != Some(&bvid) {
+            self.reset_tags();
+        }
         if !pages.iter().any(|page| Some(page.cid) == self.selected_cid) {
             self.selected_cid = Some(cid);
         }

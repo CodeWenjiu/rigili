@@ -1,6 +1,6 @@
 use gpui_kit::*;
 
-use rigili_core::{FocusMain, OpenSpace};
+use rigili_core::{FocusMain, OpenSearch, OpenSpace};
 use rigili_playback::{PlaybackRequest, PlaylistAdd, PlayerWindow};
 
 use super::MainView;
@@ -9,6 +9,7 @@ pub(super) struct Playback {
     handle: AnyWindowHandle,
     view: Entity<PlayerWindow>,
     _space_sub: Subscription,
+    _search_sub: Subscription,
     _focus_sub: Subscription,
 }
 
@@ -20,12 +21,23 @@ impl Playback {
         cx: &mut App,
     ) -> Result<Self> {
         let (handle, view) = rigili_playback::open(request, cx)?;
+        let space_main = main.clone();
         let space_sub = cx.subscribe(&view, move |_, event: &OpenSpace, cx| {
             let request = event.clone();
-            let main = main.clone();
+            let main = space_main.clone();
             let _ = main_window.update(cx, |_, window, cx| {
                 if let Some(main) = main.upgrade() {
                     main.update(cx, |main, cx| main.open_space(request, window, cx));
+                }
+                window.activate_window();
+            });
+        });
+        let search_sub = cx.subscribe(&view, move |_, event: &OpenSearch, cx| {
+            let keyword = event.keyword.clone();
+            let main = main.clone();
+            let _ = main_window.update(cx, |_, window, cx| {
+                if let Some(main) = main.upgrade() {
+                    main.update(cx, |main, cx| main.open_search(keyword, window, cx));
                 }
                 window.activate_window();
             });
@@ -37,6 +49,7 @@ impl Playback {
             handle,
             view,
             _space_sub: space_sub,
+            _search_sub: search_sub,
             _focus_sub: focus_sub,
         })
     }

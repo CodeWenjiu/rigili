@@ -55,4 +55,9 @@ pub struct OpenSpace {
 }
 
 #[derive(Clone)]
+pub struct OpenSearch {
+    pub keyword: String,
+}
+
+#[derive(Clone)]
 pub struct FocusMain;

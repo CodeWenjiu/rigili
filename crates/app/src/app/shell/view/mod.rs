@@ -282,6 +282,15 @@ impl MainView {
         cx.notify();
     }
 
+    pub(super) fn open_search(
+        &mut self,
+        keyword: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pick_search(keyword, window, cx);
+    }
+
     pub(super) fn toggle_my_space(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(user) = rigili_core::login::user(cx) else {
             return;

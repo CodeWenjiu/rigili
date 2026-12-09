@@ -1,9 +1,11 @@
 use crate::{
     ApiError, Client, EpisodeId, PlayerInfo, SubtitleFile, VideoDetail, VideoInfo, VideoShot,
+    VideoTag,
 };
 
 const VIEW_URL: &str = "https://api.bilibili.com/x/web-interface/view";
 const DETAIL_URL: &str = "https://api.bilibili.com/x/web-interface/view/detail";
+const TAGS_URL: &str = "https://api.bilibili.com/x/web-interface/view/detail/tag";
 const VIDEOSHOT_URL: &str = "https://api.bilibili.com/x/player/videoshot";
 const PLAYER_URL: &str = "https://api.bilibili.com/x/player/wbi/v2";
 
@@ -14,6 +16,11 @@ impl Client {
 
     pub async fn video_detail(&self, bvid: &str) -> Result<VideoDetail, ApiError> {
         self.get_json(DETAIL_URL, &[("bvid", bvid.to_owned())])
+            .await
+    }
+
+    pub async fn video_tags(&self, bvid: &str) -> Result<Vec<VideoTag>, ApiError> {
+        self.get_json(TAGS_URL, &[("bvid", bvid.to_owned())])
             .await
     }
 

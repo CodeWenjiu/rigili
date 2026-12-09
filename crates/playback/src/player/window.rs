@@ -19,7 +19,7 @@ use rigili_bilibili::{
 use rigili_core::client;
 use rigili_core::format_duration;
 use rigili_core::runtime::{ApiTaskError, spawn_api};
-use rigili_core::{FocusMain, OpenSpace};
+use rigili_core::{FocusMain, OpenSearch, OpenSpace};
 use rigili_core::{api_error_message, api_task_error_message};
 
 const INFO_MIN_WINDOW: Pixels = px(1000.);
@@ -123,6 +123,7 @@ struct StreamTarget {
 }
 
 impl EventEmitter<OpenSpace> for PlayerWindow {}
+impl EventEmitter<OpenSearch> for PlayerWindow {}
 impl EventEmitter<FocusMain> for PlayerWindow {}
 
 impl PlayerWindow {
@@ -259,6 +260,9 @@ impl PlayerWindow {
             InfoEvent::OpenSpace { mid, name } => cx.emit(OpenSpace {
                 mid: *mid,
                 name: name.clone(),
+            }),
+            InfoEvent::Search { keyword } => cx.emit(OpenSearch {
+                keyword: keyword.clone(),
             }),
             InfoEvent::PlayPlaylistEntry(request) => {
                 self.start_active(request.clone(), cx);
