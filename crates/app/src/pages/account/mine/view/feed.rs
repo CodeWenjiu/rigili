@@ -10,7 +10,7 @@ use rigili_core::client;
 use rigili_core::runtime::spawn_api;
 
 use crate::shared::browse::grid::VideoCard;
-use crate::shared::browse::paging::{Page, spawn_first, spawn_more};
+use crate::shared::browse::paging::{Page, spawn_first, spawn_more, spawn_refresh};
 
 const BANGUMI_PAGE_SIZE: usize = 20;
 
@@ -76,6 +76,28 @@ impl MineView {
             }
             MineTab::Offline => {}
         }
+    }
+
+    pub(crate) fn refresh_on_enter(&mut self, cx: &mut Context<Self>) {
+        if self.user_mid.is_none() || self.tab != MineTab::History || !self.history.needs_refresh()
+        {
+            return;
+        }
+        let client = match self.cached_client(cx) {
+            Ok(client) => client,
+            Err(_) => return,
+        };
+
+        spawn_refresh(
+            self,
+            cx,
+            |this| &mut this.history,
+            |card: &VideoCard| card.bvid().to_owned(),
+            move || async move {
+                let page = client.history(0, 0).await?;
+                Ok(history_page(page))
+            },
+        );
     }
 
     pub(super) fn reload_tab(&mut self, tab: MineTab, cx: &mut Context<Self>) {

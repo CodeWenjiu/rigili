@@ -133,6 +133,43 @@ impl<T, M: Clone> Paged<T, M> {
         !self.loaded && !self.loading && self.error.is_none()
     }
 
+    pub(crate) fn needs_refresh(&self) -> bool {
+        self.loaded && !self.loading
+    }
+
+    pub(crate) fn begin_refresh(&mut self) -> Option<u64> {
+        if !self.needs_refresh() {
+            return None;
+        }
+        self.generation += 1;
+        self.loading = true;
+        self.loading_more = false;
+        self.more_error = None;
+        self.error = None;
+        Some(self.generation)
+    }
+
+    pub(crate) fn apply_refresh(&mut self, page: Page<T, M>, key: impl Fn(&T) -> String) {
+        self.loading = false;
+        self.loaded = true;
+        self.error = None;
+        self.more_error = None;
+        self.has_more = page.has_more;
+        self.meta = page.meta;
+        let fresh = index_by(&page.items, &key);
+        let mut items = page.items;
+        items.extend(self.items.drain(..).filter(|item| !fresh.contains(&key(item))));
+        self.items = items;
+        self.seen = index_by(&self.items, key);
+    }
+
+    pub(crate) fn fail_refresh(&mut self, message: String) {
+        self.loading = false;
+        if self.items.is_empty() {
+            self.error = Some(message);
+        }
+    }
+
     pub(crate) fn footer_visible(&self) -> bool {
         self.loading_more || self.more_error.is_some()
     }
@@ -185,6 +222,38 @@ where
     });
 
     generation
+}
+
+pub(crate) fn spawn_refresh<V, T, M, F, S>(
+    this: &mut V,
+    cx: &mut Context<V>,
+    slot: S,
+    key: impl Fn(&T) -> String + 'static,
+    fetch: impl FnOnce() -> F,
+) where
+    V: 'static,
+    T: Send + 'static,
+    M: Clone + Send + 'static,
+    S: for<'a> Fn(&'a mut V) -> &'a mut Paged<T, M> + Copy + 'static,
+    F: Future<Output = Result<Page<T, M>, ApiError>> + Send + 'static,
+{
+    let Some(generation) = slot(this).begin_refresh() else {
+        return;
+    };
+    let future = fetch();
+    cx.notify();
+
+    spawn_api(cx, future, move |this, result, cx| {
+        let state = slot(this);
+        if !state.is_current(generation) {
+            return;
+        }
+        match result {
+            Ok(page) => state.apply_refresh(page, key),
+            Err(error) => state.fail_refresh(api_task_error_message(error, cx)),
+        }
+        cx.notify();
+    });
 }
 
 pub(crate) fn spawn_more<V, T, M, F, S, A>(
@@ -260,6 +329,10 @@ pub(crate) fn dedupe_by<T>(
 mod tests {
     use super::{Page, Paged, append_unique_by, index_by};
 
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
     #[test]
     fn replaces_the_first_page_and_dedupes_appends() {
         let mut state = Paged::<String, u32>::new();
@@ -286,6 +359,56 @@ mod tests {
         assert_eq!(state.meta, 2);
         assert!(!state.loading_more);
         assert!(!state.has_more);
+    }
+
+    #[test]
+    fn refresh_merges_the_first_page_without_clearing_items() {
+        let mut state = Paged::<String, u32>::new();
+        assert!(state.begin_refresh().is_none());
+        state.reset(0);
+        state.apply_first_unique(Page::new(strings(&["a", "b", "c"]), true, 1), |item| {
+            item.clone()
+        });
+
+        let generation = state.begin_refresh().expect("refresh");
+        assert!(state.loading);
+        state.apply_refresh(Page::new(strings(&["c", "d"]), true, 2), |item| item.clone());
+
+        assert_eq!(state.generation, generation);
+        assert_eq!(state.items, ["c", "d", "a", "b"]);
+        assert_eq!(state.meta, 2);
+        assert!(state.loaded);
+        assert!(!state.loading);
+    }
+
+    #[test]
+    fn refresh_drops_an_in_flight_more_request() {
+        let mut state = Paged::<String, u32>::new();
+        state.reset(0);
+        state.apply_first_unique(Page::new(strings(&["a"]), true, 1), |item| item.clone());
+        assert!(state.start_more().is_some());
+        assert!(state.begin_refresh().is_some());
+        assert!(!state.loading_more);
+        assert!(state.start_more().is_none());
+    }
+
+    #[test]
+    fn refresh_failure_keeps_loaded_items_visible() {
+        let mut state = Paged::<String, u32>::new();
+        state.reset(0);
+        state.apply_first_unique(Page::new(strings(&["a"]), true, 1), |item| item.clone());
+        state.begin_refresh();
+        state.fail_refresh("错误".into());
+        assert_eq!(state.items, ["a"]);
+        assert!(state.error.is_none());
+        assert!(!state.loading);
+
+        let mut empty = Paged::<String, u32>::new();
+        empty.reset(0);
+        empty.apply_first(Page::new(strings(&[]), false, 0));
+        empty.begin_refresh();
+        empty.fail_refresh("错误".into());
+        assert_eq!(empty.error.as_deref(), Some("错误"));
     }
 
     #[test]

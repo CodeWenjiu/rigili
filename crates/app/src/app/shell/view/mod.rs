@@ -380,6 +380,8 @@ impl MainView {
         }
         self.page = Page::Mine;
         self.spaces.clear();
+        self.mine
+            .update(cx, |mine, cx| mine.refresh_on_enter(cx));
         cx.notify();
     }
 
