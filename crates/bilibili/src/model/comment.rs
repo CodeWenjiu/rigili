@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::null_or_default;
 
-fn deserialize_id<'de, D>(deserializer: D) -> Result<u64, D::Error>
+pub(crate) fn deserialize_id<'de, D>(deserializer: D) -> Result<u64, D::Error>
 where
     D: serde::Deserializer<'de>,
 {

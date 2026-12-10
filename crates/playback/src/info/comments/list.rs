@@ -260,6 +260,9 @@ impl InfoPanel {
             && has_hidden_replies(comment, previews.len());
 
         let logged_in = client::get(cx).is_ok_and(|client| client.has_session());
+        let up = self.details.as_deref().is_some_and(|details| {
+            details.owner_mid != 0 && details.owner_mid == comment.member.mid
+        });
         let liked = comment.liked();
         let weak = cx.entity().downgrade();
         let like = match self.aid().filter(|_| logged_in) {
@@ -331,6 +334,7 @@ impl InfoPanel {
                 CommentCard::new(comment)
                     .avatar_size(avatar_size)
                     .selectable(true)
+                    .up(up)
                     .open(open)
                     .like(Some(like))
                     .reply(reply)

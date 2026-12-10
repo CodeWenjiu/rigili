@@ -35,6 +35,7 @@ pub struct Identity {
     name_size: Pixels,
     name_color: Option<Hsla>,
     level: Option<u32>,
+    badge: Option<AnyElement>,
     detail: Option<AnyElement>,
     open: Option<Open>,
 }
@@ -47,6 +48,7 @@ impl Identity {
             name_size: px(14.),
             name_color: None,
             level: None,
+            badge: None,
             detail: None,
             open: None,
         }
@@ -69,6 +71,12 @@ impl Identity {
 
     pub fn level(mut self, level: u32) -> Self {
         self.level = Some(level);
+        self
+    }
+
+    /// Rendered between the name and the level, such as an uploader tag.
+    pub fn badge(mut self, badge: impl IntoElement) -> Self {
+        self.badge = Some(badge.into_any_element());
         self
     }
 
@@ -104,6 +112,7 @@ impl Identity {
             .items_center()
             .gap_2()
             .child(name)
+            .when_some(self.badge, |this, badge| this.child(badge))
             .when_some(self.level.filter(|level| *level > 0), |this, level| {
                 this.child(
                     div()

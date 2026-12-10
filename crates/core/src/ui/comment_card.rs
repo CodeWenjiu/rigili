@@ -45,6 +45,7 @@ pub struct CommentCard<'a> {
     comment: &'a Comment,
     avatar_size: Pixels,
     selectable: bool,
+    up: bool,
     open: Option<user::Open>,
     like: Option<CommentLike>,
     reply: Option<Action>,
@@ -85,6 +86,7 @@ impl<'a> CommentCard<'a> {
             comment,
             avatar_size: px(28.),
             selectable: false,
+            up: false,
             open: None,
             like: Some(CommentLike::new(comment.liked(), comment.like)),
             reply: None,
@@ -100,6 +102,11 @@ impl<'a> CommentCard<'a> {
 
     pub fn selectable(mut self, selectable: bool) -> Self {
         self.selectable = selectable;
+        self
+    }
+
+    pub fn up(mut self, up: bool) -> Self {
+        self.up = up;
         self
     }
 
@@ -133,6 +140,7 @@ impl<'a> CommentCard<'a> {
             comment,
             avatar_size,
             selectable,
+            up,
             open,
             like,
             reply,
@@ -149,6 +157,11 @@ impl<'a> CommentCard<'a> {
             .name_color(primary)
             .level(member.level_info.current_level)
             .open(open.clone());
+        let identity = if up {
+            identity.badge(up_badge(comment.rpid, cx))
+        } else {
+            identity
+        };
 
         let has_emotes = comment
             .content
@@ -293,6 +306,21 @@ impl<'a> CommentCard<'a> {
             )
             .into_any_element()
     }
+}
+
+fn up_badge(rpid: u64, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    div()
+        .id(ElementId::NamedInteger("comment-up-badge".into(), rpid))
+        .test_support()
+        .flex_shrink_0()
+        .px_1()
+        .rounded(px(3.))
+        .bg(theme.primary)
+        .text_color(theme.primary_foreground)
+        .text_xs()
+        .child("UP")
+        .into_any_element()
 }
 
 fn like_element(
@@ -515,6 +543,7 @@ mod tests {
                     |_, cx| {
                         cx.new(|_| CardFixture {
                             comment: Comment::default(),
+                            up: false,
                         })
                     },
                 )
@@ -552,6 +581,7 @@ mod tests {
                     |_, cx| {
                         cx.new(|_| CardFixture {
                             comment: Comment::default(),
+                            up: false,
                         })
                     },
                 )
@@ -611,12 +641,14 @@ mod tests {
 
     struct CardFixture {
         comment: Comment,
+        up: bool,
     }
 
     impl Render for CardFixture {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let action: super::Action = Rc::new(|_, _| {});
             CommentCard::new(&self.comment)
+                .up(self.up)
                 .collapse(Some(CommentCollapse::new(false, px(320.), action)))
                 .render(window, cx)
         }
@@ -649,7 +681,10 @@ mod tests {
                         ..Default::default()
                     },
                     cx,
-                    |_, cx| cx.new(|_| CardFixture { comment: long_comment() }),
+                    |_, cx| cx.new(|_| CardFixture {
+                        comment: long_comment(),
+                        up: false,
+                    }),
                 )
             })
             .expect("open comment card window");
@@ -667,5 +702,38 @@ mod tests {
         assert!(toggle.top() >= actions.top());
         assert!(toggle.bottom() <= actions.bottom());
         assert!(toggle.right() + px(1.) >= actions.right());
+    }
+
+    #[gpui_kit::test]
+    fn marks_the_uploader_badge_when_requested(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            size(px(600.), px(300.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    |_, cx| {
+                        cx.new(|_| CardFixture {
+                            comment: long_comment(),
+                            up: true,
+                        })
+                    },
+                )
+            })
+            .expect("open comment card window");
+
+        let badge = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.find(("comment-up-badge", 42u64)).bounds()
+            })
+            .expect("render uploader badge");
+        assert!(badge.size.width > px(0.));
     }
 }

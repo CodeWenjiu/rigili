@@ -264,12 +264,15 @@ impl CommentsView {
             .collect::<Vec<_>>();
         let weak = cx.entity().downgrade();
         let rpid = comment.rpid;
+        let up = self.dynamic.author().mid != 0
+            && self.dynamic.author().mid == comment.member.mid;
         let expanded = self.expanded.contains(&rpid);
         let collapse: CardAction = std::rc::Rc::new(move |_, cx| {
             let _ = weak.update(cx, |this, cx| this.toggle_expanded(rpid, row, cx));
         });
         let card = CommentCard::new(comment)
             .avatar_size(if depth == 0 { px(32.) } else { px(24.) })
+            .up(up)
             .collapse(Some(CommentCollapse::new(expanded, width, collapse)));
         let card = if comment.rcount > 0 {
             card.footer(div().child(format!("{} 条回复", format_count(comment.rcount))))

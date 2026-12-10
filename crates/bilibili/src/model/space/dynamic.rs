@@ -1,5 +1,7 @@
 use serde::Deserialize;
 
+use crate::model::comment::deserialize_id;
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Dynamics {
     #[serde(default)]
@@ -44,6 +46,8 @@ pub struct DynamicModules {
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct DynamicAuthor {
+    #[serde(default, deserialize_with = "deserialize_id")]
+    pub mid: u64,
     #[serde(default)]
     pub name: String,
     #[serde(default)]
@@ -279,7 +283,7 @@ mod tests {
                     "id_str": "1",
                     "type": "DYNAMIC_TYPE_FORWARD",
                     "modules": {
-                        "module_author": {"name": "UP", "face": "face.jpg", "pub_time": "6月7日", "pub_ts": "1780837029"},
+                        "module_author": {"mid": 123, "name": "UP", "face": "face.jpg", "pub_time": "6月7日", "pub_ts": "1780837029"},
                         "module_dynamic": {"desc": {"text": "转发理由"}},
                         "module_stat": {"comment": {"count": 1}, "forward": {"count": 2}, "like": {"count": 10}}
                     },
@@ -302,6 +306,7 @@ mod tests {
         assert!(page.has_more);
 
         let item = &page.items[0];
+        assert_eq!(item.author().mid, 123);
         assert_eq!(item.author().name, "UP");
         assert_eq!(item.text(), "转发理由");
         assert_eq!(item.forward_tip(), Some("源动态已被作者删除"));
