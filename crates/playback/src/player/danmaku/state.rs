@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use gpui_kit::*;
-use rigili_bilibili::{Danmaku, DanmakuMode};
+use rigili_bilibili::{Danmaku, DanmakuMode, hash_mid};
 
 use crate::settings::DanmakuSettings;
 
@@ -32,6 +32,7 @@ pub(super) struct DanmakuState {
     active: Vec<ActiveDanmaku>,
     settings: DanmakuSettings,
     font_family: SharedString,
+    up_hash: Option<u32>,
     dirty: bool,
 }
 
@@ -42,6 +43,7 @@ pub(super) struct ActiveDanmaku {
     pub(super) color: u32,
     pub(super) likes: u32,
     pub(super) liked: bool,
+    pub(super) is_up: bool,
     pub(super) position: (f32, f32),
     pub(super) width: f32,
     pub(super) start: f64,
@@ -59,6 +61,7 @@ pub(super) struct Pinned<'a> {
     pub(super) color: u32,
     pub(super) likes: u32,
     pub(super) liked: bool,
+    pub(super) is_up: bool,
     pub(super) font_size: f32,
     pub(super) position: (f32, f32),
     pub(super) width: f32,
@@ -80,12 +83,17 @@ impl DanmakuState {
         self.dirty = true;
     }
 
+    pub(super) fn set_up_mid(&mut self, mid: u64) {
+        self.up_hash = (mid != 0).then(|| hash_mid(mid));
+    }
+
     pub(super) fn clear(&mut self) {
         self.items = Arc::new(Vec::new());
         self.cursor = 0;
         self.last_time = None;
         self.active.clear();
         self.lanes.fill(0.);
+        self.up_hash = None;
         self.dirty = true;
     }
 
@@ -123,6 +131,7 @@ impl DanmakuState {
             color: item.color,
             likes: item.likes,
             liked: item.liked,
+            is_up: item.is_up,
             font_size: item.font_size,
             position: item.position,
             width: item.width,
@@ -381,7 +390,9 @@ impl DanmakuState {
         active: &mut Vec<ActiveDanmaku>,
     ) -> bool {
         let font_size = self.font_size(item.font_size);
-        let text_width = estimate_width(&item.text, font_size);
+        let is_up = self.up_hash.is_some_and(|hash| item.mid_hash == Some(hash));
+        let text_width =
+            estimate_width(&item.text, font_size) + if is_up { font_size * 2. } else { 0. };
         let scrolling = !matches!(item.mode, DanmakuMode::Top | DanmakuMode::Bottom);
 
         let free_for = if scrolling {
@@ -411,6 +422,7 @@ impl DanmakuState {
             color: item.color,
             likes: item.likes,
             liked: false,
+            is_up,
             position: (x, y),
             width: text_width,
             start: item.time,
@@ -508,7 +520,7 @@ fn is_wide(ch: char) -> bool {
 mod tests {
     use super::{DanmakuState, MAX_ACTIVE, MIN_ACTIVE, active_limit, is_discontinuity};
     use crate::settings::DanmakuSettings;
-    use rigili_bilibili::{Danmaku, DanmakuMode};
+    use rigili_bilibili::{Danmaku, DanmakuMode, hash_mid};
     use std::sync::Arc;
 
     #[test]
@@ -574,6 +586,7 @@ mod tests {
             font_size: 25,
             color: 0x00ff_ffff,
             likes: 0,
+            mid_hash: None,
             text: "hello".into(),
         };
         let mut state = DanmakuState {
@@ -602,6 +615,7 @@ mod tests {
             font_size: 25,
             color: 0x00ff_ffff,
             likes: 0,
+            mid_hash: None,
             text: "hello".into(),
         };
         let mut state = DanmakuState {
@@ -652,6 +666,7 @@ mod tests {
             font_size: 25,
             color: 0x00ff_ffff,
             likes: 0,
+            mid_hash: None,
             text: String::new(),
         };
         let mut state = DanmakuState {
@@ -703,6 +718,7 @@ mod tests {
             font_size: 25,
             color: 0x00ff_0000,
             likes: 9,
+            mid_hash: None,
             text: "hello".into(),
         };
         let mut active = Vec::new();
@@ -719,8 +735,34 @@ mod tests {
             font_size: 25,
             color: 0x00ff_ffff,
             likes: 0,
+            mid_hash: None,
             text: "world".into(),
         }
+    }
+
+    #[test]
+    fn marks_only_the_uploaders_danmaku() {
+        let mut state = DanmakuState {
+            area: Some((640., 360.)),
+            ..DanmakuState::default()
+        };
+        state.apply_metrics();
+        state.set_up_mid(123_456_789);
+        let item = |id, mid| Danmaku {
+            id,
+            time: 0.0,
+            mode: DanmakuMode::Scroll,
+            font_size: 25,
+            color: 0x00ff_ffff,
+            likes: 0,
+            mid_hash: Some(hash_mid(mid)),
+            text: format!("danmaku {id}"),
+        };
+        state.set_sorted(Arc::new(vec![item(1, 123_456_789), item(2, 42)]));
+        state.update(0.0, 640., 360.);
+
+        assert!(state.active.iter().any(|item| item.id == 1 && item.is_up));
+        assert!(state.active.iter().any(|item| item.id == 2 && !item.is_up));
     }
 
     #[test]

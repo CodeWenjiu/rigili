@@ -197,6 +197,10 @@ impl DanmakuLayer {
         self.sync_view(self.state.last_time());
     }
 
+    pub(super) fn set_up_mid(&mut self, mid: u64) {
+        self.state.set_up_mid(mid);
+    }
+
     pub(super) fn seek(&mut self, time: f64) {
         self.state.seek(time);
         self.frame.borrow_mut().jump_to(time);
@@ -252,6 +256,10 @@ impl PlayerView {
     pub(crate) fn set_danmaku(&mut self, items: Arc<Vec<Danmaku>>, cx: &mut Context<Self>) {
         self.danmaku_layer.set_sorted(items);
         cx.notify();
+    }
+
+    pub(crate) fn set_danmaku_owner(&mut self, mid: u64) {
+        self.danmaku_layer.set_up_mid(mid);
     }
 
     pub(super) fn update_danmaku(&mut self, time: f64, width: f32, height: f32) -> bool {
@@ -547,7 +555,7 @@ impl PlayerView {
         let (left, top) = pin.position;
         let id = ElementId::NamedInteger("danmaku-pinned".into(), pin.id);
         let text_bounds = self.pin_bounds.clone();
-        let text = div()
+        let mut text = div()
             .absolute()
             .left(px(left))
             .top(px(top))
@@ -555,13 +563,28 @@ impl PlayerView {
             .flex()
             .items_center()
             .font_family(pin.font_family.clone())
-            .on_prepaint(move |bounds, _, _| text_bounds.set(Some(bounds)))
-            .child(
+            .on_prepaint(move |bounds, _, _| text_bounds.set(Some(bounds)));
+        if pin.is_up {
+            let theme = cx.theme();
+            text = text.child(
                 div()
-                    .cursor(CursorStyle::IBeam)
                     .flex_shrink_0()
-                    .child(SelectableText::new(id, pin.text.to_owned()).text_style(style)),
+                    .h(line_height)
+                    .flex()
+                    .items_center()
+                    .bg(theme.primary)
+                    .text_color(theme.primary_foreground)
+                    .font_family(pin.font_family.clone())
+                    .text_size(px(pin.font_size))
+                    .child(" UP "),
             );
+        }
+        let text = text.child(
+            div()
+                .cursor(CursorStyle::IBeam)
+                .flex_shrink_0()
+                .child(SelectableText::new(id, pin.text.to_owned()).text_style(style)),
+        );
         let mut overlay = div().absolute().inset_0().overflow_hidden().child(text);
 
         if pin.id != 0 {
@@ -662,6 +685,7 @@ mod tests {
             font_size: 25,
             color: 0x00ff_ffff,
             likes: 0,
+            mid_hash: None,
             text: "hello".into(),
         }]));
         assert!(layer.update(0.0, 640., 360.));
@@ -698,6 +722,7 @@ mod tests {
             font_size: 25,
             color: 0x00ff_ffff,
             likes: 0,
+            mid_hash: None,
             text: "hello".into(),
         }]));
         let settings = DanmakuSettings {

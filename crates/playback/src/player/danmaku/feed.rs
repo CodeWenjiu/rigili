@@ -196,6 +196,7 @@ mod tests {
             font_size: 25,
             color: 0x00ff_ffff,
             likes: 0,
+            mid_hash: None,
             text: String::new(),
         };
         let mut segments = BTreeMap::new();

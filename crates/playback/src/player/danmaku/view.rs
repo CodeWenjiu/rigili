@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use gpui_kit::component::ActiveTheme;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -31,6 +32,7 @@ struct DanmakuItem {
     text: SharedString,
     font_size: f32,
     color: u32,
+    is_up: bool,
     top: f32,
     start: f64,
     scroll: bool,
@@ -80,6 +82,9 @@ struct ShapeKey {
     font_size: f32,
     color: u32,
     opacity: f32,
+    up: bool,
+    badge: Hsla,
+    badge_foreground: Hsla,
 }
 
 struct ShapedDanmaku {
@@ -134,6 +139,7 @@ impl DanmakuFrame {
                         text: item.text.clone(),
                         font_size: item.font_size,
                         color: item.color,
+                        is_up: item.is_up,
                         top: item.position.1,
                         start: item.start,
                         scroll: item.scroll,
@@ -192,6 +198,9 @@ fn paint(
         return;
     }
     let now = frame.clock.time();
+    let theme = cx.theme();
+    let badge = theme.primary;
+    let badge_foreground = theme.primary_foreground;
     let DanmakuFrame {
         items,
         clock,
@@ -213,6 +222,9 @@ fn paint(
                 font_size: item.font_size,
                 color: item.color,
                 opacity: *opacity,
+                up: item.is_up,
+                badge,
+                badge_foreground,
             };
             let shaped = shaped.entry(item.id).or_insert_with(|| {
                 shape(item.text.clone(), key, font_family, window)
@@ -262,12 +274,41 @@ fn shape(
     let font_size = px(key.font_size);
     let main_color: Hsla = rgb(key.color).into();
     let main_color = main_color.opacity(key.opacity);
-    let main = window.text_system().shape_line(
-        text.clone(),
-        font_size,
-        &[run(&text, font_family, main_color)],
-        None,
-    );
+    let main_font = font(font_family.clone());
+    let main = if key.up {
+        let prefix = " UP ";
+        let run_text = SharedString::from(format!("{prefix}{text}"));
+        window.text_system().shape_line(
+            run_text.clone(),
+            font_size,
+            &[
+                TextRun {
+                    len: prefix.len(),
+                    font: main_font.clone(),
+                    color: key.badge_foreground.opacity(key.opacity),
+                    background_color: Some(key.badge.opacity(key.opacity)),
+                    underline: None,
+                    strikethrough: None,
+                },
+                TextRun {
+                    len: run_text.len() - prefix.len(),
+                    font: main_font,
+                    color: main_color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                },
+            ],
+            None,
+        )
+    } else {
+        window.text_system().shape_line(
+            text.clone(),
+            font_size,
+            &[run(&text, font_family, main_color)],
+            None,
+        )
+    };
     ShapedDanmaku {
         key,
         width: f32::from(main.width()),
@@ -371,6 +412,59 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn paints_an_uploader_badge(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+
+        let mid = 123_456_789;
+        let mut state = super::DanmakuState::with_settings(
+            DanmakuSettings::default(),
+            "sans".into(),
+        );
+        state.set_up_mid(mid);
+        state.set_sorted(Arc::new(vec![Danmaku {
+            id: 1,
+            time: 0.,
+            mode: DanmakuMode::Scroll,
+            font_size: 25,
+            color: 0x00ff_ffff,
+            likes: 0,
+            mid_hash: Some(rigili_bilibili::hash_mid(mid)),
+            text: "hello".into(),
+        }]));
+        state.update(0.5, 640., 360.);
+
+        let frame = Rc::new(RefCell::new(DanmakuFrame::new("sans".into())));
+        frame.borrow_mut().sync(&state, 0.5, 1., true);
+
+        let harness_frame = frame.clone();
+        let (window, _harness) = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(500.), px(300.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |_, cx| cx.new(move |_| Harness { frame: harness_frame }),
+            )
+            .expect("open danmaku window")
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .expect("render uploader danmaku");
+
+        assert!(
+            frame.borrow().rendered_geometry(1).is_some(),
+            "an uploader danmaku must paint with its badge"
+        );
+    }
+
+    #[gpui_kit::test]
     fn paints_a_scrolling_danmaku(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
 
@@ -385,6 +479,7 @@ mod tests {
             font_size: 25,
             color: 0x00ff_ffff,
             likes: 0,
+            mid_hash: None,
             text: "hello\nworld".into(),
         }]));
         state.update(0.5, 640., 360.);

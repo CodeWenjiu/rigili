@@ -15,6 +15,7 @@ pub(super) struct DanmakuRequest {
     pub(super) aid: u64,
     pub(super) cid: u64,
     pub(super) duration: u64,
+    pub(super) owner_mid: u64,
 }
 
 impl PlayerWindow {
@@ -26,6 +27,7 @@ impl PlayerWindow {
             aid,
             cid,
             duration,
+            owner_mid,
         } = request;
         let Some(client) = self.client.clone() else {
             return;
@@ -34,6 +36,7 @@ impl PlayerWindow {
             return;
         }
         self.player.update(cx, |player, cx| {
+            player.set_danmaku_owner(owner_mid);
             player.set_danmaku_source(client.clone(), aid, bvid, cid, cx)
         });
         let demand = self.player.read(cx).danmaku_demand();
@@ -63,6 +66,7 @@ impl PlayerWindow {
             return;
         };
         let demand = self.player.read(cx).danmaku_demand();
+        self.player.update(cx, |player, _| player.set_danmaku_owner(0));
         self.tab_mut().danmaku_task = None;
 
         let (sender, receiver) = tokio::sync::watch::channel(Arc::new(Vec::new()));

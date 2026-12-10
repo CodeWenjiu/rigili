@@ -32,7 +32,39 @@ pub struct Danmaku {
     pub font_size: u8,
     pub color: u32,
     pub likes: u32,
+    pub mid_hash: Option<u32>,
     pub text: String,
+}
+
+/// The protobuf carries only a CRC32 of the sender's decimal mid, lowercase hex.
+pub fn hash_mid(mid: u64) -> u32 {
+    let mut value = 0xffff_ffffu32;
+    for byte in mid.to_string().bytes() {
+        value = CRC32_TABLE[((value ^ u32::from(byte)) & 0xff) as usize] ^ (value >> 8);
+    }
+    value ^ 0xffff_ffff
+}
+
+const CRC32_TABLE: [u32; 256] = crc32_table();
+
+const fn crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut index = 0;
+    while index < 256 {
+        let mut value = index as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            value = if value & 1 == 0 {
+                value >> 1
+            } else {
+                0xedb8_8320 ^ (value >> 1)
+            };
+            bit += 1;
+        }
+        table[index] = value;
+        index += 1;
+    }
+    table
 }
 
 #[derive(Clone, Copy, Debug, Error)]
@@ -64,6 +96,7 @@ fn parse_elem(bytes: &[u8]) -> Result<Option<Danmaku>, DanmakuError> {
     let mut font_size = 25;
     let mut color = 0x00ff_ffff;
     let mut likes = 0;
+    let mut mid_hash = None;
     let mut id_str = None;
     let mut text = String::new();
 
@@ -75,6 +108,11 @@ fn parse_elem(bytes: &[u8]) -> Result<Option<Danmaku>, DanmakuError> {
             (3, 0) => mode = reader.varint()? as u8,
             (4, 0) => font_size = reader.varint()?.clamp(1, u8::MAX as u64) as u8,
             (5, 0) => color = (reader.varint()? & 0x00ff_ffff) as u32,
+            (6, 2) => {
+                mid_hash = std::str::from_utf8(reader.length_delimited()?)
+                    .ok()
+                    .and_then(|value| u32::from_str_radix(value, 16).ok());
+            }
             (15, 0) => likes = reader.varint()?.min(u64::from(u32::MAX)) as u32,
             (7, 2) => {
                 text = std::str::from_utf8(reader.length_delimited()?)
@@ -104,6 +142,7 @@ fn parse_elem(bytes: &[u8]) -> Result<Option<Danmaku>, DanmakuError> {
         font_size,
         color,
         likes,
+        mid_hash,
         text,
     }))
 }
@@ -178,7 +217,7 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Danmaku, DanmakuMode, parse_segment};
+    use super::{Danmaku, DanmakuMode, hash_mid, parse_segment};
 
     fn varint(mut value: u64, out: &mut Vec<u8>) {
         loop {
@@ -233,6 +272,7 @@ mod tests {
                     font_size: 25,
                     color: 0xff0000,
                     likes: 0,
+                    mid_hash: None,
                     text: "前方高能".into(),
                 },
                 Danmaku {
@@ -242,6 +282,7 @@ mod tests {
                     font_size: 36,
                     color: 0xffffff,
                     likes: 0,
+                    mid_hash: None,
                     text: "顶部弹幕".into(),
                 },
             ]
@@ -287,6 +328,10 @@ mod tests {
             items.iter().any(|item| item.likes > 0),
             "the segment fixture should carry like counts"
         );
+        assert!(
+            items.iter().any(|item| item.mid_hash.is_some()),
+            "the segment fixture should carry sender hashes"
+        );
         for item in &items {
             assert!(!item.text.is_empty());
             assert!(
@@ -319,6 +364,22 @@ mod tests {
 
         let items = parse_segment(&segment).expect("segment");
         assert_eq!(items[0].id, 9999);
+    }
+
+    #[test]
+    fn hashes_mids_like_the_wire_format() {
+        assert_eq!(hash_mid(123_456_789), 0xcbf4_3926);
+    }
+
+    #[test]
+    fn parses_the_sender_mid_hash() {
+        let mut bytes = elem(42, 1_500, 1, 25, 0xffffff, "hi");
+        field_bytes(6, b"CBF43926", &mut bytes);
+        let mut segment = Vec::new();
+        field_bytes(1, &bytes, &mut segment);
+
+        let items = parse_segment(&segment).expect("segment");
+        assert_eq!(items[0].mid_hash, Some(0xcbf4_3926));
     }
 
     #[test]

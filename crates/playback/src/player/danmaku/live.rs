@@ -72,6 +72,7 @@ impl Feed {
                             font_size: item.font_size,
                             color: item.color,
                             likes: 0,
+                            mid_hash: None,
                             text: item.text,
                         }));
                         if items.len() > MAX_ITEMS {

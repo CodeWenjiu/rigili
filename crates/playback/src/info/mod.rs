@@ -392,6 +392,10 @@ impl InfoPanel {
         self.details.as_ref().map(|details| details.aid)
     }
 
+    pub(super) fn owner_mid(&self) -> Option<u64> {
+        self.details.as_ref().map(|details| details.owner_mid)
+    }
+
     pub(super) fn page_duration(&self, cid: u64) -> Option<u64> {
         self.details
             .as_ref()?

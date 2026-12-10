@@ -1144,11 +1144,12 @@ impl PlayerWindow {
         let Some(info) = self.tab_info(tab_id) else {
             return;
         };
-        let (aid, duration) = {
+        let (aid, duration, owner_mid) = {
             let info = info.read(cx);
             (
                 info.aid().unwrap_or_default(),
                 info.page_duration(cid).unwrap_or_default(),
+                info.owner_mid().unwrap_or_default(),
             )
         };
         self.load_previews_for(tab_id, generation, bvid.clone(), cid, cx);
@@ -1160,6 +1161,7 @@ impl PlayerWindow {
                 aid,
                 cid,
                 duration,
+                owner_mid,
             },
             cx,
         );
@@ -1297,6 +1299,7 @@ impl PlayerWindow {
                 aid,
                 cid,
                 duration,
+                owner_mid,
             },
             cx,
         );
