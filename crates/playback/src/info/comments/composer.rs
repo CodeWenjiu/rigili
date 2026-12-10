@@ -79,6 +79,7 @@ impl InfoPanel {
         let weak = cx.entity().downgrade();
         Popover::new("comment-emote-popover")
             .offset(px(6.))
+            .p_0()
             .open(open)
             .trigger(
                 Button::new("comment-emote")
@@ -111,66 +112,82 @@ impl InfoPanel {
             let images = rigili_core::image_cache::emotes(cx);
 
             v_flex()
-                .gap_2()
                 .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(package.text.clone()),
-                )
-                .child(
-                    h_flex()
-                        .id("comment-emote-grid")
-                        .flex_wrap()
-                        .gap_1()
-                        .max_h(px(176.))
-                        .overflow_y_scroll()
-                        .children(emotes.iter().enumerate().filter_map(|(index, emote)| {
-                            if emote.text.is_empty() {
-                                return None;
-                            }
-                            let text = emote.text.clone();
-                            let icon = if is_emote_image(&emote.url) {
-                                img(normalize_url(&emote.url))
-                                    .image_cache(&images)
-                                    .size(px(26.))
-                                    .object_fit(ObjectFit::Contain)
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .px_1()
-                                    .text_xs()
-                                    .text_color(foreground)
-                                    .child(emote.text.clone())
-                                    .into_any_element()
-                            };
-                            Some(
-                                div()
-                                    .id((
-                                        "comment-emote-item",
-                                        (selected as u64) * 1000 + index as u64,
-                                    ))
-                                    .test_support()
-                                    .min_h(px(32.))
-                                    .min_w(px(32.))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(4.))
-                                    .cursor_pointer()
-                                    .hover(move |this| this.bg(accent))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.insert_emote(text.clone(), window, cx);
-                                    }))
-                                    .child(icon),
-                            )
-                        })),
+                    v_flex()
+                        .gap_2()
+                        .p_3()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(package.text.clone()),
+                        )
+                        .child(
+                            h_flex()
+                                .id("comment-emote-grid")
+                                .flex_wrap()
+                                .gap_1()
+                                .max_h(px(176.))
+                                .overflow_y_scroll()
+                                .children(emotes.iter().enumerate().filter_map(
+                                    |(index, emote)| {
+                                        if emote.text.is_empty() {
+                                            return None;
+                                        }
+                                        let text = emote.text.clone();
+                                        let icon = if is_emote_image(&emote.url) {
+                                            img(normalize_url(&emote.url))
+                                                .image_cache(&images)
+                                                .size(px(26.))
+                                                .object_fit(ObjectFit::Contain)
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .px_1()
+                                                .text_xs()
+                                                .text_color(foreground)
+                                                .child(emote.text.clone())
+                                                .into_any_element()
+                                        };
+                                        Some(
+                                            div()
+                                                .id((
+                                                    "comment-emote-item",
+                                                    (selected as u64) * 1000 + index as u64,
+                                                ))
+                                                .test_support()
+                                                .min_h(px(32.))
+                                                .min_w(px(32.))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(px(4.))
+                                                .cursor_pointer()
+                                                .hover(move |this| this.bg(accent))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.insert_emote(
+                                                            text.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(icon),
+                                        )
+                                    },
+                                )),
+                        ),
                 )
                 .child(
                     h_flex()
                         .id("comment-emote-packages")
                         .gap_1()
+                        .px_3()
+                        .py_2()
+                        .bg(theme.background)
+                        .rounded_b(theme.radius)
                         .overflow_x_scroll()
                         .children(packages.iter().enumerate().map(|(index, package)| {
                             let icon = is_emote_image(&package.url)
@@ -217,6 +234,7 @@ impl InfoPanel {
             v_flex()
                 .items_center()
                 .gap_2()
+                .px_3()
                 .py_3()
                 .child(div().text_xs().text_color(danger).child(error))
                 .child(
@@ -228,6 +246,7 @@ impl InfoPanel {
                 .into_any_element()
         } else {
             div()
+                .px_3()
                 .py_4()
                 .text_xs()
                 .text_color(muted)
@@ -236,7 +255,7 @@ impl InfoPanel {
                 .into_any_element()
         };
 
-        v_flex().w(px(300.)).child(body).into_any_element()
+        v_flex().w_80().child(body).into_any_element()
     }
 
     pub(crate) fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {

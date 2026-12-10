@@ -1170,6 +1170,60 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn fits_eight_emotes_per_row(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(rigili_core::image_cache::init);
+        cx.update(|cx| {
+            assert!(rigili_core::emotes::start(cx));
+            let emotes = (0..9)
+                .map(|index| EmoteItem {
+                    text: format!("[{index}]"),
+                    url: String::new(),
+                })
+                .collect();
+            rigili_core::emotes::succeed(
+                cx,
+                EmotePanel {
+                    packages: Some(vec![EmotePackage {
+                        text: "小黄脸".into(),
+                        url: String::new(),
+                        emote: Some(emotes),
+                    }]),
+                },
+            );
+        });
+        let (window, _) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(400.), px(300.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    let selections = InfoSelections::new(window, cx);
+                    let panel = cx.new(|cx| InfoPanel::new(selections, cx));
+                    cx.new(|_| EmotePickerHarness { panel })
+                },
+            )
+            .expect("open emote picker window")
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let first = window.find(("comment-emote-item", 0u64)).bounds();
+            let eighth = window.find(("comment-emote-item", 7u64)).bounds();
+            let ninth = window.find(("comment-emote-item", 8u64)).bounds();
+            assert_eq!(first.top(), eighth.top());
+            assert!(ninth.top() > first.top());
+        })
+        .expect("emote row bounds");
+    }
+
+    #[gpui_kit::test]
     fn opens_and_closes_the_emote_picker(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         cx.update(rigili_core::image_cache::init);
