@@ -344,7 +344,7 @@ pub(crate) fn media_card(
                 .justify_between()
                 .overflow_hidden()
                 .child(
-                    video_title(title_id, title.to_owned(), title_lines)
+                    video_title(title_id, title.to_owned(), title_lines, chrome_visible)
                         .text_color(style.foreground)
                         .cursor_pointer()
                         .hover(|this| this.text_color(style.primary))
@@ -352,7 +352,7 @@ pub(crate) fn media_card(
                 )
                 .when_some(footer, |this, footer| {
                     this.child(
-                        video_meta(meta_id, footer.to_owned(), footer_icon)
+                        video_meta(meta_id, footer.to_owned(), footer_icon, chrome_visible)
                             .text_color(style.muted)
                             .cursor_pointer()
                             .hover(|this| this.text_color(style.primary))

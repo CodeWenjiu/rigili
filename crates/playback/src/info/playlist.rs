@@ -1554,7 +1554,7 @@ impl InfoPanel {
                                 .flex_1()
                                 .min_w_0()
                                 .gap_1()
-                                .child(video_title(("playlist-detail", index), title, 2))
+                                .child(video_title(("playlist-detail", index), title, 2, true))
                                 .when(!meta.is_empty(), |this| {
                                     this.child(
                                         div()
@@ -1745,7 +1745,7 @@ impl InfoPanel {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(video_title(("playlist-title", index), title, 1).text_color(title_color)),
+                    .child(video_title(("playlist-title", index), title, 1, true).text_color(title_color)),
             )
             .when(selected, |this| {
                 let color = if active {

@@ -1129,7 +1129,7 @@ fn related_row(
     let views = card.views().to_owned();
     let danmaku = card.danmaku().to_owned();
 
-    let author_meta = video_meta(("related-author", index as u64), author, None).text_color(muted);
+    let author_meta = video_meta(("related-author", index as u64), author, None, true).text_color(muted);
     let author_meta = if author_mid.is_some() {
         author_meta
             .cursor_pointer()
@@ -1182,7 +1182,7 @@ fn related_row(
                 .min_w_0()
                 .gap_1()
                 .child(
-                    video_title(("related-title", index as u64), title, 2)
+                    video_title(("related-title", index as u64), title, 2, true)
                         .text_color(theme.foreground)
                         .hover(move |this| this.text_color(primary)),
                 )

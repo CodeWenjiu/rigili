@@ -302,9 +302,10 @@ pub fn video_title(
     id: impl Into<ElementId>,
     text: impl Into<SharedString>,
     lines: usize,
+    tooltip: bool,
 ) -> Stateful<Div> {
     let text = text.into();
-    let tooltip = text.clone();
+    let tooltip_text = text.clone();
 
     div()
         .id(id)
@@ -313,7 +314,9 @@ pub fn video_title(
         .text_sm()
         .line_clamp(lines)
         .text_ellipsis()
-        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .when(tooltip, move |this| {
+            this.tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+        })
         .child(text)
 }
 
@@ -321,9 +324,10 @@ pub fn video_meta(
     id: impl Into<ElementId>,
     text: impl Into<SharedString>,
     icon: Option<IconName>,
+    tooltip: bool,
 ) -> Stateful<Div> {
     let text = text.into();
-    let tooltip = text.clone();
+    let tooltip_text = text.clone();
 
     h_flex()
         .id(id)
@@ -332,8 +336,8 @@ pub fn video_meta(
         .min_w_0()
         .overflow_hidden()
         .text_xs()
-        .when(!tooltip.is_empty(), move |this| {
-            this.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .when(tooltip && !tooltip_text.is_empty(), move |this| {
+            this.tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
         })
         .when_some(icon, |this, icon| {
             this.child(Icon::new(icon).with_size(px(12.)))
