@@ -15,7 +15,7 @@ pub fn thumbnail(url: &str, width: u32) -> String {
     let mut out = String::with_capacity(prefix.len() + rest.len() + 24);
     out.push_str(prefix);
     out.push_str(rest);
-    let _ = write!(out, "@{width}w_{height}h_1c.webp");
+    let _ = write!(out, "@{width}w_{height}h_1c.jpg");
     out
 }
 
@@ -111,11 +111,11 @@ mod tests {
 
         assert_eq!(
             thumbnail("http://i0.hdslb.com/cover.jpg", 480),
-            "https://i0.hdslb.com/cover.jpg@480w_270h_1c.webp"
+            "https://i0.hdslb.com/cover.jpg@480w_270h_1c.jpg"
         );
         assert_eq!(
             thumbnail("https://i0.hdslb.com/cover.jpg@320w_200h_1c.webp", 720),
-            "https://i0.hdslb.com/cover.jpg@720w_405h_1c.webp"
+            "https://i0.hdslb.com/cover.jpg@720w_405h_1c.jpg"
         );
 
         assert_eq!(
