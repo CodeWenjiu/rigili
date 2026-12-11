@@ -25,7 +25,7 @@ pub(crate) fn contains(cx: &App, bvid: &str) -> bool {
 }
 
 pub(crate) fn ensure(window: &mut Window, cx: &mut App) {
-    let user_mid = login::user(cx).map(|user| user.mid);
+    let user_mid = login::user_mid(cx);
     let state = cx.global::<WatchLaterState>();
 
     if user_mid.is_none() {
