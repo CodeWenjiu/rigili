@@ -9,6 +9,7 @@ repository.workspace = true
 readme.workspace = true
 
 [features]
+profiler = ["gpui-kit/profiler"]
 heap-profile = ["dep:dhat", "rigili_monitor/heap-profile"]
 video-monitor = [
     "rigili_monitor/video-monitor",

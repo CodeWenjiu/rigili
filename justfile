@@ -40,6 +40,10 @@ run-monitor-release *args:
 run-heap-profile *args:
     @cargo run --release -p rigili_app --features heap-profile,video-monitor -- {{args}}
 
+# 采集性能 profile：自动构建、在 perf 下运行并生成完整报告；正常关闭窗口即可
+profile:
+    @bash scripts/profile.sh
+
 # 安装用户级桌面入口与图标；之后任务栏/启动器会按 app_id=rigili 显示图标
 install-desktop:
     #!/usr/bin/env bash

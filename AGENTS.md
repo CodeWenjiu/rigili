@@ -93,6 +93,14 @@ perf script -i /tmp/rigili.perf | flamegraph.pl > /tmp/rigili.svg
 heaptrack ./target/release/rigili
 ```
 
+代码级 profile（LLVM 插桩构建，独立于发布构建；一次运行采集计数、perf 归因和帧率）：
+
+```bash
+just profile                # 自动增量构建、在 perf 下运行、生成全部报告
+```
+
+详见 `docs/profiling.md`。
+
 - 在 NixOS 上始终使用 dev shell 内的 Rust 和系统库，不要依赖系统 `rustc`。
 - 首次构建 GPUI 较慢；运行窗口需要可用的 Wayland/X11 和 Vulkan。
 - 新增系统依赖时同步更新 `flake.nix`。
@@ -150,6 +158,7 @@ heaptrack ./target/release/rigili
 - GPUI Kit 仓库（含 `AGENTS.md`、skills 和示例）：<https://github.com/longbridge/gpui-kit>
 - GPUI（Zed）：<https://github.com/zed-industries/zed>
 - 参考实现摘要：`docs/reference/bilibili-linux.md`
+- 代码级 profile 流程：`docs/profiling.md`
 - 参考实现上游：<https://github.com/msojocs/bilibili-linux>
 - 内置 skills：`.agents/skills/`（gpui-kit skills 的来源见 `.agents/skills/README.md`）
 - 模块声明规范：`.agents/skills/module-setup/SKILL.md`

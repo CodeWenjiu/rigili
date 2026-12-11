@@ -181,6 +181,7 @@ impl MainView {
         });
 
         let main_window = window.window_handle();
+        profile_autoscroll(cx, main_window);
         cx.on_window_closed({
             let weak = cx.entity().downgrade();
             move |cx, window_id| {
@@ -661,8 +662,127 @@ impl MainView {
     }
 }
 
+fn profile_autoscroll(cx: &mut Context<MainView>, window_handle: AnyWindowHandle) {
+    let Ok(mode) = std::env::var("RIGILI_PROFILE_AUTOSCROLL") else {
+        return;
+    };
+    let delta = match mode.as_str() {
+        "fast" => 200.,
+        "deep" => 120.,
+        other => other.parse::<f32>().unwrap_or(40.),
+    };
+    let deep = mode == "deep";
+    let events = std::env::var("RIGILI_AUTOSCROLL_EVENTS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(if deep { 600 } else { 480 });
+
+    cx.spawn(async move |_, cx| {
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(1))
+            .await;
+        #[cfg(feature = "profiler")]
+        let log = std::env::var_os("RIGILI_FRAME_LOG").is_some();
+        for i in 0..events {
+            let step = if deep || (i / 8) % 2 == 0 {
+                -delta
+            } else {
+                delta
+            };
+            let dispatched = cx.update_window(window_handle, |_, window, cx| {
+                let size = window.viewport_size();
+                window.dispatch_event(
+                    PlatformInput::Scroll(ScrollEvent {
+                        position: point(size.width / 2., size.height / 2.),
+                        delta: ScrollDelta::Pixels(point(px(0.), px(step))),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            });
+            if dispatched.is_err() {
+                return;
+            }
+            #[cfg(feature = "profiler")]
+            if log && i % 60 == 59 {
+                let _ = cx.update_window(window_handle, |_, window, _| log_frames(window));
+            }
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(16))
+                .await;
+        }
+        let hold = std::env::var("RIGILI_AUTOSCROLL_HOLD")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0_u64);
+        let _ = cx.update_window(window_handle, |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: point(px(8.), px(8.)),
+                    ..Default::default()
+                }),
+                cx,
+            );
+        });
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(hold))
+            .await;
+        cx.update(|cx| cx.quit());
+    })
+    .detach();
+}
+
+#[cfg(feature = "profiler")]
+fn log_frames(window: &mut Window) {
+    let snapshot = window.frame_duration_snapshot();
+    let draw = &snapshot.draw_duration_histogram;
+    if draw.is_empty() {
+        return;
+    }
+    let ms = |ns: u64| ns as f64 / 1_000_000.;
+    eprintln!(
+        "frame: n={} draw_p50={:.2} p95={:.2} p99={:.2} max={:.2} interval_p50={:.2} p95={:.2}",
+        draw.len(),
+        ms(draw.value_at_quantile(0.50)),
+        ms(draw.value_at_quantile(0.95)),
+        ms(draw.value_at_quantile(0.99)),
+        ms(draw.max()),
+        ms(snapshot.present_interval_histogram.value_at_quantile(0.50)),
+        ms(snapshot.present_interval_histogram.value_at_quantile(0.95)),
+    );
+}
+
+fn frame_log() {
+    use std::{
+        cell::RefCell,
+        sync::OnceLock,
+        time::{Duration, Instant},
+    };
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("RIGILI_FRAME_LOG").is_some()) {
+        return;
+    }
+
+    thread_local! {
+        static STATE: RefCell<(u64, Instant)> = RefCell::new((0, Instant::now()));
+    }
+
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.0 += 1;
+        let elapsed = state.1.elapsed();
+        if elapsed >= Duration::from_secs(1) {
+            eprintln!("fps: {:.1}", state.0 as f64 / elapsed.as_secs_f64());
+            state.0 = 0;
+            state.1 = Instant::now();
+        }
+    });
+}
+
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        frame_log();
         let background = cx.theme().background;
         let foreground = cx.theme().foreground;
 

@@ -26,7 +26,7 @@
           version = (fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
 
           rustToolchain = pkgs.rust-bin.stable.latest.default.override {
-            extensions = [ "rust-src" ];
+            extensions = [ "rust-src" "llvm-tools" ];
           };
 
           # Libraries linked or dlopen()ed by GPUI, winit, blade, libmpv and wry.
@@ -152,6 +152,10 @@
               # 可能继承到指向其他项目的 RUSTC_WRAPPER / SCCACHE_DIR。
               export RUSTC_WRAPPER=sccache
               export SCCACHE_DIR="$PWD/.sccache"
+
+              # llvm-profdata/llvm-cov ship inside the rustc sysroot, not the
+              # toolchain bin directory.
+              export PATH="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin:$PATH"
 
               # On NixOS the Vulkan ICDs are registered under /run/opengl-driver.
               # VK_ICD_FILENAMES is a colon-separated list of JSON files.
