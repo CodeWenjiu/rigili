@@ -4,14 +4,14 @@ use gpui_kit::component::*;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::cards::{ROW_HEIGHT, article_row, user_block_height, user_row};
+use super::cards::{ROW_HEIGHT, article_row, user_row};
 use super::items::SearchItem;
 use super::{SearchLayout, SearchTab, SearchView};
 use crate::shared::browse::grid::{
     CARD_GAP, CardFrame, CardGrid, CardStyle, VideoCardKind, VideoCards, card_grid_loading,
     card_text_height, live_card, pgc_card, video_card,
 };
-use crate::shared::browse::list::{LIST_FOOTER_HEIGHT, Rows, paged_footer, virtual_rows_tracked};
+use crate::shared::browse::list::{paged_footer, track_children_width};
 use crate::shared::browse::season::SeasonOpener;
 use crate::shared::ui::state_view::{Layout, error_state};
 use rigili_core::{OpenLive, OpenSpace};
@@ -185,38 +185,45 @@ impl SearchView {
         let header_offset = usize::from(has_header);
         let footer = self.state(tab).footer_visible();
         let footer_index = header_offset + rows;
-        let header_height = user_block_height(self.user_content_width());
-        let row_height = match layout {
-            SearchLayout::Grid => frame.metrics.height(),
-            SearchLayout::Rows => ROW_HEIGHT,
-        };
-        let sizes = Rows::new(rows, row_height)
-            .header_if(has_header, header_height)
-            .footer_if(footer, LIST_FOOTER_HEIGHT);
-
-        virtual_rows_tracked(
+        let count = header_offset + rows + if footer { 1 } else { 0 };
+        let gap = rems(1.5).to_pixels(window.rem_size());
+        let tracker = track_children_width(self.list_width, cx.entity().downgrade());
+        self.state(tab).scroll.render(
             cx,
             window,
-            tab.list_id(),
-            sizes,
-            self.list_width,
-            &self.state(tab).scroll,
-            move |this, range, window, cx| {
-                this.cards.set_first_row(range.start);
-                this.maybe_load_more(tab, range.end.saturating_sub(1), rows, header_offset, cx);
-                range
-                    .map(|row| {
-                        if footer && row == footer_index {
-                            this.render_footer(tab, cx)
-                        } else if has_header && row == 0 {
-                            this.render_user_block_at(tab, window, cx)
-                        } else {
-                            this.render_item_at(tab, row - header_offset, layout, frame, window, cx)
-                        }
-                    })
-                    .collect()
+            count,
+            gap,
+            Some(tracker),
+            move |this, index, window, cx| {
+                if footer && index == footer_index {
+                    return this.render_footer(tab, cx);
+                }
+                if has_header && index == 0 {
+                    return this.render_user_block_at(tab, window, cx);
+                }
+                this.maybe_load_more(tab, index, rows, header_offset, cx);
+                this.render_item_at(tab, index - header_offset, layout, frame, window, cx)
             },
         )
+    }
+
+    pub(super) fn on_search_scroll(
+        &mut self,
+        tab: SearchTab,
+        event: &ListScrollEvent,
+        cx: &mut Context<Self>,
+    ) {
+        self.cards.set_first_row(event.visible_range.start);
+        let layout = tab.layout();
+        let columns = self.columns().max(1);
+        let item_count = self.state(tab).items.len();
+        let rows = match layout {
+            SearchLayout::Grid => item_count.div_ceil(columns),
+            SearchLayout::Rows => item_count,
+        };
+        let has_header = tab == SearchTab::All && !self.state(tab).users.is_empty();
+        let header_offset = usize::from(has_header);
+        self.maybe_load_more(tab, event.visible_range.end.saturating_sub(1), rows, header_offset, cx);
     }
 
     pub(super) fn render_content(

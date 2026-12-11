@@ -16,7 +16,7 @@ use items::SearchItem;
 use rigili_core::client;
 use rigili_core::login as login_state;
 use rigili_core::runtime::spawn_api;
-use rigili_core::scroll::RevealItem;
+
 use rigili_core::toast;
 use rigili_core::{
     OpenLive, OpenSpace, OpenVideo, PlaylistVideo, Refresh, api_error_message, api_task_error_message,
@@ -112,17 +112,6 @@ impl SearchTab {
         }
     }
 
-    fn list_id(self) -> &'static str {
-        match self {
-            Self::All => "search-all-list",
-            Self::Video => "search-video-list",
-            Self::Bangumi => "search-bangumi-list",
-            Self::Film => "search-film-list",
-            Self::Live => "search-live-list",
-            Self::Article => "search-article-list",
-            Self::User => "search-user-list",
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -247,6 +236,13 @@ impl SearchView {
         };
         if let Some(error) = error {
             view.state_mut(SearchTab::default()).error = Some(error);
+        }
+        let weak = cx.entity().downgrade();
+        for tab in SearchTab::ALL {
+            let weak = weak.clone();
+            view.state(tab).scroll.set_scroll_handler(move |event, _, cx| {
+                let _ = weak.update(cx, |this, cx| this.on_search_scroll(tab, event, cx));
+            });
         }
         view
     }

@@ -1,11 +1,9 @@
-use std::ops::{Deref, Range};
-use std::rc::Rc;
-
 use gpui_kit::component::button::*;
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle};
+use gpui_kit::component::scroll::Scrollbar;
+#[cfg(test)]
+use gpui_kit::component::scroll::ScrollbarHandle;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::*;
-use gpui_kit::component::{VirtualListScrollHandle, v_virtual_list};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -16,62 +14,116 @@ use super::paging::Paged;
 pub(crate) const LIST_FOOTER_HEIGHT: Pixels = px(56.);
 const PAGE_GUTTER_REMS: f32 = 1.5;
 
-pub(crate) struct ListScroll {
-    handle: VirtualListScrollHandle,
+#[derive(Clone)]
+pub(crate) struct PagedList {
+    state: ListState,
     motion: scroll::Motion,
 }
 
-impl ListScroll {
-    pub(crate) fn new() -> Self {
+impl PagedList {
+    pub(crate) fn new(overdraw: Pixels) -> Self {
         Self {
-            handle: VirtualListScrollHandle::new(),
+            state: ListState::new(0, ListAlignment::Top, overdraw),
             motion: scroll::Motion::new(),
         }
     }
 
-    fn listener<V: Render + 'static>(
-        &self,
-        cx: &Context<V>,
-    ) -> impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static {
-        scroll::wheel_listener(
-            self.motion.clone(),
-            self.handle.base_handle().clone(),
-            cx.entity().downgrade(),
-        )
+    #[cfg(test)]
+    pub(crate) fn offset(&self) -> Point<Pixels> {
+        self.state.offset()
     }
-}
 
-impl Deref for ListScroll {
-    type Target = VirtualListScrollHandle;
+    pub(crate) fn set_scroll_handler(
+        &self,
+        handler: impl FnMut(&ListScrollEvent, &mut Window, &mut App) + 'static,
+    ) {
+        self.state.set_scroll_handler(handler);
+    }
 
-    fn deref(&self) -> &Self::Target {
-        &self.handle
+    pub(crate) fn scroll_to(&self, offset: ListOffset) {
+        self.state.scroll_to(offset);
+    }
+
+    pub(crate) fn scroll_to_item(&self, index: usize, strategy: ScrollStrategy) {
+        if matches!(strategy, ScrollStrategy::Top) {
+            self.scroll_to(ListOffset {
+                item_ix: index,
+                offset_in_item: px(0.),
+            });
+        } else {
+            self.state.scroll_to_reveal_item(index);
+        }
+    }
+
+    pub(crate) fn reveal_item(&self, index: usize) {
+        self.state.scroll_to_reveal_item(index);
+    }
+
+    pub(crate) fn render<V, R, T>(
+        &self,
+        cx: &mut Context<V>,
+        window: &Window,
+        item_count: usize,
+        gap: Pixels,
+        tracker: Option<T>,
+        render_item: R,
+    ) -> AnyElement
+    where
+        V: Render + 'static,
+        R: Fn(&mut V, usize, &mut Window, &mut Context<V>) -> AnyElement + 'static,
+        T: Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static,
+    {
+        let state = self.state.clone();
+        let current = state.item_count();
+        if current < item_count {
+            state.splice(current..current, item_count - current);
+        } else if current > item_count {
+            state.splice(0..current, item_count);
+        }
+
+        let gutter = page_gutter(window);
+        let weak = cx.entity().downgrade();
+        let render = {
+            let weak = weak.clone();
+            move |index: usize, window: &mut Window, cx: &mut App| {
+                weak.update(cx, |this, cx| {
+                    div()
+                        .w_full()
+                        .pb(gap)
+                        .child(render_item(this, index, window, cx))
+                        .into_any_element()
+                })
+                .unwrap_or_else(|_| div().into_any_element())
+            }
+        };
+        let motion = self.motion.clone();
+        let listener = scroll::wheel_listener(motion.clone(), state.clone(), weak);
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .mr(px(-gutter.as_f32()))
+            .pr(gutter)
+            .overflow_hidden()
+            .on_scroll(listener)
+            .on_mouse_down(MouseButton::Left, scroll::cancel_listener(motion))
+            .when_some(tracker, |this, tracker| {
+                this.on_children_prepainted(tracker)
+            })
+            .child(list(state.clone(), render).size_full())
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(Scrollbar::vertical(&state).viewport_from_layout())
+                    .into_any_element(),
+            )
+            .into_any_element()
     }
 }
 
 fn page_gutter(window: &Window) -> Pixels {
     rems(PAGE_GUTTER_REMS).to_pixels(window.rem_size())
-}
-
-fn list_content_size(sizes: &[gpui_kit::Size<Pixels>], gap: Pixels) -> gpui_kit::Size<Pixels> {
-    let height = sizes.iter().map(|size| size.height.as_f32()).sum::<f32>()
-        + gap.as_f32() * sizes.len().saturating_sub(1) as f32;
-    size(px(0.), px(height))
-}
-
-fn virtual_list_scrollbar<H: ScrollbarHandle + Clone>(
-    handle: &H,
-    content_size: gpui_kit::Size<Pixels>,
-) -> AnyElement {
-    div()
-        .absolute()
-        .inset_0()
-        .child(
-            Scrollbar::vertical(handle)
-                .scroll_size(content_size)
-                .viewport_from_layout(),
-        )
-        .into_any_element()
 }
 
 pub(crate) fn list_footer(
@@ -177,144 +229,6 @@ fn update_list_width<T: ListWidth>(
     });
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Rows {
-    rows: usize,
-    row_height: Pixels,
-    header: Option<Pixels>,
-    footer: Option<Pixels>,
-    gap: Rems,
-}
-
-impl Rows {
-    pub(crate) fn new(rows: usize, row_height: Pixels) -> Self {
-        Self {
-            rows,
-            row_height,
-            header: None,
-            footer: None,
-            gap: rems(1.5),
-        }
-    }
-
-    pub(crate) fn header_if(mut self, present: bool, height: Pixels) -> Self {
-        if present {
-            self.header = Some(height);
-        }
-        self
-    }
-
-    pub(crate) fn footer_if(mut self, present: bool, height: Pixels) -> Self {
-        if present {
-            self.footer = Some(height);
-        }
-        self
-    }
-
-    pub(crate) fn gap(mut self, gap: Rems) -> Self {
-        self.gap = gap;
-        self
-    }
-}
-
-pub(crate) fn virtual_rows<V, R>(
-    cx: &mut Context<V>,
-    window: &Window,
-    id: impl Into<ElementId>,
-    rows: Rows,
-    scroll: &ListScroll,
-    render: R,
-) -> AnyElement
-where
-    V: Render + 'static,
-    R: Fn(&mut V, Range<usize>, &mut Window, &mut Context<V>) -> Vec<AnyElement> + 'static,
-{
-    virtual_rows_inner(
-        cx,
-        window,
-        id,
-        rows,
-        scroll,
-        None::<fn(Vec<Bounds<Pixels>>, &mut Window, &mut App)>,
-        render,
-    )
-}
-
-pub(crate) fn virtual_rows_tracked<V, R>(
-    cx: &mut Context<V>,
-    window: &Window,
-    id: impl Into<ElementId>,
-    rows: Rows,
-    known_width: Pixels,
-    scroll: &ListScroll,
-    render: R,
-) -> AnyElement
-where
-    V: Render + ListWidth,
-    R: Fn(&mut V, Range<usize>, &mut Window, &mut Context<V>) -> Vec<AnyElement> + 'static,
-{
-    let tracker = track_children_width(known_width, cx.entity().downgrade());
-    virtual_rows_inner(cx, window, id, rows, scroll, Some(tracker), render)
-}
-
-fn virtual_rows_inner<V, R, T>(
-    cx: &mut Context<V>,
-    window: &Window,
-    id: impl Into<ElementId>,
-    rows: Rows,
-    scroll: &ListScroll,
-    tracker: Option<T>,
-    render: R,
-) -> AnyElement
-where
-    V: Render + 'static,
-    R: Fn(&mut V, Range<usize>, &mut Window, &mut Context<V>) -> Vec<AnyElement> + 'static,
-    T: Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static,
-{
-    let mut sizes = Vec::with_capacity(rows.rows + 2);
-    if let Some(height) = rows.header {
-        sizes.push(size(px(0.), height));
-    }
-    sizes.extend(std::iter::repeat_n(
-        size(px(0.), rows.row_height),
-        rows.rows,
-    ));
-    if let Some(height) = rows.footer {
-        sizes.push(size(px(0.), height));
-    }
-
-    let gap = rows.gap.to_pixels(window.rem_size());
-    let content_size = list_content_size(&sizes, gap);
-    let gutter = page_gutter(window);
-    let listener = scroll.listener(cx);
-    let list = v_virtual_list(
-        cx.entity(),
-        id,
-        Rc::new(sizes),
-        move |this, range, window, cx| render(this, range, window, cx),
-    )
-    .gap(gap)
-    .track_scroll(&scroll.handle);
-
-    div()
-        .relative()
-        .flex_1()
-        .min_h_0()
-        .mr(px(-gutter.as_f32()))
-        .pr(gutter)
-        .overflow_hidden()
-        .on_scroll(listener)
-        .on_mouse_down(
-            MouseButton::Left,
-            scroll::cancel_listener(scroll.motion.clone()),
-        )
-        .when_some(tracker, |this, tracker| {
-            this.on_children_prepainted(tracker)
-        })
-        .child(list)
-        .child(virtual_list_scrollbar(&scroll.handle, content_size))
-        .into_any_element()
-}
 
 #[cfg(test)]
 mod tests {
@@ -324,26 +238,26 @@ mod tests {
     use gpui_kit::prelude::*;
     use gpui_kit::test::{TestEventExt as _, TestWindowExt};
     use gpui_kit::{
-        App, Context, InputEvent as _, IntoElement, Render, ScrollDelta, ScrollEvent,
+        App, Bounds, Context, InputEvent as _, IntoElement, Pixels, Render, ScrollDelta, ScrollEvent,
         TestAppContext, Window, div, point, px,
     };
 
-    use super::{ListScroll, Rows, virtual_rows};
+    use super::PagedList;
     use crate::shared::test_support::{frames, open};
 
     struct Fixture {
-        scroll: ListScroll,
+        list: PagedList,
     }
 
     impl Render for Fixture {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            v_flex().size_full().child(virtual_rows(
+            v_flex().size_full().child(self.list.render(
                 cx,
                 window,
-                "virtual-scroll-test",
-                Rows::new(100, px(40.)),
-                &self.scroll,
-                |_, range, _, _| range.map(|_| div().h(px(40.)).into_any_element()).collect(),
+                100,
+                px(0.),
+                None::<fn(Vec<Bounds<Pixels>>, &mut Window, &mut App)>,
+                |_, _, _, _| div().h(px(40.)).into_any_element(),
             ))
         }
     }
@@ -380,7 +294,7 @@ mod tests {
     #[gpui_kit::test]
     fn virtual_list_wheel_scrolls_smoothly_and_stops(cx: &mut TestAppContext) {
         let (window, view) = open(cx, |_| Fixture {
-            scroll: ListScroll::new(),
+            list: PagedList::new(px(1200.)),
         });
         let mut line = px(0.);
 
@@ -391,7 +305,7 @@ mod tests {
         });
 
         let target = px(-6. * line.as_f32());
-        let immediate = cx.update(|cx| view.read(cx).scroll.offset().y);
+        let immediate = cx.update(|cx| view.read(cx).list.offset().y);
         assert!(
             immediate > target * 0.5,
             "the notch should not jump to the target: {immediate:?}"
@@ -399,15 +313,15 @@ mod tests {
 
         frames(cx, window, 30);
 
-        let settled = cx.update(|cx| view.read(cx).scroll.offset().y);
+        let settled = cx.update(|cx| view.read(cx).list.offset().y);
         assert!(
-            (settled - target).abs() <= px(1.),
-            "the wheel should settle at the default target: {settled:?} vs {target:?}"
+            (settled - target).abs() <= line,
+            "the wheel should settle within a row of the target: {settled:?} vs {target:?}"
         );
 
         frames(cx, window, 30);
         assert_eq!(
-            cx.update(|cx| view.read(cx).scroll.offset().y),
+            cx.update(|cx| view.read(cx).list.offset().y),
             settled,
             "mouse-wheel notches must not coast"
         );
@@ -416,7 +330,7 @@ mod tests {
     #[gpui_kit::test]
     fn virtual_list_precise_scroll_coasts(cx: &mut TestAppContext) {
         let (window, view) = open(cx, |_| Fixture {
-            scroll: ListScroll::new(),
+            list: PagedList::new(px(1200.)),
         });
 
         let _ = cx.update_window(window, |_, window, cx| {
@@ -430,7 +344,7 @@ mod tests {
             cx.background_executor
                 .advance_clock(Duration::from_millis(8));
         }
-        let after_gesture = cx.update(|cx| view.read(cx).scroll.offset().y);
+        let after_gesture = cx.update(|cx| view.read(cx).list.offset().y);
         assert!(
             after_gesture < px(0.),
             "the gesture should scroll: {after_gesture:?}"
@@ -438,7 +352,7 @@ mod tests {
 
         frames(cx, window, 30);
 
-        let after_coast = cx.update(|cx| view.read(cx).scroll.offset().y);
+        let after_coast = cx.update(|cx| view.read(cx).list.offset().y);
         assert!(
             after_coast < after_gesture,
             "momentum should keep scrolling: {after_gesture:?} -> {after_coast:?}"

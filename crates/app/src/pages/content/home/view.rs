@@ -15,7 +15,6 @@ use crate::shared::browse::open::{OpenTarget, OpenTargets};
 use crate::shared::browse::selection::{CardCursor, CardNav};
 use crate::shared::ui::tabs::TabNav;
 use rigili_core::client;
-use rigili_core::scroll::RevealItem;
 use rigili_core::{OpenLive, OpenSpace, OpenVideo, PlaylistVideo, Refresh, api_error_message};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -57,15 +56,6 @@ impl HomeTab {
         }
     }
 
-    fn list_id(self) -> &'static str {
-        match self {
-            Self::Live => "home-live-list",
-            Self::Recommend => "home-recommend-list",
-            Self::Popular => "home-popular-list",
-            Self::Bangumi => "home-bangumi-list",
-            Self::Cinema => "home-cinema-list",
-        }
-    }
 }
 
 pub(crate) enum HomeItem {
@@ -132,7 +122,6 @@ pub struct HomeView {
     notice: Option<String>,
     list_width: Pixels,
     hovered: Option<SharedString>,
-    prefetched: Option<(HomeTab, usize, usize)>,
     cards: CardCursor,
 }
 
@@ -168,9 +157,15 @@ impl HomeView {
             notice: None,
             list_width: px(0.),
             hovered: None,
-            prefetched: None,
             cards,
         };
+        let weak = cx.entity().downgrade();
+        for tab in HomeTab::ALL {
+            let weak = weak.clone();
+            view.state(tab).scroll.set_scroll_handler(move |event, _, cx| {
+                let _ = weak.update(cx, |this, cx| this.on_list_scroll(tab, event, cx));
+            });
+        }
         match error {
             Some(error) => {
                 for tab in HomeTab::ALL {

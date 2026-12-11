@@ -10,7 +10,7 @@ use rigili_bilibili::api::space::SpaceVideoOrder;
 use rigili_bilibili::{Client, DynamicItem, SeasonMeta, SeriesMeta, SpaceProfile};
 
 use rigili_core::client;
-use rigili_core::scroll::RevealItem;
+
 use rigili_core::{OpenSpace, OpenVideo, PlaylistVideo, Refresh};
 
 use super::comment;
@@ -96,7 +96,7 @@ impl SpaceView {
         cards.observe(window, cx);
         let comments_focus = cx.focus_handle();
         let comment_trigger_focus = cx.focus_handle();
-        Self {
+        let view = Self {
             client: None,
             mid: None,
             name: String::new(),
@@ -121,7 +121,18 @@ impl SpaceView {
             list_width: px(0.),
             search,
             cards,
+        };
+        let weak = cx.entity().downgrade();
+        {
+            let weak = weak.clone();
+            view.space_videos.scroll.set_scroll_handler(move |event, _, cx| {
+                let _ = weak.update(cx, |this, cx| this.on_space_videos_scroll(event, cx));
+            });
         }
+        view.collection.videos.scroll.set_scroll_handler(move |event, _, cx| {
+            let _ = weak.update(cx, |this, cx| this.on_collection_scroll(event, cx));
+        });
+        view
     }
 
     pub(crate) fn open(

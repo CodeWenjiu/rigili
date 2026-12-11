@@ -9,7 +9,7 @@ use crate::shared::browse::grid::{
     BangumiCards, CARD_GAP, CardFrame, CardGrid, CardOverlay, CardStyle, CardView, CoverChrome,
     MediaCard, card_grid_loading, card_text_height, media_card, with_opening_overlay,
 };
-use crate::shared::browse::list::{LIST_FOOTER_HEIGHT, Rows, paged_footer, virtual_rows_tracked};
+use crate::shared::browse::list::{paged_footer, track_children_width};
 use crate::shared::browse::season::SeasonOpener;
 use crate::shared::ui::state_view::{Layout, empty_state, error_state};
 
@@ -145,44 +145,49 @@ impl MineView {
         let frame = CardFrame { style, metrics };
         let rows = count.div_ceil(columns);
         let footer = self.bangumi_state(cinema).footer_visible();
-        let list_id = if cinema {
-            "mine-cinema-list"
-        } else {
-            "mine-bangumi-list"
-        };
-        let sizes = Rows::new(rows, metrics.height()).footer_if(footer, LIST_FOOTER_HEIGHT);
-
-        virtual_rows_tracked(
+        let total = rows + if footer { 1 } else { 0 };
+        let gap = rems(1.5).to_pixels(window.rem_size());
+        let tracker = track_children_width(self.list_width, cx.entity().downgrade());
+        self.bangumi_state(cinema).scroll.render(
             cx,
             window,
-            list_id,
-            sizes,
-            self.list_width,
-            &self.bangumi_state(cinema).scroll,
-            move |this, range, window, cx| {
-                this.cards.set_first_row(range.start);
-                this.maybe_load_more_bangumi(cinema, range.end.saturating_sub(1), rows, cx);
-                range
-                    .map(|row| {
-                        if footer && row == rows {
-                            this.render_bangumi_footer(cinema, cx)
-                        } else {
-                            this.render_bangumi_row(
-                                cinema,
-                                CardRow {
-                                    filtered: filtered.as_deref(),
-                                    row,
-                                    columns,
-                                    frame,
-                                },
-                                window,
-                                cx,
-                            )
-                        }
-                    })
-                    .collect()
+            total,
+            gap,
+            Some(tracker),
+            move |this, index, window, cx| {
+                if footer && index == rows {
+                    return this.render_bangumi_footer(cinema, cx);
+                }
+                this.maybe_load_more_bangumi(cinema, index, rows, cx);
+                this.render_bangumi_row(
+                    cinema,
+                    CardRow {
+                        filtered: filtered.as_deref(),
+                        row: index,
+                        columns,
+                        frame,
+                    },
+                    window,
+                    cx,
+                )
             },
         )
+    }
+
+    pub(super) fn on_bangumi_scroll(
+        &mut self,
+        cinema: bool,
+        event: &ListScrollEvent,
+        cx: &mut Context<Self>,
+    ) {
+        self.cards.set_first_row(event.visible_range.start);
+        let filtered = self.bangumi_indices(cinema);
+        let count = filtered
+            .as_ref()
+            .map_or(self.bangumi_state(cinema).items.len(), Vec::len);
+        let columns = BangumiCards::columns(self.list_width).max(1);
+        let rows = count.div_ceil(columns);
+        self.maybe_load_more_bangumi(cinema, event.visible_range.end.saturating_sub(1), rows, cx);
     }
 }
 

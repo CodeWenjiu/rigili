@@ -9,7 +9,7 @@ use super::{SpaceTab, SpaceView, VideoMeta};
 use crate::shared::browse::grid::{
     CardFrame, CardGrid, CardRowView, VideoCards, video_card_row,
 };
-use crate::shared::browse::list::{LIST_FOOTER_HEIGHT, Rows, paged_footer, virtual_rows_tracked};
+use crate::shared::browse::list::{paged_footer, track_children_width};
 use crate::shared::browse::paging::{Page, spawn_first, spawn_more};
 use crate::shared::ui::state_view::{Layout, centered_spinner, empty_state, error_state};
 use crate::shared::ui::tabs::SubTabNav;
@@ -180,29 +180,34 @@ impl SpaceView {
         let frame = CardFrame::video(cx, window, self.list_width);
         let rows = self.space_videos.page_rows(columns);
         let footer = self.space_videos.footer_visible();
-        let sizes = Rows::new(rows, frame.metrics.height()).footer_if(footer, LIST_FOOTER_HEIGHT);
-
-        virtual_rows_tracked(
+        let count = rows + if footer { 1 } else { 0 };
+        let gap = rems(1.5).to_pixels(window.rem_size());
+        let tracker = track_children_width(self.list_width, cx.entity().downgrade());
+        self.space_videos.scroll.render(
             cx,
             window,
-            "space-video-list",
-            sizes,
-            self.list_width,
-            &self.space_videos.scroll,
-            move |this, range, window, cx| {
-                this.cards.set_first_row(range.start);
-                this.maybe_load_more_space_videos(range.end.saturating_sub(1), rows, cx);
-                range
-                    .map(|row| {
-                        if footer && row == rows {
-                            this.render_space_videos_footer(cx)
-                        } else {
-                            this.render_space_video_row(row, columns, frame, window, cx)
-                        }
-                    })
-                    .collect()
+            count,
+            gap,
+            Some(tracker),
+            move |this, index, window, cx| {
+                if footer && index == rows {
+                    return this.render_space_videos_footer(cx);
+                }
+                this.maybe_load_more_space_videos(index, rows, cx);
+                this.render_space_video_row(index, columns, frame, window, cx)
             },
         )
+    }
+
+    pub(super) fn on_space_videos_scroll(
+        &mut self,
+        event: &ListScrollEvent,
+        cx: &mut Context<Self>,
+    ) {
+        self.cards.set_first_row(event.visible_range.start);
+        let columns = VideoCards::columns(self.list_width).max(1);
+        let rows = self.space_videos.page_rows(columns);
+        self.maybe_load_more_space_videos(event.visible_range.end.saturating_sub(1), rows, cx);
     }
 
     fn maybe_load_more_space_videos(

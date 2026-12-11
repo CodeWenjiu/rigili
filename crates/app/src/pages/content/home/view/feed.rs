@@ -36,9 +36,10 @@ impl HomeView {
             async move { fetch_page(&client, tab, 1).await },
             move |this| {
                 this.cards.clear();
-                this.state_mut(tab)
-                    .scroll
-                    .scroll_to_item(0, ScrollStrategy::Top);
+                this.state_mut(tab).scroll.scroll_to(ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                });
             },
         );
     }

@@ -16,7 +16,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rigili_bilibili::{BangumiFollow, Client, FavFolder, NavStat};
 use rigili_core::client;
-use rigili_core::scroll::RevealItem;
+
 use rigili_core::{OpenSpace, OpenVideo, PlaylistVideo, Refresh};
 use serde::{Deserialize, Serialize};
 
@@ -25,7 +25,7 @@ use crate::shared::browse::filter;
 use crate::shared::browse::grid::{
     BangumiCards, CardFrame, CardGrid, FolderCards, VideoCard, VideoCards,
 };
-use crate::shared::browse::list::ListScroll;
+use crate::shared::browse::list::PagedList;
 use crate::shared::browse::paging::Paged;
 use crate::shared::browse::season::SeasonOpener;
 use crate::shared::browse::selection::{CardCursor, CardNav};
@@ -67,14 +67,6 @@ impl MineTab {
         }
     }
 
-    fn list_id(self) -> &'static str {
-        match self {
-            Self::History => "mine-history-list",
-            Self::Offline => "mine-offline-list",
-            Self::Favorites => "mine-favorites-list",
-            Self::WatchLater => "mine-watch-later-list",
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -189,7 +181,7 @@ pub struct MineView {
     notice: Option<String>,
     user_mid: Option<u64>,
     list_width: Pixels,
-    folder_scroll: ListScroll,
+    folder_scroll: PagedList,
     favorites_keyword: String,
     search: filter::Search<MineView>,
     cards: CardCursor,
@@ -232,7 +224,7 @@ impl MineView {
             filter::Search::new(window, cx, "搜索收藏、历史与追番", |this, cx| {
                 this.submit_search(cx)
             });
-        Self {
+        let view = Self {
             client,
             tab: preferences::mine_tab(cx),
             folders: FolderState::new(),
@@ -251,11 +243,38 @@ impl MineView {
             notice: None,
             user_mid: None,
             list_width: px(0.),
-            folder_scroll: ListScroll::new(),
+            folder_scroll: PagedList::new(px(1200.)),
             favorites_keyword: String::new(),
             search,
             cards,
+        };
+        let weak = cx.entity().downgrade();
+        for list in [
+            view.favorites.scroll.clone(),
+            view.history.scroll.clone(),
+            view.watch_later.scroll.clone(),
+        ] {
+            let weak = weak.clone();
+            list.set_scroll_handler(move |event, _, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    let tab = this.tab;
+                    this.on_mine_scroll(tab, event, cx);
+                });
+            });
         }
+        for cinema in [false, true] {
+            let weak = weak.clone();
+            view.bangumi_state(cinema)
+                .scroll
+                .set_scroll_handler(move |event, _, cx| {
+                    let _ = weak.update(cx, |this, cx| this.on_bangumi_scroll(cinema, event, cx));
+                });
+        }
+        view.folder_scroll
+            .set_scroll_handler(move |event, _, cx| {
+                let _ = weak.update(cx, |this, cx| this.on_folder_scroll(event, cx));
+            });
+        view
     }
 
     fn submit_search(&mut self, cx: &mut Context<Self>) {

@@ -7,7 +7,7 @@ use crate::shared::browse::grid::{
     CARD_GAP, CardFrame, CardGrid, CardView, CoverChrome, VideoCardKind, VideoCards, card_grid_loading,
     card_text_height, live_card, pgc_card, thumb_bytes, video_card, with_opening_overlay,
 };
-use crate::shared::browse::list::{LIST_FOOTER_HEIGHT, Rows, paged_footer, virtual_rows_tracked};
+use crate::shared::browse::list::{paged_footer, track_children_width};
 use crate::shared::browse::open::OpenTargets;
 use crate::shared::ui::state_view::{Layout, empty_state, error_state};
 use rigili_bilibili::thumbnail;
@@ -91,6 +91,18 @@ impl HomeView {
         )
     }
 
+    pub(super) fn on_list_scroll(
+        &mut self,
+        tab: HomeTab,
+        event: &ListScrollEvent,
+        cx: &mut Context<Self>,
+    ) {
+        self.cards.set_first_row(event.visible_range.start);
+        let columns = VideoCards::columns(self.list_width).max(1);
+        let rows = self.state(tab).page_rows(columns);
+        self.maybe_load_more(tab, event.visible_range.end.saturating_sub(1), rows, cx);
+    }
+
     fn render_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let tab = self.tab;
         let state = self.state(tab);
@@ -98,7 +110,7 @@ impl HomeView {
         let frame = CardFrame::video(cx, window, self.list_width);
         let rows = state.page_rows(columns);
         let footer = state.footer_visible();
-        let sizes = Rows::new(rows, frame.metrics.height()).footer_if(footer, LIST_FOOTER_HEIGHT);
+        let count = rows + if footer { 1 } else { 0 };
 
         let row_height = f32::from(frame.metrics.height()).max(1.);
         let viewport_rows =
@@ -110,52 +122,31 @@ impl HomeView {
             thumb_bytes(frame.metrics.thumb_width),
         );
 
-        virtual_rows_tracked(
+        let gap = rems(1.5).to_pixels(window.rem_size());
+        let tracker = track_children_width(self.list_width, cx.entity().downgrade());
+        self.state(tab).scroll.render(
             cx,
             window,
-            tab.list_id(),
-            sizes,
-            self.list_width,
-            &self.state(tab).scroll,
-            move |this, range, window, cx| {
-                this.cards.set_first_row(range.start);
-                let first = range.start;
-                let last = range.end;
-                let count = range.len();
-                this.maybe_load_more(tab, range.end.saturating_sub(1), rows, cx);
-                let elements = range
-                    .map(|row| {
-                        if footer && row == rows {
-                            this.render_footer(tab, cx)
-                        } else {
-                            this.render_row(tab, row, columns, frame, window, cx)
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                if this.prefetched != Some((tab, first, last)) {
-                    let forward = match this.prefetched {
-                        Some((previous, previous_first, _)) => {
-                            previous != tab || first >= previous_first
-                        }
-                        None => true,
-                    };
-                    this.prefetched = Some((tab, first, last));
-                    let ahead = if forward {
-                        last..(last + count).min(rows)
-                    } else {
-                        first.saturating_sub(count)..first
-                    };
+            count,
+            gap,
+            Some(tracker),
+            move |this, index, window, cx| {
+                if footer && index == rows {
+                    return this.render_footer(tab, cx);
+                }
+                this.maybe_load_more(tab, index, rows, cx);
+                if index + 1 < rows {
                     Self::prefetch_covers(
                         &this.state(tab).items,
                         columns,
                         frame.metrics.thumb_width,
-                        ahead,
+                        index + 1..(index + 2).min(rows),
                         image_cache::room(cx),
                         window,
                         cx,
                     );
                 }
-                elements
+                this.render_row(tab, index, columns, frame, window, cx)
             },
         )
     }

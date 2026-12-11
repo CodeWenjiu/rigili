@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
 
+use gpui_kit::component::scroll::ScrollbarHandle;
 use gpui_kit::*;
 
 const SMOOTH_MS: f32 = 45.;
@@ -216,11 +217,15 @@ pub(crate) fn attach<V: Render + 'static>(
         .on_mouse_down(MouseButton::Left, cancel_listener(area.motion.clone()))
 }
 
-pub(crate) fn wheel_listener<V: Render + 'static>(
+pub(crate) fn wheel_listener<V, H>(
     motion: Motion,
-    handle: ScrollHandle,
+    handle: H,
     weak: WeakEntity<V>,
-) -> impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static {
+) -> impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static
+where
+    V: Render + 'static,
+    H: ScrollbarHandle + Clone + 'static,
+{
     move |event, window, cx| {
         if event.source != ScrollSource::Pointer {
             return;
@@ -246,13 +251,16 @@ fn is_precise(delta: ScrollDelta) -> bool {
     }
 }
 
-fn wheel<V: Render + 'static>(
+fn wheel<V, H>(
     motion: &Motion,
-    handle: &ScrollHandle,
+    handle: &H,
     event: &ScrollEvent,
     window: &mut Window,
     cx: &mut Context<V>,
-) {
+) where
+    V: Render + 'static,
+    H: ScrollbarHandle + Clone + 'static,
+{
     let raw = event.delta.pixel_delta(window.line_height()).y;
     if raw == px(0.) {
         return;
@@ -280,11 +288,11 @@ fn wheel<V: Render + 'static>(
         if !motion.fling(scaled, now) || !motion.start(now) {
             return;
         }
-        schedule::<V>(motion.clone(), handle.clone(), window, cx);
+        schedule::<V, H>(motion.clone(), handle.clone(), window, cx);
         return;
     }
 
-    let max = handle.max_offset().y;
+    let max = max_offset(handle).y;
     let post = handle.offset().y;
     if (post == px(0.) && raw > px(0.)) || (post == -max && raw < px(0.)) {
         return;
@@ -310,7 +318,7 @@ fn wheel<V: Render + 'static>(
     motion.smooth(remaining);
     if let Some(first) = motion.nudge(now) {
         let offset = handle.offset();
-        let max = handle.max_offset();
+        let max = max_offset(handle);
         let y = (offset.y + first).clamp(-max.y, px(0.));
         if y != offset.y {
             handle.set_offset(point(offset.x, y));
@@ -318,16 +326,27 @@ fn wheel<V: Render + 'static>(
         }
     }
     if motion.start(now) {
-        schedule::<V>(motion.clone(), handle.clone(), window, cx);
+        schedule::<V, H>(motion.clone(), handle.clone(), window, cx);
     }
 }
 
-fn apply_extra(handle: &ScrollHandle, extra: Pixels) -> bool {
+fn max_offset<H: ScrollbarHandle>(handle: &H) -> Point<Pixels> {
+    let content = handle.content_size();
+    let viewport = handle.viewport_bounds().size;
+    let width = content.width - viewport.width;
+    let height = content.height - viewport.height;
+    point(
+        if width < px(0.) { px(0.) } else { width },
+        if height < px(0.) { px(0.) } else { height },
+    )
+}
+
+fn apply_extra<H: ScrollbarHandle>(handle: &H, extra: Pixels) -> bool {
     if extra == px(0.) {
         return false;
     }
     let offset = handle.offset();
-    let max = handle.max_offset();
+    let max = max_offset(handle);
     let y = (offset.y + extra).clamp(-max.y, px(0.));
     if y == offset.y {
         return false;
@@ -336,33 +355,35 @@ fn apply_extra(handle: &ScrollHandle, extra: Pixels) -> bool {
     true
 }
 
-fn schedule<V: Render + 'static>(
-    motion: Motion,
-    handle: ScrollHandle,
-    window: &Window,
-    cx: &Context<V>,
-) {
+fn schedule<V, H>(motion: Motion, handle: H, window: &Window, cx: &Context<V>)
+where
+    V: Render + 'static,
+    H: ScrollbarHandle + Clone + 'static,
+{
     let weak = cx.entity().downgrade();
-    window.on_next_frame(move |window, cx| tick::<V>(&motion, &handle, &weak, window, cx));
+    window.on_next_frame(move |window, cx| tick::<V, H>(&motion, &handle, &weak, window, cx));
 }
 
-fn tick<V: Render + 'static>(
+fn tick<V, H>(
     motion: &Motion,
-    handle: &ScrollHandle,
+    handle: &H,
     weak: &WeakEntity<V>,
     window: &mut Window,
     cx: &mut App,
-) {
+) where
+    V: Render + 'static,
+    H: ScrollbarHandle + Clone + 'static,
+{
     let Some(step) = motion.tick(cx.background_executor().now()) else {
         return;
     };
     if step == px(0.) {
-        reschedule::<V>(motion, handle, weak, window);
+        reschedule::<V, H>(motion, handle, weak, window);
         return;
     }
 
     let offset = handle.offset();
-    let max = handle.max_offset();
+    let max = max_offset(handle);
     let y = (offset.y + step).clamp(-max.y, px(0.));
     if y == offset.y {
         motion.stop();
@@ -378,19 +399,22 @@ fn tick<V: Render + 'static>(
     if !motion.running() {
         return;
     }
-    reschedule::<V>(motion, handle, weak, window);
+    reschedule::<V, H>(motion, handle, weak, window);
 }
 
-fn reschedule<V: Render + 'static>(
+fn reschedule<V, H>(
     motion: &Motion,
-    handle: &ScrollHandle,
+    handle: &H,
     weak: &WeakEntity<V>,
     window: &Window,
-) {
+) where
+    V: Render + 'static,
+    H: ScrollbarHandle + Clone + 'static,
+{
     let motion = motion.clone();
     let handle = handle.clone();
     let weak = weak.clone();
-    window.on_next_frame(move |window, cx| tick::<V>(&motion, &handle, &weak, window, cx));
+    window.on_next_frame(move |window, cx| tick::<V, H>(&motion, &handle, &weak, window, cx));
 }
 
 #[cfg(test)]

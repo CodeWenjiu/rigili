@@ -43,14 +43,6 @@ impl MessageTab {
         }
     }
 
-    fn list_id(self) -> &'static str {
-        match self {
-            Self::Chat => "message-chat-list",
-            Self::Reply => "message-reply-list",
-            Self::At => "message-at-list",
-            Self::Like => "message-like-list",
-        }
-    }
 
     fn feed_kind(self) -> Option<MessageFeedKind> {
         match self {
@@ -108,6 +100,13 @@ impl MessagesView {
         self.user_mid = mid;
         self.tab = MessageTab::default();
         self.tabs = std::array::from_fn(|_| MessageState::new());
+        let weak = cx.entity().downgrade();
+        for tab in MessageTab::ALL {
+            let weak = weak.clone();
+            self.state(tab).scroll.set_scroll_handler(move |event, _, cx| {
+                let _ = weak.update(cx, |this, cx| this.on_message_scroll(tab, event, cx));
+            });
+        }
 
         if mid.is_some() {
             let weak = cx.entity().downgrade();

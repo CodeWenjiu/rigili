@@ -10,7 +10,7 @@ use rigili_core::login as login_state;
 use rigili_core::{OpenSpace, Refresh};
 
 use super::{MessageTab, MessagesView};
-use crate::shared::browse::list::{LIST_FOOTER_HEIGHT, Rows, virtual_rows};
+use crate::shared::browse::list::LIST_FOOTER_HEIGHT;
 use crate::shared::ui::state_view::{Layout, centered_small_spinner, empty_state, error_state};
 use crate::shared::ui::tabs::TabStrip;
 
@@ -92,29 +92,31 @@ impl MessagesView {
         let state = self.state(tab);
         let rows = state.items.len();
         let footer = state.footer_visible();
-        let sizes = Rows::new(rows, ROW_HEIGHT)
-            .gap(rems(0.))
-            .footer_if(footer, LIST_FOOTER_HEIGHT);
-
-        virtual_rows(
+        let count = rows + if footer { 1 } else { 0 };
+        self.state(tab).scroll.render(
             cx,
             window,
-            tab.list_id(),
-            sizes,
-            &self.state(tab).scroll,
-            move |this, range, _, cx| {
-                this.maybe_load_more(tab, range.end.saturating_sub(1), rows, cx);
-                range
-                    .map(|index| {
-                        if footer && index == rows {
-                            this.render_footer(tab, cx)
-                        } else {
-                            this.render_row(tab, index, cx)
-                        }
-                    })
-                    .collect()
+            count,
+            px(0.),
+            None::<fn(Vec<Bounds<Pixels>>, &mut Window, &mut App)>,
+            move |this, index, _, cx| {
+                if footer && index == rows {
+                    return this.render_footer(tab, cx);
+                }
+                this.maybe_load_more(tab, index, rows, cx);
+                this.render_row(tab, index, cx)
             },
         )
+    }
+
+    pub(super) fn on_message_scroll(
+        &mut self,
+        tab: MessageTab,
+        event: &ListScrollEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = self.state(tab).items.len();
+        self.maybe_load_more(tab, event.visible_range.end.saturating_sub(1), rows, cx);
     }
 
     fn render_footer(&self, tab: MessageTab, cx: &mut Context<Self>) -> AnyElement {

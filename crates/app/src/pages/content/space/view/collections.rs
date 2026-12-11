@@ -17,9 +17,7 @@ use crate::shared::browse::grid::{
     CARD_GAP, CardFrame, CardGrid, CardRowView, FolderCards, VideoCard, VideoCards, card_height,
     card_text_height, selection_outline, video_card_row,
 };
-use crate::shared::browse::list::{
-    LIST_FOOTER_HEIGHT, Rows, paged_footer, track_element_width, virtual_rows_tracked,
-};
+use crate::shared::browse::list::{paged_footer, track_children_width, track_element_width};
 use crate::shared::browse::paging::{Page, Paged, spawn_first, spawn_more};
 use crate::shared::ui::scroll;
 use crate::shared::ui::state_view::{Layout, centered_spinner, empty_state, error_state};
@@ -259,6 +257,17 @@ impl SpaceView {
         self.load_more_collection(cx);
     }
 
+    pub(super) fn on_collection_scroll(
+        &mut self,
+        event: &ListScrollEvent,
+        cx: &mut Context<Self>,
+    ) {
+        self.cards.set_first_row(event.visible_range.start);
+        let columns = VideoCards::columns(self.list_width).max(1);
+        let rows = self.collection.videos.page_rows(columns);
+        self.maybe_load_more_collection(event.visible_range.end.saturating_sub(1), rows, cx);
+    }
+
     fn maybe_load_more_collection(&mut self, last_visible: usize, rows: usize, cx: &mut Context<Self>) {
         if rows > 0 && last_visible + 1 >= rows {
             self.load_more_collection(cx);
@@ -408,39 +417,32 @@ impl SpaceView {
             let frame = CardFrame::video(cx, window, self.list_width);
             let rows = self.collection.videos.page_rows(columns);
             let footer = self.collection.videos.footer_visible();
-            let sizes =
-                Rows::new(rows, frame.metrics.height()).footer_if(footer, LIST_FOOTER_HEIGHT);
-
-            virtual_rows_tracked(
+            let count = rows + if footer { 1 } else { 0 };
+            let gap = rems(1.5).to_pixels(window.rem_size());
+            let tracker = track_children_width(self.list_width, cx.entity().downgrade());
+            self.collection.videos.scroll.render(
                 cx,
                 window,
-                ("space-collection-videos", route.id as usize),
-                sizes,
-                self.list_width,
-                &self.collection.videos.scroll,
-                move |this, range, window, cx| {
-                    this.cards.set_first_row(range.start);
-                    this.maybe_load_more_collection(range.end.saturating_sub(1), rows, cx);
-                    range
-                        .map(|row| {
-                            if footer && row == rows {
-                                this.render_collection_footer(cx)
-                            } else {
-                                video_card_row(
-                                    &this.collection.videos.items,
-                                    row,
-                                    columns,
-                                    CardRowView {
-                                        frame,
-                                        selection: this.cards.index(),
-                                        active: this.cards.active(window),
-                                    },
-                                    window,
-                                    cx,
-                                )
-                            }
-                        })
-                        .collect()
+                count,
+                gap,
+                Some(tracker),
+                move |this, index, window, cx| {
+                    if footer && index == rows {
+                        return this.render_collection_footer(cx);
+                    }
+                    this.maybe_load_more_collection(index, rows, cx);
+                    video_card_row(
+                        &this.collection.videos.items,
+                        index,
+                        columns,
+                        CardRowView {
+                            frame,
+                            selection: this.cards.index(),
+                            active: this.cards.active(window),
+                        },
+                        window,
+                        cx,
+                    )
                 },
             )
         };

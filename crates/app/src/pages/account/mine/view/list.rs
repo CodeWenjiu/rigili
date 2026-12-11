@@ -13,7 +13,7 @@ use crate::shared::browse::grid::{
     card_text_height, folder_card_height, selection_outline, skeleton_card, video_card_row,
     video_card_row_indexed,
 };
-use crate::shared::browse::list::{LIST_FOOTER_HEIGHT, Rows, paged_footer, virtual_rows_tracked};
+use crate::shared::browse::list::{paged_footer, track_children_width};
 use crate::shared::ui::state_view::{Layout, empty_state, error_state};
 use rigili_bilibili::{FavFolder, thumbnail};
 use rigili_core::format_ymd;
@@ -147,50 +147,47 @@ impl MineView {
         let width = FolderCards::card_width(self.list_width, columns, window.scale_factor());
         let row_height = folder_card_height(width, window);
         let indices = Rc::new(indices);
-        let rows = Rows::new(indices.len().div_ceil(columns), row_height);
+        let rows = indices.len().div_ceil(columns);
         let render_indices = indices.clone();
-        virtual_rows_tracked(
+        let gap = rems(1.5).to_pixels(window.rem_size());
+        let tracker = track_children_width(self.list_width, cx.entity().downgrade());
+        self.folder_scroll.render(
             cx,
             window,
-            (
-                "mine-folder-grid",
-                matches!(source, FolderSource::Collected) as usize,
-            ),
             rows,
-            self.list_width,
-            &self.folder_scroll,
-            move |this, range, window, cx| {
-                this.cards.set_first_row(range.start);
+            gap,
+            Some(tracker),
+            move |this, row, window, cx| {
                 let selection = this.cards.index();
                 let active = this.cards.active(window);
                 let folders = this.folder_items(source);
-                range
-                    .map(|row| {
-                        let start = row * columns;
-                        let end = (start + columns).min(render_indices.len());
-                        h_flex()
-                            .h(row_height)
-                            .gap_x(CARD_GAP)
-                            .children(render_indices[start..end].iter().enumerate().map(
-                                |(offset, &index)| {
-                                    let position = start + offset;
-                                    folder_card(
-                                        &folders[index],
-                                        index,
-                                        source,
-                                        width,
-                                        selection == Some(position),
-                                        active,
-                                        cx,
-                                    )
-                                },
-                            ))
-                            .into_any_element()
-                    })
-                    .collect()
+                let start = row * columns;
+                let end = (start + columns).min(render_indices.len());
+                h_flex()
+                    .h(row_height)
+                    .gap_x(CARD_GAP)
+                    .children(render_indices[start..end].iter().enumerate().map(
+                        |(offset, &index)| {
+                            let position = start + offset;
+                            folder_card(
+                                &folders[index],
+                                index,
+                                source,
+                                width,
+                                selection == Some(position),
+                                active,
+                                cx,
+                            )
+                        },
+                    ))
+                    .into_any_element()
             },
         )
         .into_any_element()
+    }
+
+    pub(super) fn on_folder_scroll(&mut self, event: &ListScrollEvent, _cx: &mut Context<Self>) {
+        self.cards.set_first_row(event.visible_range.start);
     }
 
     fn retry_folder_source(&mut self, source: FolderSource, cx: &mut Context<Self>) {
@@ -252,39 +249,49 @@ impl MineView {
         let frame = CardFrame::video(cx, window, self.list_width);
         let rows = count.div_ceil(columns);
         let footer = state.footer_visible();
-        let sizes = Rows::new(rows, frame.metrics.height()).footer_if(footer, LIST_FOOTER_HEIGHT);
-
-        virtual_rows_tracked(
+        let total = rows + if footer { 1 } else { 0 };
+        let gap = rems(1.5).to_pixels(window.rem_size());
+        let tracker = track_children_width(self.list_width, cx.entity().downgrade());
+        self.state(tab).scroll.render(
             cx,
             window,
-            tab.list_id(),
-            sizes,
-            self.list_width,
-            &self.state(tab).scroll,
-            move |this, range, window, cx| {
-                this.cards.set_first_row(range.start);
-                this.maybe_load_more(tab, range.end.saturating_sub(1), rows, cx);
-                range
-                    .map(|row| {
-                        if footer && row == rows {
-                            this.render_footer(tab, cx)
-                        } else {
-                            this.render_row(
-                                tab,
-                                CardRow {
-                                    filtered: filtered.as_deref(),
-                                    row,
-                                    columns,
-                                    frame,
-                                },
-                                window,
-                                cx,
-                            )
-                        }
-                    })
-                    .collect()
+            total,
+            gap,
+            Some(tracker),
+            move |this, index, window, cx| {
+                if footer && index == rows {
+                    return this.render_footer(tab, cx);
+                }
+                this.maybe_load_more(tab, index, rows, cx);
+                this.render_row(
+                    tab,
+                    CardRow {
+                        filtered: filtered.as_deref(),
+                        row: index,
+                        columns,
+                        frame,
+                    },
+                    window,
+                    cx,
+                )
             },
         )
+    }
+
+    pub(super) fn on_mine_scroll(
+        &mut self,
+        tab: MineTab,
+        event: &ListScrollEvent,
+        cx: &mut Context<Self>,
+    ) {
+        self.cards.set_first_row(event.visible_range.start);
+        let filtered = self.video_indices(tab);
+        let count = filtered
+            .as_ref()
+            .map_or(self.state(tab).items.len(), Vec::len);
+        let columns = VideoCards::columns(self.list_width).max(1);
+        let rows = count.div_ceil(columns);
+        self.maybe_load_more(tab, event.visible_range.end.saturating_sub(1), rows, cx);
     }
 }
 
