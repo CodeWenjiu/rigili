@@ -333,6 +333,51 @@ impl InfoPanel {
         self.load_more_related(cx);
     }
 
+    pub(super) fn open_coin_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.coin.given >= 2 {
+            return;
+        }
+        let Some(details) = self.details.clone() else {
+            return;
+        };
+        let panel = cx.entity();
+        let given = self.coin.given;
+        let liked = self.like.active;
+        let content = cx.new(|_| {
+            CoinDialog::new(
+                window,
+                details.aid,
+                details.bvid.clone(),
+                panel,
+                given,
+                liked,
+            )
+        });
+        dialog::open(window, cx, "投币", content);
+    }
+
+    pub(super) fn open_favorite_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(details) = self.details.clone() else {
+            return;
+        };
+        let panel = cx.entity();
+        let content = cx.new(|cx| {
+            FavoriteDialog::new(window, cx, details.aid, panel)
+        });
+        dialog::open(window, cx, "选择收藏夹", content);
+    }
+
+    pub(super) fn share(&mut self, cx: &mut Context<Self>) {
+        let Some(details) = self.details.as_deref() else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(format!(
+            "https://www.bilibili.com/video/{}",
+            details.bvid
+        )));
+    }
+
+
     pub(super) fn render_info_tab(
         &self,
         details: &VideoDetails,
@@ -343,6 +388,9 @@ impl InfoPanel {
         let muted = theme.muted_foreground;
         let border = theme.border;
         let danger = theme.danger;
+        let primary = theme.primary;
+        let radius = theme.radius;
+        let intro_selected = self.intro_selected;
 
         let weak = cx.entity().downgrade();
         let aid = details.aid;
@@ -358,7 +406,6 @@ impl InfoPanel {
         } else {
             "长按点赞 2 秒，一键三连"
         };
-        let share_url = format!("https://www.bilibili.com/video/{}", details.bvid);
         self.schedule_related_more(window, cx);
 
         let owner_meta: SharedString = match (self.followers, self.owner_likes) {
@@ -462,8 +509,6 @@ impl InfoPanel {
                         window.request_animation_frame();
                     }
                 })
-                .track_focus(self.related_focus.handle())
-                .when(related_active, |this| this.key_context(crate::shortcuts::RELATED))
                 .children(self.related.iter().enumerate().map(|(index, video)| {
                     let bvid = video.bvid.clone();
                     let cid = video.cid;
@@ -541,6 +586,8 @@ impl InfoPanel {
             .relative()
             .flex_1()
             .min_h_0()
+            .track_focus(self.related_focus.handle())
+            .when(related_active, |this| this.key_context(crate::shortcuts::RELATED))
             .child(
                 div()
                     .id("player-info-scroll")
@@ -551,37 +598,58 @@ impl InfoPanel {
                     }))
                     .track_scroll(&self.scroll)
                     .child(
-                        v_flex()
-                            .gap_4()
+                        div()
                             .p_4()
                             .pb_6()
                             .child(
-                                rigili_core::user::UserRow::new(
-                                    avatar(&details.avatar, 96),
-                                    details.owner.clone(),
-                                )
-                                .key(aid)
-                                .open(Some(std::rc::Rc::new({
-                                    let weak = weak.clone();
-                                    let name = details.owner.to_string();
-                                    move |_: &mut Window, cx: &mut App| {
-                                        let _ = weak.update(cx, |_, cx| {
-                                            cx.emit(InfoEvent::OpenSpace {
-                                                mid: owner_mid,
-                                                name: name.clone(),
-                                            });
-                                        });
-                                    }
-                                })))
-                                .meta(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .truncate()
-                                        .child(owner_meta),
-                                )
-                                .trailing(follow_button)
-                                .render(cx),
+                                v_flex()
+                                    .relative()
+                                    .gap_4()
+                                    .when(intro_selected, |this| {
+                                        let color = if related_active {
+                                            primary
+                                        } else {
+                                            primary.opacity(0.4)
+                                        };
+                                        this.child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .rounded(radius)
+                                                .border_2()
+                                                .border_color(color),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .child(
+                                                rigili_core::user::UserRow::new(
+                                            avatar(&details.avatar, 96),
+                                            details.owner.clone(),
+                                        )
+                                        .key(aid)
+                                        .open(Some(std::rc::Rc::new({
+                                            let weak = weak.clone();
+                                            let name = details.owner.to_string();
+                                            move |_: &mut Window, cx: &mut App| {
+                                                let _ = weak.update(cx, |_, cx| {
+                                                    cx.emit(InfoEvent::OpenSpace {
+                                                        mid: owner_mid,
+                                                        name: name.clone(),
+                                                    });
+                                                });
+                                            }
+                                        })))
+                                        .meta(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .truncate()
+                                                .child(owner_meta),
+                                        )
+                                        .trailing(follow_button)
+                                        .render(cx),
+                                    ),
                             )
                             .child(
                                 h_flex()
@@ -667,6 +735,7 @@ impl InfoPanel {
                                             },
                                             cx,
                                         )
+
                                         .tooltip(move |window, cx| {
                                             Tooltip::new(triple_hint).build(window, cx)
                                         })
@@ -719,30 +788,12 @@ impl InfoPanel {
                                             },
                                             cx,
                                         )
+
                                         .on_click({
                                             let weak = weak.clone();
                                             move |_, window, cx| {
-                                                if coins_given >= 2 {
-                                                    return;
-                                                }
                                                 let _ = weak.update(cx, |this, cx| {
-                                                    let Some(details) = this.details.clone() else {
-                                                        return;
-                                                    };
-                                                    let panel = cx.entity();
-                                                    let given = this.coin.given;
-                                                    let liked = this.like.active;
-                                                    let content = cx.new(|_| {
-                                                        CoinDialog::new(
-                                                            window,
-                                                            details.aid,
-                                                            details.bvid.clone(),
-                                                            panel,
-                                                            given,
-                                                            liked,
-                                                        )
-                                                    });
-                                                    dialog::open(window, cx, "投币", content);
+                                                    this.open_coin_dialog(window, cx);
                                                 });
                                             }
                                         }),
@@ -759,23 +810,12 @@ impl InfoPanel {
                                             },
                                             cx,
                                         )
+
                                         .on_click({
                                             let weak = weak.clone();
                                             move |_, window, cx| {
                                                 let _ = weak.update(cx, |this, cx| {
-                                                    let Some(details) = this.details.clone() else {
-                                                        return;
-                                                    };
-                                                    let panel = cx.entity();
-                                                    let content = cx.new(|cx| {
-                                                        FavoriteDialog::new(
-                                                            window,
-                                                            cx,
-                                                            details.aid,
-                                                            panel,
-                                                        )
-                                                    });
-                                                    dialog::open(window, cx, "选择收藏夹", content);
+                                                    this.open_favorite_dialog(window, cx);
                                                 });
                                             }
                                         }),
@@ -798,15 +838,15 @@ impl InfoPanel {
                                             ActionState::default(),
                                             cx,
                                         )
+
                                         .on_click({
-                                            let url = share_url.clone();
+                                            let weak = weak.clone();
                                             move |_, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    url.clone(),
-                                                ));
+                                                let _ = weak.update(cx, |this, cx| this.share(cx));
                                             }
                                         }),
                                     ),
+                            )
                             )
                             .child(div().h(px(1.)).w_full().bg(border))
                             .when_some(pages, |this, pages| this.child(pages))

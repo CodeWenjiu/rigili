@@ -31,7 +31,7 @@ use rigili_core::{api_error_message, api_task_error_message, format_count, forma
 use comments::CommentThread;
 use details::LikePress;
 use interaction::{CoinState, FlagState, ToggleState};
-use nav::{FocusNav, clamp_selection, stepped_selection};
+use nav::{FocusNav, clamp_selection};
 use self::playlist::PlaylistView;
 use crate::request::PlaybackRequest;
 
@@ -111,6 +111,7 @@ enum PanelFocus {
     Composer,
 }
 
+
 struct VideoDetails {
     aid: u64,
     bvid: SharedString,
@@ -164,6 +165,7 @@ pub(super) struct InfoPanel {
     scroll: ScrollHandle,
     related: Vec<RecommendVideo>,
     related_selection: Option<usize>,
+    intro_selected: bool,
     related_focus: FocusNav,
     related_layout: Rc<RefCell<RelatedLayout>>,
     related_more: bool,
@@ -312,6 +314,7 @@ impl InfoPanel {
             scroll: ScrollHandle::default(),
             related: Vec::new(),
             related_selection: None,
+            intro_selected: false,
             related_focus: FocusNav::new(cx),
             related_layout: Rc::new(RefCell::new(RelatedLayout::default())),
             related_more: false,
@@ -412,6 +415,7 @@ impl InfoPanel {
         self.busy = false;
         self.related.clear();
         self.related_selection = None;
+        self.intro_selected = false;
         self.related_more = false;
         self.related_more_loading = false;
         self.related_more_error = None;
@@ -596,32 +600,56 @@ impl InfoPanel {
     }
 
     pub(super) fn focus_related(&mut self, cx: &mut Context<Self>) {
-        if self.tab != InfoTab::Info || self.related.is_empty() {
+        if self.tab != InfoTab::Info {
             return;
         }
-        let index = self
-            .related_selection
-            .unwrap_or(0)
-            .min(self.related.len() - 1);
-        self.related_selection = Some(index);
-        self.reveal_related(index);
+        if !self.intro_selected && self.related_selection.is_none() {
+            self.intro_selected = true;
+            self.reveal_intro();
+        }
         self.related_focus.request_focus();
         cx.notify();
     }
 
     pub(super) fn step_related(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let next = stepped_selection(self.related_selection, delta, self.related.len());
-        if next == self.related_selection {
-            return;
+        if self.intro_selected {
+            if delta > 0 {
+                self.intro_selected = false;
+                if !self.related.is_empty() {
+                    self.related_selection = Some(0);
+                    self.reveal_related(0);
+                }
+            }
+        } else if let Some(current) = self.related_selection {
+            let next = current as isize + delta;
+            if next < 0 {
+                self.related_selection = None;
+                self.intro_selected = true;
+            } else if next as usize >= self.related.len() {
+                self.related_selection = Some(self.related.len() - 1);
+            } else {
+                self.related_selection = Some(next as usize);
+            }
+        } else if delta > 0 {
+            self.intro_selected = true;
+        } else if !self.related.is_empty() {
+            let last = self.related.len() - 1;
+            self.related_selection = Some(last);
+        } else {
+            self.intro_selected = true;
         }
-        self.related_selection = next;
-        if let Some(index) = next {
+        if self.intro_selected {
+            self.reveal_intro();
+        } else if let Some(index) = self.related_selection {
             self.reveal_related(index);
         }
         cx.notify();
     }
 
     pub(super) fn play_related(&mut self, new_tab: bool, cx: &mut Context<Self>) {
+        if self.intro_selected {
+            return;
+        }
         let Some(video) = self
             .related_selection
             .and_then(|index| self.related.get(index))
@@ -669,6 +697,13 @@ impl InfoPanel {
         let mut layout = self.related_layout.borrow_mut();
         layout.bounds.clear();
         layout.pending = None;
+    }
+
+    fn reveal_intro(&mut self) {
+        let current = self.scroll.offset();
+        if current.y != px(0.) {
+            self.scroll.set_offset(point(current.x, px(0.)));
+        }
     }
 
     fn reveal_related(&mut self, index: usize) {
@@ -842,6 +877,59 @@ mod tests {
             cid: 1,
             ..Default::default()
         }
+    }
+
+    #[gpui_kit::test]
+    fn steps_from_header_targets_into_related(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(rigili_core::image_cache::init);
+        let (_, panel) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            size(px(500.), px(500.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    |window, cx| {
+                        let selections = InfoSelections::new(window, cx);
+                        cx.new(|cx| {
+                            let mut panel = InfoPanel::new(selections, cx);
+                            panel.details = Some(Arc::new(VideoDetails::new(VideoInfo {
+                                bvid: "BV1".into(),
+                                aid: 1,
+                                cid: 1,
+                                ..Default::default()
+                            })));
+                            panel.related = vec![related_video("BV2"), related_video("BV3")];
+                            panel
+                        })
+                    },
+                )
+                .expect("open info panel window")
+            });
+
+        panel.update(cx, |panel, cx| {
+            panel.focus_related(cx);
+            assert!(panel.intro_selected);
+
+            panel.step_related(1, cx);
+            assert!(!panel.intro_selected);
+            assert_eq!(panel.related_selection, Some(0));
+
+            panel.step_related(1, cx);
+            assert_eq!(panel.related_selection, Some(1));
+
+            panel.step_related(-1, cx);
+            assert_eq!(panel.related_selection, Some(0));
+
+            panel.step_related(-1, cx);
+            assert_eq!(panel.related_selection, None);
+            assert!(panel.intro_selected);
+        });
     }
 
     #[test]
