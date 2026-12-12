@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -16,6 +17,13 @@ const DEFAULT_SUBTITLE_X: f32 = 0.5;
 const DEFAULT_SUBTITLE_Y: f32 = 0.8;
 pub(crate) const DEFAULT_VOLUME: f64 = 100.0;
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+const RESUME_LIMIT: usize = 512;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ResumePoint {
+    pub(crate) position: u64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -86,6 +94,8 @@ pub(crate) struct PlaybackSettings {
     pub(crate) speed: f64,
     pub(crate) preferred_quality: Option<u32>,
     pub(crate) preferred_audio: AudioKind,
+    pub(crate) last_cids: HashMap<String, u64>,
+    pub(crate) resume: HashMap<String, ResumePoint>,
     #[serde(skip)]
     dirty: bool,
     #[serde(skip)]
@@ -102,6 +112,8 @@ impl Default for PlaybackSettings {
             speed: 1.0,
             preferred_quality: None,
             preferred_audio: AudioKind::Regular,
+            last_cids: HashMap::new(),
+            resume: HashMap::new(),
             dirty: false,
             save_generation: 0,
             dir: None,
@@ -183,6 +195,62 @@ impl PlaybackSettings {
         } else {
             self.speed = 1.0;
         }
+        self.last_cids.retain(|_, cid| *cid != 0);
+        self.resume.retain(|_, point| point.position > 0);
+    }
+
+    pub(crate) fn last_cid(&self, bvid: &str) -> Option<u64> {
+        self.last_cids.get(bvid).copied()
+    }
+
+    pub(crate) fn remember_cid(&mut self, bvid: &str, cid: u64) {
+        if cid == 0 {
+            return;
+        }
+        if !self.last_cids.contains_key(bvid) {
+            self.trim_cids();
+        }
+        self.last_cids.insert(bvid.to_owned(), cid);
+    }
+
+    pub(crate) fn has_resume(&self, bvid: &str) -> bool {
+        self.last_cids.contains_key(bvid)
+    }
+
+    pub(crate) fn resume_point(&self, bvid: &str, cid: u64) -> Option<f64> {
+        self.resume
+            .get(&resume_key(bvid, cid))
+            .map(|point| point.position as f64)
+    }
+
+    pub(crate) fn remember_point(&mut self, bvid: &str, cid: u64, position: u64) {
+        if position == 0 {
+            return;
+        }
+        let key = resume_key(bvid, cid);
+        if !self.resume.contains_key(&key) {
+            self.trim_resume();
+        }
+        self.resume.insert(key, ResumePoint { position });
+        self.remember_cid(bvid, cid);
+    }
+
+    fn trim_cids(&mut self) {
+        while self.last_cids.len() >= RESUME_LIMIT {
+            let Some(key) = self.last_cids.keys().next().cloned() else {
+                break;
+            };
+            self.last_cids.remove(&key);
+        }
+    }
+
+    fn trim_resume(&mut self) {
+        while self.resume.len() >= RESUME_LIMIT {
+            let Some(key) = self.resume.keys().next().cloned() else {
+                break;
+            };
+            self.resume.remove(&key);
+        }
     }
 
     fn load_from(dir: &Path) -> Self {
@@ -209,6 +277,10 @@ impl PlaybackSettings {
     fn save_to(&self, dir: &Path) -> Result<(), store::Error> {
         store::save_private(dir, FILE_NAME, self)
     }
+}
+
+fn resume_key(bvid: &str, cid: u64) -> String {
+    format!("{bvid}/{cid}")
 }
 
 fn finite_or(value: f32, fallback: f32) -> f32 {
@@ -255,6 +327,8 @@ mod tests {
             speed: 2.0,
             preferred_quality: Some(80),
             preferred_audio: AudioKind::Dolby,
+            last_cids: Default::default(),
+            resume: Default::default(),
             dirty: false,
             save_generation: 0,
             dir: Some(dir.clone()),
@@ -263,6 +337,20 @@ mod tests {
 
         assert_eq!(PlaybackSettings::load_from(&dir), settings);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn remembers_the_last_part_and_its_position() {
+        let mut settings = PlaybackSettings::default();
+        assert!(!settings.has_resume("BV1"));
+        settings.remember_cid("BV1", 10);
+        assert_eq!(settings.last_cid("BV1"), Some(10));
+        assert!(settings.has_resume("BV1"));
+        assert_eq!(settings.resume_point("BV1", 10), None);
+
+        settings.remember_point("BV1", 10, 42);
+        assert_eq!(settings.resume_point("BV1", 10), Some(42.0));
+        assert_eq!(settings.resume_point("BV1", 11), None);
     }
 
     #[test]

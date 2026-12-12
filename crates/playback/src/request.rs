@@ -168,12 +168,14 @@ impl Streams {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve(
     client: Arc<Client>,
     title: String,
     bvid: String,
     cid: Option<u64>,
     episode: Option<EpisodeId>,
+    last_cid: Option<u64>,
     preferred_quality: Option<u32>,
     preferred_audio: AudioKind,
 ) -> Result<Resolved, ApiError> {
@@ -190,7 +192,18 @@ pub(super) async fn resolve(
             )
             .await
         }
-        None => resolve_video(client, title, bvid, cid, preferred_quality, preferred_audio).await,
+        None => {
+            resolve_video(
+                client,
+                title,
+                bvid,
+                cid,
+                last_cid,
+                preferred_quality,
+                preferred_audio,
+            )
+            .await
+        }
     }
 }
 
@@ -199,6 +212,7 @@ async fn resolve_video(
     title: String,
     bvid: String,
     cid: Option<u64>,
+    last_cid: Option<u64>,
     preferred_quality: Option<u32>,
     preferred_audio: AudioKind,
 ) -> Result<Resolved, ApiError> {
@@ -233,6 +247,13 @@ async fn resolve_video(
     }
     let info = detail.view;
     let cid = cid.unwrap_or(info.cid);
+    let cid = if cid == info.cid {
+        last_cid
+            .filter(|last| info.pages.iter().any(|page| page.cid == *last))
+            .unwrap_or(cid)
+    } else {
+        cid
+    };
     let (streams, player_info) = tokio::join!(
         resolve_streams(
             &client,

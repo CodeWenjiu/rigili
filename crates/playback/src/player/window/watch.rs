@@ -90,6 +90,15 @@ impl PlayerWindow {
                     continue;
                 }
 
+                let position_bvid = tick.bvid.clone();
+                let position_cid = tick.cid;
+                let position = tick.played;
+                let _ = this.update(async_cx, |_, cx| {
+                    crate::settings::update(cx, |settings| {
+                        settings.remember_point(&position_bvid, position_cid, position);
+                    });
+                });
+
                 let report = WatchReport {
                     aid: tick.aid,
                     bvid: tick.bvid,
@@ -167,12 +176,16 @@ impl PlayerWindow {
 pub(super) fn resume_position(last_play_time: f64, duration: f64) -> Option<f64> {
     let position = (last_play_time > 0. && duration > 0.)
         .then(|| last_play_time / 1000.)
-        .filter(|seconds| *seconds >= MIN_RESUME && *seconds < duration - RESUME_TAIL);
+        .and_then(|seconds| resume_seconds(seconds, duration));
     rigili_monitor::monitor!(
         "resume",
         "{last_play_time}ms of {duration:.0}s -> {position:?}"
     );
     position
+}
+
+pub(super) fn resume_seconds(position: f64, duration: f64) -> Option<f64> {
+    (position >= MIN_RESUME && position < duration - RESUME_TAIL).then_some(position)
 }
 
 fn unix_now() -> u64 {

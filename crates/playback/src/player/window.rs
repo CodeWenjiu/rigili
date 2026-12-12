@@ -41,6 +41,17 @@ pub enum PlaylistAdd {
     Unavailable,
 }
 
+fn resume_start(cx: &App, bvid: &str, cid: u64, last_play_time: f64, duration: f64) -> Option<f64> {
+    let settings = crate::settings::current(cx);
+    if settings.has_resume(bvid) {
+        settings
+            .resume_point(bvid, cid)
+            .and_then(|position| watch::resume_seconds(position, duration))
+    } else {
+        watch::resume_position(last_play_time, duration)
+    }
+}
+
 pub struct PlayerWindow {
     player: Entity<PlayerView>,
     client: Option<Arc<Client>>,
@@ -921,6 +932,7 @@ impl PlayerWindow {
         match source {
             PlaybackSource::Video { bvid, cid, episode } => {
                 let settings = crate::settings::current(cx);
+                let last_cid = settings.last_cid(&bvid);
                 let preferred = settings.preferred_quality;
                 let preferred_audio = settings.preferred_audio;
                 spawn_api(
@@ -932,6 +944,7 @@ impl PlayerWindow {
                             bvid,
                             cid,
                             episode,
+                            last_cid,
                             preferred,
                             preferred_audio,
                         )
@@ -1144,6 +1157,7 @@ impl PlayerWindow {
         let Some(info) = self.tab_info(tab_id) else {
             return;
         };
+        crate::settings::update(cx, |settings| settings.remember_cid(&bvid, cid));
         let (aid, duration, owner_mid) = {
             let info = info.read(cx);
             (
@@ -1238,7 +1252,7 @@ impl PlayerWindow {
             .find(|page| page.cid == cid)
             .map(|page| page.duration)
             .unwrap_or(video.duration);
-        let start = watch::resume_position(player_info.last_play_time, duration as f64);
+        let start = resume_start(cx, &bvid, cid, player_info.last_play_time, duration as f64);
         let chapters = player_info.chapters();
         let subtitles = player_info.subtitle.tracks().cloned().collect::<Vec<_>>();
         let subtitle = crate::settings::current(cx)
@@ -1420,8 +1434,13 @@ impl PlayerWindow {
                 this.tab_mut().loading = false;
                 match result {
                     Ok((streams, player_info)) => {
-                        let start =
-                            watch::resume_position(player_info.last_play_time, duration as f64);
+                        let start = resume_start(
+                            cx,
+                            &media_bvid,
+                            cid,
+                            player_info.last_play_time,
+                            duration as f64,
+                        );
                         let chapters = player_info.chapters();
                         let subtitles = player_info.subtitle.tracks().cloned().collect::<Vec<_>>();
                         let subtitle = crate::settings::current(cx)
