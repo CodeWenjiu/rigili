@@ -682,6 +682,7 @@ impl InfoPanel {
             .related_selection
             .and_then(|index| self.related.get(index))
         else {
+            self.open_author(cx);
             return;
         };
         if video.owner.mid == 0 {
@@ -1046,7 +1047,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn opens_the_current_video_author(cx: &mut TestAppContext) {
+    fn opens_the_current_video_author_or_the_selected_related_row(cx: &mut TestAppContext) {
         use std::cell::RefCell;
         use std::rc::Rc;
 
@@ -1101,6 +1102,32 @@ mod tests {
         panel.update(cx, |panel, cx| panel.open_author(cx));
 
         assert_eq!(opened.borrow().as_slice(), &[(42, "up".to_owned())]);
+
+        panel.update(cx, |panel, cx| {
+            panel.related = vec![RecommendVideo {
+                owner: Owner {
+                    mid: 7,
+                    name: "related up".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }];
+            panel.intro_selected = true;
+            panel.open_related_author(cx);
+        });
+
+        assert_eq!(opened.borrow().last(), Some(&(42, "up".to_owned())));
+
+        panel.update(cx, |panel, cx| {
+            panel.intro_selected = false;
+            panel.related_selection = Some(0);
+            panel.open_related_author(cx);
+        });
+
+        assert_eq!(
+            opened.borrow().last(),
+            Some(&(7, "related up".to_owned()))
+        );
     }
 
     fn draw(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle) {
