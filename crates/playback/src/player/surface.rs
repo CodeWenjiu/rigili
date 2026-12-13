@@ -21,9 +21,7 @@ use native::{NativeSurface, create_native_surface};
 pub(super) use overlays::{BarOverlay, BarOverlays};
 
 const PREVIEW_WIDTH: f32 = 200.;
-// Sheets are tens of megabytes; keep the last one warm for a quick second
-// hover, then let it go.
-const STORYBOARD_IDLE: Duration = Duration::from_secs(30);
+const STORYBOARD_IDLE: Duration = Duration::from_secs(8);
 
 // Video overlays stay light-on-dark regardless of the app theme so they stay
 // readable over arbitrary frames.
@@ -47,8 +45,8 @@ pub(super) const OVERLAY_FOREGROUND: Hsla = Hsla {
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(16);
-const PAUSED_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const PAUSED_POLL_INTERVAL: Duration = Duration::from_millis(120);
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const CONTROLS_IDLE: Duration = Duration::from_secs(3);
 const SPEED_NOTICE: Duration = Duration::from_millis(1200);
 const VOLUME_NOTICE: Duration = Duration::from_millis(900);

@@ -28,11 +28,9 @@ const INFO_MIN_WINDOW: Pixels = px(1000.);
 // for a short while; past that a tab pays the resolve cost again.
 const STREAMS_TTL: Duration = Duration::from_secs(600);
 
-// A warm tab keeps mpv alive with the stream paused, which buys an instant
-// switch at the cost of one decoder and demuxer cache per tab.
-const WARM_TTL: Duration = Duration::from_secs(600);
-const MAX_WARM_TABS: usize = 2;
-const WARM_REAP_INTERVAL: Duration = Duration::from_secs(30);
+const WARM_TTL: Duration = Duration::from_secs(60);
+const MAX_WARM_TABS: usize = 1;
+const WARM_REAP_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaylistAdd {
@@ -195,6 +193,21 @@ impl PlayerWindow {
         }
         view.spawn_watch_report(window, cx);
         view.spawn_warm_reaper(window, cx);
+        cx.on_release(|this: &mut Self, cx| {
+            let retired = this
+                .tabs
+                .iter_mut()
+                .filter_map(Tab::take_player)
+                .collect::<Vec<_>>();
+            if !retired.is_empty() {
+                cx.background_spawn(async move {
+                    drop(retired);
+                    rigili_core::memory::reclaim();
+                })
+                .detach();
+            }
+        })
+        .detach();
         view
     }
 
@@ -412,7 +425,14 @@ impl PlayerWindow {
             return;
         }
         if index != self.active {
-            self.tabs.remove(index);
+            let mut removed = self.tabs.remove(index);
+            if let Some(player) = removed.take_player() {
+                cx.background_spawn(async move {
+                    drop(player);
+                    rigili_core::memory::reclaim();
+                })
+                .detach();
+            }
             if index < self.active {
                 self.active -= 1;
             }
@@ -474,6 +494,10 @@ impl PlayerWindow {
             self.tab_mut().leave_background(status);
             self.player.update(cx, |player, _| {
                 player.set_video_enabled(true);
+                player.set_rendering(true);
+            });
+        } else {
+            self.player.update(cx, |player, _| {
                 player.set_rendering(true);
             });
         }
@@ -592,8 +616,11 @@ impl PlayerWindow {
             retired.extend(self.tabs[index].take_player());
         }
         if !retired.is_empty() {
-            // Dropping the last Player handle joins its worker thread.
-            cx.background_spawn(async move { drop(retired) }).detach();
+            cx.background_spawn(async move {
+                drop(retired);
+                rigili_core::memory::reclaim();
+            })
+            .detach();
         }
         audio_changed
     }
@@ -665,8 +692,14 @@ impl PlayerWindow {
                 player.set_rendering(false);
                 player.clear_danmaku(cx);
             });
-        } else if !status.paused {
-            self.player.update(cx, |player, cx| player.toggle_pause(cx));
+        } else {
+            self.player.update(cx, |player, cx| {
+                if !status.paused {
+                    player.toggle_pause(cx);
+                }
+                player.set_rendering(false);
+                player.clear_danmaku(cx);
+            });
         }
         self.player.update(cx, |player, _| player.suspend_cdn());
         self.session = None;

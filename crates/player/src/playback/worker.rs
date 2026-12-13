@@ -52,17 +52,19 @@ const IDLE_WAIT: Duration = Duration::from_millis(100);
 const MAX_OUTPUT_EDGE: u32 = 2560;
 
 const PLAYBACK_CACHE: &[(&str, &str)] = &[
-    ("cache-secs", "20"),
-    ("demuxer-max-bytes", "32MiB"),
-    ("demuxer-max-back-bytes", "8MiB"),
+    ("cache-secs", "15"),
+    ("demuxer-max-bytes", "20MiB"),
+    ("demuxer-max-back-bytes", "4MiB"),
+    ("vd-lavc-threads", "4"),
 ];
 
-// Previews are short and always visible at once, so a large read-ahead only
-// pins demuxer memory behind the home feed.
 const PREVIEW_CACHE: &[(&str, &str)] = &[
-    ("cache-secs", "8"),
-    ("demuxer-max-bytes", "16MiB"),
-    ("demuxer-max-back-bytes", "4MiB"),
+    ("cache-secs", "4"),
+    ("demuxer-max-bytes", "4MiB"),
+    ("demuxer-max-back-bytes", "1MiB"),
+    ("vd-lavc-threads", "2"),
+    ("aid", "no"),
+    ("ao", "null"),
 ];
 
 pub(super) struct WorkerSlots {
@@ -146,9 +148,10 @@ pub(super) fn run_worker(
         state.apply_pending_speed(&mpv, &status);
         state.apply_delay_ramp(&mpv);
 
-        if state.render_disabled != last_render_disabled {
-            last_render_disabled = state.render_disabled;
-            if state.render_disabled {
+        let release_textures = state.render_disabled || state.stopped;
+        if release_textures != last_render_disabled {
+            last_render_disabled = release_textures;
+            if release_textures {
                 render.release_textures();
             }
         }
@@ -495,6 +498,7 @@ impl State {
                 self.has_frame = false;
                 self.native_frame = false;
                 self.needs_redraw = false;
+                self.buffer = Vec::new();
                 lock(frame_slot).take();
                 let stopped = mpv.command(&["stop"]);
                 self.stopped = stopped.is_ok();
@@ -614,6 +618,7 @@ impl State {
                 self.render_disabled = !enabled;
                 self.needs_redraw = true;
                 if !enabled {
+                    self.buffer = Vec::new();
                     lock(frame_slot).take();
                 }
             }

@@ -40,6 +40,8 @@ impl ImageHttpClient {
             .user_agent(USER_AGENT)
             .default_headers(headers)
             .timeout(TIMEOUT)
+            .pool_idle_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(4)
             .build()
             .expect("failed to initialize image HTTP client");
 
@@ -88,12 +90,15 @@ impl HttpClient for ImageHttpClient {
 
                     let response = outgoing.body(body_bytes).send().await?;
                     let status = response.status();
-                    let headers = response.headers().clone();
+                    let content_type = response
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .cloned();
                     let body = response.bytes().await?;
 
                     let mut builder = http::Response::builder().status(status.as_u16());
-                    for (name, value) in headers.iter() {
-                        builder = builder.header(name.clone(), value.clone());
+                    if let Some(value) = content_type {
+                        builder = builder.header(http::header::CONTENT_TYPE, value);
                     }
 
                     Ok(builder.body(AsyncBody::from_bytes(body))?)

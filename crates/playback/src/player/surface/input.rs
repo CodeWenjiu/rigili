@@ -12,7 +12,7 @@ use super::{
     PlayerView, WHEEL_VOLUME_STEP,
 };
 
-const STORYBOARD_FRAME_WIDTH: f32 = 320.;
+const STORYBOARD_FRAME_WIDTH: f32 = PREVIEW_WIDTH;
 
 impl PlayerView {
     pub(super) fn on_scroll(
@@ -292,10 +292,10 @@ mod tests {
         let (url, scale_x, scale_y) = storyboard_source(&storyboard(480, 270));
         assert_eq!(
             url,
-            "https://bimp.hdslb.com/videoshot/a-0001.jpg@3200w_1800h.webp"
+            "https://bimp.hdslb.com/videoshot/a-0001.jpg@2000w_1125h.webp"
         );
-        assert!((scale_x - 3200. / 4800.).abs() < f32::EPSILON);
-        assert!((scale_y - 1800. / 2700.).abs() < f32::EPSILON);
+        assert!((scale_x - 2000. / 4800.).abs() < f32::EPSILON);
+        assert!((scale_y - 1125. / 2700.).abs() < f32::EPSILON);
     }
 
     #[test]

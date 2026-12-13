@@ -87,6 +87,8 @@ impl Client {
             .cookie_provider(Arc::clone(&jar))
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)
+            .pool_idle_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(4)
             .build()?;
 
         Ok(Self {
