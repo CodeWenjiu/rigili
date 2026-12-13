@@ -103,7 +103,7 @@ impl Mpv {
             rigili_monitor::monitor!(
                 "mpv",
                 "libmpv {} (log level {level})",
-                mpv.get_property_string("mpv-version")
+                mpv.get_property_string(c"mpv-version")
                     .unwrap_or_else(|| "unknown".to_owned())
             );
         }
@@ -280,8 +280,7 @@ impl Mpv {
         })
     }
 
-    pub(crate) fn get_property_double(&self, name: &str) -> Option<f64> {
-        let name = c_string(name).ok()?;
+    pub(crate) fn get_property_double(&self, name: &CStr) -> Option<f64> {
         let mut value = 0.0f64;
         let code = unsafe {
             mpv_get_property(
@@ -294,8 +293,7 @@ impl Mpv {
         (code >= 0).then_some(value)
     }
 
-    pub(crate) fn get_property_i64(&self, name: &str) -> Option<i64> {
-        let name = c_string(name).ok()?;
+    pub(crate) fn get_property_i64(&self, name: &CStr) -> Option<i64> {
         let mut value = 0i64;
         let code = unsafe {
             mpv_get_property(
@@ -308,8 +306,7 @@ impl Mpv {
         (code >= 0).then_some(value)
     }
 
-    pub(crate) fn get_property_flag(&self, name: &str) -> Option<bool> {
-        let name = c_string(name).ok()?;
+    pub(crate) fn get_property_flag(&self, name: &CStr) -> Option<bool> {
         let mut value = 0 as c_int;
         let code = unsafe {
             mpv_get_property(
@@ -322,8 +319,7 @@ impl Mpv {
         (code >= 0).then_some(value != 0)
     }
 
-    pub(crate) fn get_property_string(&self, name: &str) -> Option<String> {
-        let name = c_string(name).ok()?;
+    pub(crate) fn get_property_string(&self, name: &CStr) -> Option<String> {
         let mut value: *mut c_char = null_mut();
         let code = unsafe {
             mpv_get_property(
@@ -345,7 +341,7 @@ impl Mpv {
     }
 
     pub(crate) fn buffered_ranges(&self) -> Vec<BufferedRange> {
-        let Some(mut node) = self.property_node("demuxer-cache-state") else {
+        let Some(mut node) = self.property_node(c"demuxer-cache-state") else {
             return Vec::new();
         };
         let ranges = seekable_ranges(&node);
@@ -354,7 +350,7 @@ impl Mpv {
     }
 
     pub(crate) fn cache_state(&self) -> Option<CacheState> {
-        let mut node = self.property_node("demuxer-cache-state")?;
+        let mut node = self.property_node(c"demuxer-cache-state")?;
         let state = CacheState {
             duration: map_f64(&node, b"cache-duration").unwrap_or_default(),
             raw_input_rate: map_f64(&node, b"raw-input-rate").unwrap_or_default(),
@@ -371,8 +367,7 @@ impl Mpv {
         Some(state)
     }
 
-    fn property_node(&self, name: &str) -> Option<MpvNode> {
-        let name = c_string(name).ok()?;
+    fn property_node(&self, name: &CStr) -> Option<MpvNode> {
         let mut node = MpvNode {
             value: MpvNodeValue { int64: 0 },
             format: 0,
@@ -389,8 +384,8 @@ impl Mpv {
     }
 
     pub(crate) fn video_size(&self) -> Option<VideoSize> {
-        let width = self.get_property_i64("video-params/w")?;
-        let height = self.get_property_i64("video-params/h")?;
+        let width = self.get_property_i64(c"video-params/w")?;
+        let height = self.get_property_i64(c"video-params/h")?;
         (width > 0 && height > 0).then_some(VideoSize::new(width as u32, height as u32))
     }
 

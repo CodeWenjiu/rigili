@@ -129,17 +129,23 @@ impl RenderWake {
         self.condvar.notify_one();
     }
 
-    pub(crate) fn wait(&self, timeout: Duration) {
+    pub(crate) fn wait(&self, timeout: Option<Duration>) {
         let mut signaled = self
             .signaled
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !*signaled {
-            let (guard, _) = self
-                .condvar
-                .wait_timeout(signaled, timeout)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            signaled = guard;
+            signaled = match timeout {
+                Some(timeout) => self
+                    .condvar
+                    .wait_timeout(signaled, timeout)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .0,
+                None => self
+                    .condvar
+                    .wait(signaled)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            };
         }
         *signaled = false;
     }
@@ -310,7 +316,7 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         };
         let fps = mpv
-            .get_property_double("container-fps")
+            .get_property_double(c"container-fps")
             .expect("container-fps");
 
         let mut buffer = vec![0u8; size.width as usize * size.height as usize * 4];

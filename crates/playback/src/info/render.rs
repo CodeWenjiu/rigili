@@ -18,18 +18,11 @@ impl Render for InfoPanel {
         let theme = cx.theme();
         let background = theme.background;
         let foreground = theme.foreground;
-        let details = self.details.clone();
-
-        let content = if self.tab == InfoTab::Playlist {
-            self.render_playlist_tab(window, cx)
-        } else {
-            match details.as_ref() {
-                Some(details) if self.tab == InfoTab::Info => {
-                    self.render_info_tab(details, window, cx)
-                }
-                Some(_) => self.render_comments_tab(window, cx),
-                None => self.render_placeholder(cx),
-            }
+        let content = match self.tab {
+            InfoTab::Playlist => self.render_playlist_tab(window, cx),
+            _ if self.details.is_none() => self.render_placeholder(cx),
+            InfoTab::Info => self.render_info_tab(window, cx),
+            InfoTab::Comments => self.render_comments_tab(window, cx),
         };
 
         v_flex()

@@ -13,9 +13,7 @@ rigili_macro::mod_prv!(
     triple
 );
 
-use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
-use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::base::{TextSelection, TextSelectionHandle};
@@ -162,12 +160,11 @@ pub(super) struct InfoPanel {
     details: Option<Arc<VideoDetails>>,
     selected_cid: Option<u64>,
     busy: bool,
-    scroll: ScrollHandle,
+    info_list: ListState,
     related: Vec<RecommendVideo>,
     related_selection: Option<usize>,
     intro_selected: bool,
     related_focus: FocusNav,
-    related_layout: Rc<RefCell<RelatedLayout>>,
     related_more: bool,
     related_more_loading: bool,
     related_more_error: Option<String>,
@@ -295,13 +292,6 @@ impl InfoSelections {
     }
 }
 
-#[derive(Default)]
-struct RelatedLayout {
-    bounds: Vec<Bounds<Pixels>>,
-    offset: Pixels,
-    pending: Option<usize>,
-}
-
 impl EventEmitter<InfoEvent> for InfoPanel {}
 
 impl InfoPanel {
@@ -311,12 +301,11 @@ impl InfoPanel {
             details: None,
             selected_cid: None,
             busy: false,
-            scroll: ScrollHandle::default(),
+            info_list: ListState::new(0, ListAlignment::Top, px(240.)),
             related: Vec::new(),
             related_selection: None,
             intro_selected: false,
             related_focus: FocusNav::new(cx),
-            related_layout: Rc::new(RefCell::new(RelatedLayout::default())),
             related_more: false,
             related_more_loading: false,
             related_more_error: None,
@@ -422,7 +411,7 @@ impl InfoPanel {
         self.related_page = 1;
         self.related_generation = self.related_generation.wrapping_add(1);
         self.related_seen.clear();
-        self.reset_related_layout();
+        self.info_list.reset(0);
         self.description_expanded = false;
         self.reset_tags();
         self.follow = FlagState::default();
@@ -437,7 +426,6 @@ impl InfoPanel {
         self.refresh_error = None;
         self.reset_comments();
         self.watch_later = FlagState::default();
-        self.scroll.set_offset(point(px(0.), px(0.)));
         if self.tab == InfoTab::Comments {
             self.load_comments(cx);
         }
@@ -530,7 +518,7 @@ impl InfoPanel {
                 .as_ref()
                 .is_some_and(|details| details.aid != 0 && !details.bvid.is_empty());
         self.related_selection = clamp_selection(self.related_selection, self.related.len());
-        self.reset_related_layout();
+        self.info_list.remeasure();
         cx.notify();
     }
 
@@ -694,42 +682,12 @@ impl InfoPanel {
         });
     }
 
-    fn reset_related_layout(&mut self) {
-        let mut layout = self.related_layout.borrow_mut();
-        layout.bounds.clear();
-        layout.pending = None;
+    fn reveal_intro(&self) {
+        self.info_list.scroll_to(ListOffset::default());
     }
 
-    fn reveal_intro(&mut self) {
-        let current = self.scroll.offset();
-        if current.y != px(0.) {
-            self.scroll.set_offset(point(current.x, px(0.)));
-        }
-    }
-
-    fn reveal_related(&mut self, index: usize) {
-        let mut layout = self.related_layout.borrow_mut();
-        let Some(row) = layout.bounds.get(index).copied() else {
-            layout.pending = Some(index);
-            return;
-        };
-        let offset = layout.offset;
-        drop(layout);
-
-        // The bounds were captured under the offset they were painted with, so
-        // shift them by however far the panel has scrolled since.
-        let current = self.scroll.offset();
-        let shift = current.y - offset;
-        let row = Bounds::new(row.origin + point(px(0.), shift), row.size);
-        let y = scroll_y_to_show(
-            self.scroll.bounds(),
-            row,
-            current.y,
-            self.scroll.max_offset().y,
-        );
-        if y != current.y {
-            self.scroll.set_offset(point(current.x, y));
-        }
+    fn reveal_related(&self, index: usize) {
+        rigili_core::scroll::reveal_list_item(&self.info_list, index + 1, Edges::default());
     }
 
     pub(super) fn clear_spanning_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -805,35 +763,16 @@ fn append_unique_related(
     related.len() - previous
 }
 
-fn scroll_y_to_show(
-    viewport: Bounds<Pixels>,
-    row: Bounds<Pixels>,
-    current: Pixels,
-    max: Pixels,
-) -> Pixels {
-    // Prepaint bounds already carry the scroll offset, so move the current
-    // offset by the visible delta instead of recomputing from layout space.
-    let y = if row.top() < viewport.top() {
-        current + viewport.top() - row.top()
-    } else if row.bottom() > viewport.bottom() {
-        current + viewport.bottom() - row.bottom()
-    } else {
-        current
-    };
-    y.clamp(-max, px(0.))
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
     use std::sync::Arc;
 
-    use gpui_kit::{
-        AppContext, Bounds, TestAppContext, WindowBounds, WindowOptions, point, px, size,
-    };
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{AppContext, Bounds, ScrollDelta, TestAppContext, WindowBounds, WindowOptions, point, px, size};
     use rigili_bilibili::{Owner, RecommendVideo, Stat, VideoInfo, VideoPage, VideoRights};
 
-    use super::{InfoPanel, InfoSelections, VideoDetails, append_unique_related, scroll_y_to_show};
+    use super::{InfoPanel, InfoSelections, VideoDetails, append_unique_related};
 
     #[test]
     fn related_pages_skip_duplicates_and_the_current_video() {
@@ -933,43 +872,7 @@ mod tests {
         });
     }
 
-    #[test]
-    fn scrolls_only_far_enough_to_reveal_a_related_row() {
-        let viewport = Bounds::new(point(px(0.), px(100.)), size(px(400.), px(800.)));
-
-        let below = Bounds::new(point(px(0.), px(2000.)), size(px(400.), px(100.)));
-        assert_eq!(
-            scroll_y_to_show(viewport, below, px(0.), px(2000.)),
-            px(-1200.)
-        );
-
-        let clipped = Bounds::new(point(px(0.), px(850.)), size(px(400.), px(100.)));
-        assert_eq!(
-            scroll_y_to_show(viewport, clipped, px(-1150.), px(2000.)),
-            px(-1200.)
-        );
-
-        let visible = Bounds::new(point(px(0.), px(800.)), size(px(400.), px(100.)));
-        assert_eq!(
-            scroll_y_to_show(viewport, visible, px(-1200.), px(2000.)),
-            px(-1200.)
-        );
-
-        let inside = Bounds::new(point(px(0.), px(200.)), size(px(400.), px(100.)));
-        assert_eq!(
-            scroll_y_to_show(viewport, inside, px(0.), px(2000.)),
-            px(0.)
-        );
-
-        let above = Bounds::new(point(px(0.), px(-500.)), size(px(400.), px(100.)));
-        assert_eq!(
-            scroll_y_to_show(viewport, above, px(-500.), px(2000.)),
-            px(0.)
-        );
-    }
-
-    #[gpui_kit::test]
-    fn keeps_the_selected_related_row_visible(cx: &mut TestAppContext) {
+    fn related_panel(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<InfoPanel>) {
         cx.update(gpui_kit::init);
         cx.update(rigili_core::image_cache::init);
         let info = VideoInfo {
@@ -1007,11 +910,15 @@ mod tests {
                     cx.new(|cx| {
                         let mut panel = InfoPanel::new(selections, cx);
                         panel.details = Some(Arc::new(VideoDetails::new(info)));
-                        panel.related = (0..20)
+                        panel.related = (0..200)
                             .map(|index| RecommendVideo {
                                 bvid: format!("BV{index}"),
                                 cid: index + 1,
-                                title: format!("related {index}"),
+                                title: if index % 2 == 0 {
+                                    format!("related {index}")
+                                } else {
+                                    format!("较长的推荐视频标题，确保会换行以测试不同行高 {index}")
+                                },
                                 ..Default::default()
                             })
                             .collect();
@@ -1024,6 +931,12 @@ mod tests {
         });
 
         draw(cx, window);
+        (window, panel)
+    }
+
+    #[gpui_kit::test]
+    fn keeps_the_selected_related_row_visible(cx: &mut TestAppContext) {
+        let (window, panel) = related_panel(cx);
         for _ in 0..12 {
             panel.update(cx, |panel, cx| panel.step_related(1, cx));
             draw(cx, window);
@@ -1031,19 +944,99 @@ mod tests {
 
         panel.read_with(cx, |panel, _| {
             let selection = panel.related_selection.expect("related selection");
-            let layout = panel.related_layout.borrow();
-            let row = layout
-                .bounds
-                .get(selection)
-                .copied()
+            let row = panel
+                .info_list
+                .bounds_for_item(selection + 1)
                 .expect("related row bounds");
-            let viewport = panel.scroll.bounds();
+            let viewport = panel.info_list.viewport_bounds();
             assert!(row.top() >= viewport.top(), "row starts above the panel");
             assert!(
                 row.bottom() <= viewport.bottom(),
                 "row ends below the panel"
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn steps_into_appended_related_rows_and_back_to_intro(cx: &mut TestAppContext) {
+        let (window, panel) = related_panel(cx);
+        let last = panel.read_with(cx, |panel, _| panel.related.len() - 1);
+        panel.update(cx, |panel, cx| panel.step_related(last as isize, cx));
+        draw(cx, window);
+
+        panel.update(cx, |panel, cx| {
+            assert_eq!(panel.related_selection, Some(last));
+            assert!(panel.info_list.logical_scroll_top().item_ix > 0);
+            append_unique_related(
+                &mut panel.related,
+                &mut panel.related_seen,
+                vec![related_video("BVnew1"), related_video("BVnew2")],
+                "BV1",
+            );
+            cx.notify();
+        });
+        draw(cx, window);
+
+        for index in last..=last + 2 {
+            if index > last {
+                panel.update(cx, |panel, cx| panel.step_related(1, cx));
+                draw(cx, window);
+            }
+            panel.read_with(cx, |panel, _| {
+                assert_eq!(panel.related_selection, Some(index));
+                let row = panel.info_list.bounds_for_item(index + 1).expect("selected row");
+                let viewport = panel.info_list.viewport_bounds();
+                assert!(row.top() >= viewport.top() && row.bottom() <= viewport.bottom());
+            });
+        }
+
+        panel.update(cx, |panel, cx| panel.step_related(-((last + 2) as isize), cx));
+        draw(cx, window);
+        panel.update(cx, |panel, cx| {
+            assert_eq!(panel.related_selection, Some(0));
+            panel.step_related(-1, cx);
+        });
+        draw(cx, window);
+        panel.read_with(cx, |panel, _| {
+            assert!(panel.intro_selected);
+            assert_eq!(panel.related_selection, None);
+            assert_eq!(panel.info_list.logical_scroll_top().item_ix, 0);
+            let intro = panel.info_list.bounds_for_item(0).expect("intro");
+            assert_eq!(intro.top(), panel.info_list.viewport_bounds().top());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn related_rows_follow_the_viewport_and_still_open(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let (window, panel) = related_panel(cx);
+        let opened = Rc::new(Cell::new(None));
+        let sink = opened.clone();
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&panel, move |_, event: &super::InfoEvent, _| {
+                if let super::InfoEvent::PlayRelated { cid, .. } = event {
+                    sink.set(Some(*cid));
+                }
+            })
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find(("related", 0usize)).visible());
+            assert!(window.try_find(("related", 199usize)).is_none());
+            window.scroll("info-panel", ScrollDelta::Pixels(point(px(0.), px(-2400.))), cx);
+        })
+        .expect("scroll info panel");
+        draw(cx, window);
+        let top = panel.read_with(cx, |panel, _| panel.info_list.logical_scroll_top().item_ix);
+        assert!(top > 12 && top < 198, "unexpected scroll position: {top}");
+        cx.update_window(window, |_, window, cx| {
+            assert!(window.try_find(("related", 0usize)).is_none());
+            window.click_at(("related", top), point(px(24.), px(24.)), cx);
+        })
+        .expect("open the first fully visible recommendation");
+        assert_eq!(opened.get(), Some(top as u64 + 1));
     }
 
     #[gpui_kit::test]

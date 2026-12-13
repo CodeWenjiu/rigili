@@ -14,7 +14,7 @@ use crate::{
 use super::{
     handle::{Command, NativeSlot, RenderBackend},
     overlay::OsdSlot,
-    status::{PlaybackPhase, StatusSlot, VideoFrame},
+    status::{PlaybackPhase, PlayerStatus, StatusSlot, VideoFrame},
     sync::{lock, mutate_status},
 };
 use crate::native::NativeFrame;
@@ -218,9 +218,9 @@ pub(super) fn run_worker(
                         "file loaded after {:?}: size={:?} format={} hwdec={}",
                         state.load_started.map(|started| started.elapsed()),
                         mpv.video_size(),
-                        mpv.get_property_string("video-format")
+                        mpv.get_property_string(c"video-format")
                             .unwrap_or_else(|| "none".to_owned()),
-                        mpv.get_property_string("hwdec-current")
+                        mpv.get_property_string(c"hwdec-current")
                             .unwrap_or_else(|| "none".to_owned())
                     );
                     state.load_started = None;
@@ -279,17 +279,13 @@ pub(super) fn run_worker(
         }
 
         let update = render.update();
-        let info = render.next_frame_info();
-        // Once a frame exists, an OSD redraw can reuse it. Gating those on a new
-        // video frame tied the overlay to the video's frame rate.
-        let ready = ready_to_render(
-            state.has_frame || state.native_frame,
-            info.present,
-            info.redraw,
-        );
-        if !state.render_disabled
+        if !state.stopped
+            && !state.render_disabled
             && (state.needs_redraw || update & MPV_RENDER_UPDATE_FRAME != 0)
-            && ready
+            && ready_to_render(state.has_frame || state.native_frame, || {
+                let info = render.next_frame_info();
+                (info.present, info.redraw)
+            })
         {
             let render_started = Instant::now();
             if native.enabled() {
@@ -317,7 +313,7 @@ pub(super) fn run_worker(
             state.log_first_frame(&mpv, render_started.elapsed());
         }
 
-        if last_status.elapsed() >= STATUS_INTERVAL {
+        if !state.stopped && last_status.elapsed() >= STATUS_INTERVAL {
             if state
                 .audio_requested
                 .is_some_and(|started| started.elapsed() >= AUDIO_ADD_TIMEOUT)
@@ -349,6 +345,7 @@ struct State {
     pending_pause: bool,
     buffer: Vec<u8>,
     needs_redraw: bool,
+    stopped: bool,
     loading: bool,
     has_frame: bool,
     load_started: Option<Instant>,
@@ -392,6 +389,7 @@ impl State {
                 start,
                 paused,
             } => {
+                self.stopped = false;
                 let switching = start.is_some();
                 self.restore_playback_sync(mpv);
                 rigili_monitor::monitor!(
@@ -462,7 +460,7 @@ impl State {
                 }
             }
             Command::TogglePause => {
-                let paused = mpv.get_property_flag("pause").unwrap_or(false);
+                let paused = mpv.get_property_flag(c"pause").unwrap_or(false);
                 if let Err(error) = mpv.set_property_flag("pause", !paused) {
                     mutate_status(status, |status| {
                         status.error = Some(error.to_string());
@@ -473,7 +471,7 @@ impl State {
                     }
                     // The periodic snapshot can be a tick old; publish the
                     // position the pause landed on so nobody sees a stale time.
-                    let position = mpv.get_property_double("time-pos");
+                    let position = mpv.get_property_double(c"time-pos");
                     mutate_status(status, |status| {
                         status.paused = !paused;
                         if let Some(position) = position {
@@ -499,6 +497,7 @@ impl State {
                 self.needs_redraw = false;
                 lock(frame_slot).take();
                 let stopped = mpv.command(&["stop"]);
+                self.stopped = stopped.is_ok();
                 mutate_status(status, |status| {
                     status.phase = PlaybackPhase::Idle;
                     status.paused = false;
@@ -506,6 +505,8 @@ impl State {
                     status.duration = 0.0;
                     status.buffered.clear();
                     status.video_size = None;
+                    status.hwdec = None;
+                    status.audio_codec = None;
                     status.error = stopped.err().map(|error| error.to_string());
                 });
             }
@@ -671,8 +672,8 @@ impl State {
         }
         self.sync_restore_at = None;
         let delay = match (
-            mpv.get_property_double("time-pos"),
-            mpv.get_property_double("audio-pts"),
+            mpv.get_property_double(c"time-pos"),
+            mpv.get_property_double(c"audio-pts"),
         ) {
             (Some(pos), Some(audio)) if pos.is_finite() && audio.is_finite() => {
                 (pos - audio).clamp(-5.0, 5.0)
@@ -693,10 +694,8 @@ impl State {
         if delay.abs() < 0.01 {
             return;
         }
-        let seconds = (delay.abs() / DELAY_RAMP_RATE).clamp(
-            DELAY_RAMP_MIN.as_secs_f64(),
-            DELAY_RAMP_MAX.as_secs_f64(),
-        );
+        let seconds = (delay.abs() / DELAY_RAMP_RATE)
+            .clamp(DELAY_RAMP_MIN.as_secs_f64(), DELAY_RAMP_MAX.as_secs_f64());
         let now = Instant::now();
         self.delay_ramp = Some(DelayRamp {
             from: delay,
@@ -724,8 +723,8 @@ impl State {
         let tick = now.saturating_duration_since(ramp.last_tick);
         ramp.last_tick = now;
         if self.loading
-            || mpv.get_property_flag("pause").unwrap_or(false)
-            || mpv.get_property_flag("paused-for-cache").unwrap_or(false)
+            || mpv.get_property_flag(c"pause").unwrap_or(false)
+            || mpv.get_property_flag(c"paused-for-cache").unwrap_or(false)
         {
             self.delay_ramp_idle = true;
             return;
@@ -767,16 +766,18 @@ impl State {
         self.schedule_sync_restore(SPEED_SYNC_RESTORE);
     }
 
-    fn wait_interval(&self) -> Duration {
+    fn wait_interval(&self) -> Option<Duration> {
         if self.loading {
-            LOADING_WAIT
+            Some(LOADING_WAIT)
         } else if self.pending_speed.is_some()
             || self.sync_restore_at.is_some()
             || (self.delay_ramp.is_some() && !self.delay_ramp_idle)
         {
-            TIMER_WAIT
+            Some(TIMER_WAIT)
+        } else if self.stopped {
+            None
         } else {
-            IDLE_WAIT
+            Some(IDLE_WAIT)
         }
     }
 
@@ -854,7 +855,7 @@ impl State {
             "mpv",
             "first frame after {:?} (render {render_time:?}, hwdec={}, size={:?})",
             self.first_frame_at.take().map(|started| started.elapsed()),
-            mpv.get_property_string("hwdec-current")
+            mpv.get_property_string(c"hwdec-current")
                 .unwrap_or_else(|| "none".to_owned()),
             mpv.video_size()
         );
@@ -910,18 +911,19 @@ impl State {
             cache.raw_input_rate / 1024.,
             cache.underrun,
             cache.idle,
-            mpv.get_property_flag("paused-for-cache")
+            mpv.get_property_flag(c"paused-for-cache")
                 .unwrap_or_default(),
-            mpv.get_property_flag("eof-reached").unwrap_or_default(),
+            mpv.get_property_flag(c"eof-reached").unwrap_or_default(),
             self.output_size(mpv, None, true),
             self.viewport,
-            mpv.get_property_string("hwdec-current")
+            mpv.get_property_string(c"hwdec-current")
                 .unwrap_or_else(|| "none".to_owned()),
-            mpv.get_property_i64("frame-drop-count").unwrap_or_default(),
+            mpv.get_property_i64(c"frame-drop-count")
+                .unwrap_or_default(),
             audio_codec.as_deref().unwrap_or("none"),
             cache.audio_duration,
             cache.video_duration,
-            mpv.get_property_double("audio-pts"),
+            mpv.get_property_double(c"audio-pts"),
         );
     }
 
@@ -944,8 +946,9 @@ fn push_frame(
     }
 }
 
-fn ready_to_render(rendered: bool, present: bool, redraw: bool) -> bool {
-    rendered || (present && !redraw)
+fn ready_to_render(rendered: bool, frame_info: impl FnOnce() -> (bool, bool)) -> bool {
+    // OSD redraws can reuse the last frame independently of the video frame rate.
+    rendered || matches!(frame_info(), (true, false))
 }
 
 // The render target keeps the player's aspect, so mpv draws the letterbox
@@ -989,12 +992,12 @@ fn target_canvas(
 }
 
 fn update_status(mpv: &Mpv, status: &StatusSlot, loading: bool) {
-    let mut next = (**lock(status)).clone();
-    let idle = mpv.get_property_flag("idle-active").unwrap_or(false);
-    let buffering = mpv.get_property_flag("paused-for-cache").unwrap_or(false);
-    let ended = mpv.get_property_flag("eof-reached").unwrap_or(false);
+    let previous = Arc::clone(&lock(status));
+    let idle = mpv.get_property_flag(c"idle-active").unwrap_or(false);
+    let buffering = mpv.get_property_flag(c"paused-for-cache").unwrap_or(false);
+    let ended = mpv.get_property_flag(c"eof-reached").unwrap_or(false);
 
-    next.phase = if loading {
+    let phase = if loading {
         PlaybackPhase::Loading
     } else if buffering {
         PlaybackPhase::Buffering
@@ -1005,21 +1008,32 @@ fn update_status(mpv: &Mpv, status: &StatusSlot, loading: bool) {
     } else {
         PlaybackPhase::Playing
     };
-    next.paused = mpv.get_property_flag("pause").unwrap_or(next.paused);
-    next.time_pos = mpv.get_property_double("time-pos").unwrap_or(next.time_pos);
-    next.duration = mpv.get_property_double("duration").unwrap_or(next.duration);
     let cache_started = Instant::now();
-    next.buffered = mpv.buffered_ranges();
+    let buffered = mpv.buffered_ranges();
     let cache_took = cache_started.elapsed();
     if cache_took > Duration::from_millis(50) {
         rigili_monitor::monitor!("mpv", "cache state read blocked for {cache_took:?}");
     }
-    next.volume = mpv.get_property_double("volume").unwrap_or(next.volume);
-    next.muted = mpv.get_property_flag("mute").unwrap_or(next.muted);
-    next.speed = mpv.get_property_double("speed").unwrap_or(next.speed);
-    next.hwdec = mpv.get_property_string("hwdec-current");
-    next.audio_codec = mpv.get_property_string("audio-codec-name");
-    next.video_size = mpv.video_size();
+    let next = PlayerStatus {
+        phase,
+        paused: mpv.get_property_flag(c"pause").unwrap_or(previous.paused),
+        time_pos: mpv
+            .get_property_double(c"time-pos")
+            .unwrap_or(previous.time_pos),
+        duration: mpv
+            .get_property_double(c"duration")
+            .unwrap_or(previous.duration),
+        buffered,
+        volume: mpv
+            .get_property_double(c"volume")
+            .unwrap_or(previous.volume),
+        muted: mpv.get_property_flag(c"mute").unwrap_or(previous.muted),
+        speed: mpv.get_property_double(c"speed").unwrap_or(previous.speed),
+        hwdec: mpv.get_property_string(c"hwdec-current"),
+        audio_codec: mpv.get_property_string(c"audio-codec-name"),
+        video_size: mpv.video_size(),
+        error: previous.error.clone(),
+    };
 
     let mut current = lock(status);
     if **current != next {
@@ -1032,12 +1046,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_stopped_players_without_deadlines_park() {
+        let mut state = State::default();
+        assert_eq!(state.wait_interval(), Some(IDLE_WAIT));
+        state.stopped = true;
+        assert_eq!(state.wait_interval(), None);
+        state.pending_speed = Some((1.5, Instant::now()));
+        assert_eq!(state.wait_interval(), Some(TIMER_WAIT));
+        state.loading = true;
+        assert_eq!(state.wait_interval(), Some(LOADING_WAIT));
+    }
+
+    #[test]
     fn osd_redraws_reuse_the_frame_after_the_first_one() {
-        assert!(!ready_to_render(false, false, false));
-        assert!(!ready_to_render(false, true, true));
-        assert!(ready_to_render(false, true, false));
-        assert!(ready_to_render(true, false, false));
-        assert!(ready_to_render(true, true, true));
+        assert!(!ready_to_render(false, || (false, false)));
+        assert!(!ready_to_render(false, || (true, true)));
+        assert!(ready_to_render(false, || (true, false)));
+        assert!(ready_to_render(true, || unreachable!()));
     }
 
     #[test]

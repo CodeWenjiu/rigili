@@ -96,11 +96,11 @@ struct Tab {
     subtitle_loading: Option<usize>,
     subtitle_task: Option<Task<()>>,
     streams: Option<CachedStreams>,
-    /// Paused player kept alive while this tab is in the background, so
-    /// switching back does not reopen the stream.
+    /// Background audio is exempt from the paused players' TTL and size limit.
     player: Option<Player>,
     last_used: Instant,
     warm_since: Option<Instant>,
+    background_idle_since: Option<Instant>,
 }
 
 struct CachedStreams {
@@ -109,6 +109,18 @@ struct CachedStreams {
 }
 
 impl Tab {
+    fn take_player(&mut self) -> Option<Player> {
+        self.warm_since = None;
+        self.background_idle_since = None;
+        self.player.take()
+    }
+
+    fn leave_background(&mut self, status: &PlayerStatus) {
+        self.background_playing = false;
+        self.resume = stash_resume(status.phase, status.time_pos, self.resume);
+        self.paused = status.paused;
+    }
+
     fn is_warm(&self) -> bool {
         self.warm_since
             .is_some_and(|since| since.elapsed() < WARM_TTL)
@@ -242,6 +254,7 @@ impl PlayerWindow {
             player: None,
             last_used: Instant::now(),
             warm_since: None,
+            background_idle_since: None,
         }
     }
 
@@ -352,7 +365,7 @@ impl PlayerWindow {
         self.tabs.insert(index, tab);
         self.active = index;
         self.start_active(request, cx);
-        self.evict_warm();
+        self.evict_warm(cx);
         cx.notify();
     }
 
@@ -422,8 +435,7 @@ impl PlayerWindow {
         let warm = background || self.tabs[index].is_warm();
         let (volume, muted) = (self.tabs[index].volume, self.tabs[index].muted);
         let incoming = self.tabs[index]
-            .player
-            .take()
+            .take_player()
             .unwrap_or_else(Self::new_player);
         let outgoing = self
             .player
@@ -433,7 +445,6 @@ impl PlayerWindow {
         }
         self.active = index;
         self.tabs[index].last_used = Instant::now();
-        self.tabs[index].warm_since = None;
         if background {
             self.resume_warm(true, cx);
         } else if warm {
@@ -441,7 +452,7 @@ impl PlayerWindow {
         } else {
             self.restore_active(cx);
         }
-        self.evict_warm();
+        self.evict_warm(cx);
         cx.notify();
     }
 
@@ -457,15 +468,16 @@ impl PlayerWindow {
 
     fn resume_warm(&mut self, background: bool, cx: &mut Context<Self>) {
         let status = self.player.read(cx).status();
+        let reload = status.error.is_some()
+            || matches!(status.phase, PlaybackPhase::Idle | PlaybackPhase::Ended);
         if background {
-            let tab = self.tab_mut();
-            tab.background_playing = false;
-            tab.resume = Some(status.time_pos);
-            tab.paused = status.paused;
+            self.tab_mut().leave_background(status);
+            self.player.update(cx, |player, _| {
+                player.set_video_enabled(true);
+                player.set_rendering(true);
+            });
         }
-        if status.error.is_some()
-            || matches!(status.phase, PlaybackPhase::Idle | PlaybackPhase::Ended)
-        {
+        if reload {
             self.restore_active(cx);
             return;
         }
@@ -509,10 +521,6 @@ impl PlayerWindow {
             player.clear_danmaku_source(cx);
             player.clear_danmaku(cx);
             player.set_paused(paused, cx);
-            if background {
-                player.set_video_enabled(true);
-                player.set_rendering(true);
-            }
         });
         self.restore_subtitles(cx);
         self.load_media_for(tab_id, generation, bvid, cid, cx);
@@ -526,8 +534,10 @@ impl PlayerWindow {
                     .timer(WARM_REAP_INTERVAL)
                     .await;
                 if this
-                    .update(async_cx, |this, _| {
-                        this.evict_expired_warm();
+                    .update(async_cx, |this, cx| {
+                        if this.evict_warm(cx) {
+                            cx.notify();
+                        }
                     })
                     .is_err()
                 {
@@ -538,30 +548,40 @@ impl PlayerWindow {
         .detach();
     }
 
-    fn evict_expired_warm(&mut self) -> bool {
-        let active = self.active;
-        let mut evicted = false;
+    fn evict_warm(&mut self, cx: &mut Context<Self>) -> bool {
+        let now = Instant::now();
+        let mut retired = Vec::new();
+        let mut audio_changed = false;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
-            if index == active || tab.background_playing || !tab.warm_expired() {
+            if index == self.active || tab.loading {
                 continue;
             }
-            rigili_monitor::monitor!("player", "tab {}: warm player expired", tab.id);
-            tab.player = None;
-            tab.warm_since = None;
-            evicted = true;
+            if tab.background_playing {
+                let Some(player) = &tab.player else {
+                    continue;
+                };
+                let status = player.status();
+                if !background_finished(&status, &mut tab.background_idle_since, now) {
+                    continue;
+                }
+                tab.leave_background(&status);
+                audio_changed = true;
+            } else if !tab.warm_expired() {
+                continue;
+            }
+            rigili_monitor::monitor!("player", "tab {}: retired warm player", tab.id);
+            retired.extend(tab.take_player());
         }
-        evicted
-    }
-
-    fn evict_warm(&mut self) {
-        self.evict_expired_warm();
         while self.tabs.iter().filter(|tab| tab.player.is_some()).count() > MAX_WARM_TABS {
             let Some(index) = self
                 .tabs
                 .iter()
                 .enumerate()
                 .filter(|(index, tab)| {
-                    *index != self.active && tab.player.is_some() && !tab.background_playing
+                    *index != self.active
+                        && tab.player.is_some()
+                        && !tab.loading
+                        && !tab.background_playing
                 })
                 .min_by_key(|(_, tab)| tab.last_used)
                 .map(|(index, _)| index)
@@ -569,9 +589,13 @@ impl PlayerWindow {
                 break;
             };
             rigili_monitor::monitor!("player", "tab {}: evicted warm player", self.tabs[index].id);
-            self.tabs[index].player = None;
-            self.tabs[index].warm_since = None;
+            retired.extend(self.tabs[index].take_player());
         }
+        if !retired.is_empty() {
+            // Dropping the last Player handle joins its worker thread.
+            cx.background_spawn(async move { drop(retired) }).detach();
+        }
+        audio_changed
     }
 
     fn new_player() -> Player {
@@ -1698,6 +1722,19 @@ pub fn open(
     })
 }
 
+fn background_finished(
+    status: &PlayerStatus,
+    idle_since: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    // Idle can be transient during a stream change. Tab switches also run the reaper.
+    if status.phase == PlaybackPhase::Idle {
+        return now.duration_since(*idle_since.get_or_insert(now)) >= WARM_REAP_INTERVAL;
+    }
+    *idle_since = None;
+    status.phase == PlaybackPhase::Ended
+}
+
 fn keeps_background_audio(is_live: bool, status: &PlayerStatus) -> bool {
     !is_live
         && !status.paused
@@ -1709,11 +1746,14 @@ fn keeps_background_audio(is_live: bool, status: &PlayerStatus) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use rigili_player::{PlaybackPhase, PlayerStatus};
 
     use super::{
-        Advance, InfoTab, PlaybackSource, apply_preferred_quality, can_focus_panel, choose_advance,
-        display_title, keeps_background_audio, panel_visibility, same_source, stash_resume,
+        Advance, InfoTab, PlaybackSource, WARM_REAP_INTERVAL, apply_preferred_quality,
+        background_finished, can_focus_panel, choose_advance, display_title,
+        keeps_background_audio, panel_visibility, same_source, stash_resume,
     };
     use crate::request::{Streams, VideoQuality};
 
@@ -1820,6 +1860,59 @@ mod tests {
             InfoTab::Comments,
             InfoTab::Comments
         ));
+    }
+
+    #[test]
+    fn background_audio_at_eof_is_reaped_and_restarts_at_zero() {
+        let status = PlayerStatus {
+            phase: PlaybackPhase::Ended,
+            time_pos: 120.,
+            paused: true,
+            ..PlayerStatus::default()
+        };
+        assert!(background_finished(&status, &mut None, Instant::now()));
+        assert_eq!(
+            stash_resume(status.phase, status.time_pos, Some(42.)),
+            Some(0.)
+        );
+    }
+
+    #[test]
+    fn background_audio_must_stay_idle_for_a_full_reaper_interval() {
+        let now = Instant::now();
+        let halfway = now + WARM_REAP_INTERVAL / 2;
+        let next = now + WARM_REAP_INTERVAL;
+        let idle = PlayerStatus::default();
+        let mut since = None;
+        assert!(!background_finished(&idle, &mut since, now));
+        assert!(!background_finished(&idle, &mut since, halfway));
+        assert!(background_finished(&idle, &mut since, next));
+        assert_eq!(
+            stash_resume(idle.phase, idle.time_pos, Some(42.)),
+            Some(42.)
+        );
+    }
+
+    #[test]
+    fn background_audio_survives_stream_changes_and_nonfatal_errors() {
+        let now = Instant::now();
+        let next = now + WARM_REAP_INTERVAL;
+        for (phase, paused) in [
+            (PlaybackPhase::Playing, false),
+            (PlaybackPhase::Playing, true),
+            (PlaybackPhase::Buffering, false),
+            (PlaybackPhase::Loading, false),
+        ] {
+            let status = PlayerStatus {
+                phase,
+                paused,
+                error: Some("command failed".into()),
+                ..PlayerStatus::default()
+            };
+            let mut since = Some(now);
+            assert!(!background_finished(&status, &mut since, next));
+            assert_eq!(since, None);
+        }
     }
 
     #[test]

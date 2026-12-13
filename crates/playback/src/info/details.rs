@@ -13,7 +13,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rigili_bilibili::{RecommendVideo, VideoPage, avatar, thumbnail};
 use rigili_core::client;
-use rigili_core::video::{VideoCard, video_meta, video_title};
+use rigili_core::video::{video_meta, video_title};
 use rigili_core::{format_count, format_duration};
 
 use super::coin::CoinDialog;
@@ -170,11 +170,7 @@ impl InfoPanel {
         }));
     }
 
-    pub(crate) fn finish_like_hold(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    pub(crate) fn finish_like_hold(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.like_press.is_none() {
             return false;
         }
@@ -325,8 +321,8 @@ impl InfoPanel {
         if !self.related_more || self.related_more_loading || self.related_more_error.is_some() {
             return;
         }
-        let max = self.scroll.max_offset().y;
-        let offset = self.scroll.offset().y;
+        let max = self.info_list.max_offset_for_scrollbar().y;
+        let offset = self.info_list.scroll_px_offset_for_scrollbar().y;
         if offset >= px(0.) || max <= px(0.) || offset + max > rem * 10. {
             return;
         }
@@ -361,9 +357,7 @@ impl InfoPanel {
             return;
         };
         let panel = cx.entity();
-        let content = cx.new(|cx| {
-            FavoriteDialog::new(window, cx, details.aid, panel)
-        });
+        let content = cx.new(|cx| FavoriteDialog::new(window, cx, details.aid, panel));
         dialog::open(window, cx, "选择收藏夹", content);
     }
 
@@ -377,13 +371,160 @@ impl InfoPanel {
         )));
     }
 
+    fn sync_info_list(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.related.len() + 2;
+        let previous = self.info_list.item_count();
+        if count == previous {
+            return;
+        }
+        let keep = previous.min(count).saturating_sub(1);
+        self.info_list.splice(keep..previous, count - keep);
+        if self.related.is_empty() {
+            return;
+        }
+        let list = self.info_list.clone();
+        let estimate = RELATED_THUMB_HEIGHT + rems(0.75).to_pixels(window.rem_size());
+        // GPUI discards size hints when it first learns the viewport width.
+        if list.viewport_bounds().size.width == px(0.) {
+            let weak = cx.entity().downgrade();
+            window.defer(cx, move |_, cx| {
+                list.with_uniform_item_height(estimate);
+                let _ = weak.update(cx, |_, cx| cx.notify());
+            });
+        } else {
+            list.with_uniform_item_height(estimate);
+        }
+    }
 
     pub(super) fn render_info_tab(
         &self,
-        details: &VideoDetails,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.sync_info_list(window, cx);
+        self.schedule_related_more(window, cx);
+        let related_active = self.related_focus.focused(window);
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .track_focus(self.related_focus.handle())
+            .when(related_active, |this| {
+                this.key_context(crate::shortcuts::RELATED)
+            })
+            .child(
+                list(self.info_list.clone(), cx.processor(Self::render_info_row))
+                    .px_4()
+                    .size_full(),
+            )
+            .child(Scrollbar::vertical(&self.info_list))
+            .into_any_element()
+    }
+
+    fn render_info_row(
+        &mut self,
+        row: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if row == 0 {
+            return self.render_intro(window, cx);
+        }
+        let index = row - 1;
+        let Some(video) = self.related.get(index) else {
+            return self.render_related_footer(cx);
+        };
+        let bvid = video.bvid.clone();
+        let cid = video.cid;
+        let title = video.title.clone();
+        let owner_mid = video.owner.mid;
+        let owner_name = video.owner.name.clone();
+        let queued = self.playlist_position(&PlaybackSource::Video {
+            bvid: video.bvid.clone(),
+            cid: Some(video.cid),
+            episode: None,
+        });
+        let play_weak = cx.entity().downgrade();
+        let space_weak = play_weak.clone();
+        div()
+            .image_cache(rigili_core::image_cache::related(cx))
+            .when(index + 1 < self.related.len(), |row| row.pb_1())
+            .child(related_row(
+                index,
+                video,
+                RelatedRowView {
+                    selected: self.related_selection == Some(index),
+                    active: self.related_focus.focused(window),
+                    queued,
+                },
+                cx,
+                move |event, _, cx| {
+                    let _ = play_weak.update(cx, |_, cx| {
+                        cx.emit(InfoEvent::PlayRelated {
+                            bvid: bvid.clone(),
+                            cid,
+                            title: title.clone(),
+                            new_tab: rigili_core::opens_new_tab(event),
+                        });
+                    });
+                },
+                move |_, _, cx| {
+                    let _ = space_weak.update(cx, |_, cx| {
+                        cx.emit(InfoEvent::OpenSpace {
+                            mid: owner_mid,
+                            name: owner_name.clone(),
+                        });
+                    });
+                },
+            ))
+            .into_any_element()
+    }
+
+    fn render_related_footer(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let danger = cx.theme().danger;
+        v_flex()
+            .pb_6()
+            .when(
+                self.related_more_loading || self.related_more_error.is_some(),
+                |footer| footer.pt_1(),
+            )
+            .when(self.related_more_loading, |this| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .justify_center()
+                        .gap_2()
+                        .py_2()
+                        .child(Spinner::new().small())
+                        .child(div().text_xs().text_color(muted).child("正在加载推荐…")),
+                )
+            })
+            .when_some(self.related_more_error.clone(), |this, error| {
+                this.child(
+                    v_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .py_2()
+                        .child(div().text_xs().text_color(danger).child(error))
+                        .child(
+                            Button::new("related-more-retry")
+                                .small()
+                                .label("重试")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.load_more_related(cx);
+                                })),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_intro(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(details) = self.details.as_deref() else {
+            return div().into_any_element();
+        };
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let border = theme.border;
@@ -406,7 +547,6 @@ impl InfoPanel {
         } else {
             "长按点赞 2 秒，一键三连"
         };
-        self.schedule_related_more(window, cx);
 
         let owner_meta: SharedString = match (self.followers, self.owner_likes) {
             (Some(followers), Some(likes)) => {
@@ -445,32 +585,33 @@ impl InfoPanel {
 
         let has_description = !details.description.is_empty();
         let expanded = self.description_expanded;
-        let expanded_bvid = expanded.then(|| {
-            h_flex()
-                .items_center()
-                .gap_2()
-                .text_xs()
-                .text_color(muted)
-                .child(
-                    div()
-                        .cursor(CursorStyle::IBeam)
-                        .child(SelectableText::with_handle(
-                            ("info-bvid", aid),
-                            self.selections.bvid.clone(),
-                            details.bvid.clone(),
-                        )),
-                )
-                .when(details.no_reprint, |this| {
-                    this.child(Icon::new(IconName::Ban).size(px(12.)).text_color(danger))
-                        .child(div().cursor(CursorStyle::IBeam).child(
-                            SelectableText::with_handle(
-                                ("info-no-reprint", aid),
-                                self.selections.no_reprint.clone(),
-                                "未经作者授权，禁止转载",
-                            ),
-                        ))
-                })
-        });
+        let expanded_bvid =
+            expanded.then(|| {
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(
+                        div()
+                            .cursor(CursorStyle::IBeam)
+                            .child(SelectableText::with_handle(
+                                ("info-bvid", aid),
+                                self.selections.bvid.clone(),
+                                details.bvid.clone(),
+                            )),
+                    )
+                    .when(details.no_reprint, |this| {
+                        this.child(Icon::new(IconName::Ban).size(px(12.)).text_color(danger))
+                            .child(div().cursor(CursorStyle::IBeam).child(
+                                SelectableText::with_handle(
+                                    ("info-no-reprint", aid),
+                                    self.selections.no_reprint.clone(),
+                                    "未经作者授权，禁止转载",
+                                ),
+                            ))
+                    })
+            });
         let expanded_description = (expanded && has_description).then(|| {
             div()
                 .text_sm()
@@ -482,378 +623,244 @@ impl InfoPanel {
                     details.description.clone(),
                 ))
         });
-        let expanded_tags = if expanded {
-            self.render_tags(cx)
-        } else {
-            None
-        };
+        let expanded_tags = if expanded { self.render_tags(cx) } else { None };
 
         let pages = (details.pages.len() > 1).then(|| self.render_pages(details, cx));
 
-        let related_selection = self.related_selection;
         let related_active = self.related_focus.focused(window);
-        let related = (!self.related.is_empty()).then(|| {
-            let layout = self.related_layout.clone();
-            let scroll = self.scroll.clone();
-            v_flex()
-                .image_cache(rigili_core::image_cache::related(cx))
-                .gap_1()
-                .on_children_prepainted(move |bounds, window, _| {
-                    let mut layout = layout.borrow_mut();
-                    layout.bounds = bounds;
-                    layout.offset = scroll.offset().y;
-                    if let Some(index) = layout.pending.take()
-                        && let Some(row) = layout.bounds.get(index).copied()
-                        && reveal_related_row(&scroll, row)
-                    {
-                        window.request_animation_frame();
-                    }
-                })
-                .children(self.related.iter().enumerate().map(|(index, video)| {
-                    let bvid = video.bvid.clone();
-                    let cid = video.cid;
-                    let title = video.title.clone();
-                    let owner_mid = video.owner.mid;
-                    let owner_name = video.owner.name.clone();
-                    let queued = self.playlist_position(&PlaybackSource::Video {
-                        bvid: video.bvid.clone(),
-                        cid: Some(video.cid),
-                        episode: None,
-                    });
-                    let play_weak = weak.clone();
-                    let space_weak = weak.clone();
-                    related_row(
-                        index,
-                        video,
-                        RelatedRowView {
-                            selected: related_selection == Some(index),
-                            active: related_active,
-                            queued,
-                        },
-                        cx,
-                        move |event, _, cx| {
-                            let _ = play_weak.update(cx, |_, cx| {
-                                cx.emit(InfoEvent::PlayRelated {
-                                    bvid: bvid.clone(),
-                                    cid,
-                                    title: title.clone(),
-                                    new_tab: rigili_core::opens_new_tab(event),
-                                });
-                            });
-                        },
-                        move |_, _, cx| {
-                            let _ = space_weak.update(cx, |_, cx| {
-                                cx.emit(InfoEvent::OpenSpace {
-                                    mid: owner_mid,
-                                    name: owner_name.clone(),
-                                });
-                            });
-                        },
+        div()
+            .pt_4()
+            .child(
+                v_flex()
+                    .relative()
+                    .gap_4()
+                    .when(intro_selected, |this| {
+                        let color = if related_active {
+                            primary
+                        } else {
+                            primary.opacity(0.4)
+                        };
+                        this.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded(radius)
+                                .border_2()
+                                .border_color(color),
+                        )
+                    })
+                    .child(
+                        div().child(
+                            rigili_core::user::UserRow::new(
+                                avatar(&details.avatar, 96),
+                                details.owner.clone(),
+                            )
+                            .key(aid)
+                            .open(Some(std::rc::Rc::new({
+                                let weak = weak.clone();
+                                let name = details.owner.to_string();
+                                move |_: &mut Window, cx: &mut App| {
+                                    let _ = weak.update(cx, |_, cx| {
+                                        cx.emit(InfoEvent::OpenSpace {
+                                            mid: owner_mid,
+                                            name: name.clone(),
+                                        });
+                                    });
+                                }
+                            })))
+                            .meta(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .truncate()
+                                    .child(owner_meta),
+                            )
+                            .trailing(follow_button)
+                            .render(cx),
+                        ),
                     )
-                }))
-                .when(self.related_more_loading, |this| {
-                    this.child(
+                    .child(
+                        h_flex().items_start().gap_2().child(
+                            div()
+                                .id(("info-title-wrap", aid))
+                                .test_support()
+                                .flex_1()
+                                .min_w_0()
+                                .text_base()
+                                .font_weight(FontWeight::MEDIUM)
+                                .cursor(CursorStyle::IBeam)
+                                .child({
+                                    let title = if expanded {
+                                        details.title.clone()
+                                    } else {
+                                        folded_title(&details.title, window, cx)
+                                    };
+                                    SelectableText::with_handle(
+                                        ("info-title", aid),
+                                        self.selections.title.clone(),
+                                        title,
+                                    )
+                                }),
+                        ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_4()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(plain_stat(IconName::Play, details.views.clone()))
+                                    .child(plain_stat(
+                                        IconName::MessageCircle,
+                                        details.danmaku.clone(),
+                                    ))
+                                    .child(plain_stat(IconName::Calendar, details.pubdate.clone()))
+                                    .child(rigili_core::expand::toggle(
+                                        "toggle-description",
+                                        self.description_expanded,
+                                        {
+                                            let weak = weak.clone();
+                                            move |_, cx| {
+                                                let _ = weak.update(cx, |this, cx| {
+                                                    this.toggle_description(cx);
+                                                });
+                                            }
+                                        },
+                                    )),
+                            )
+                            .when_some(expanded_bvid, |this, bvid| this.child(bvid)),
+                    )
+                    .when_some(expanded_description, |this, description| {
+                        this.child(description)
+                    })
+                    .when_some(expanded_tags, |this, tags| this.child(tags))
+                    .when_some(self.refresh_error.clone(), |this, error| {
+                        this.child(div().text_xs().text_color(danger).child(error))
+                    })
+                    .child(
                         h_flex()
                             .w_full()
-                            .justify_center()
-                            .gap_2()
-                            .py_2()
-                            .child(Spinner::new().small())
-                            .child(div().text_xs().text_color(muted).child("正在加载推荐…")),
-                    )
-                })
-                .when_some(self.related_more_error.clone(), |this, error| {
-                    this.child(
-                        v_flex()
-                            .w_full()
-                            .items_center()
-                            .gap_2()
-                            .py_2()
-                            .child(div().text_xs().text_color(danger).child(error))
-                            .child(
-                                Button::new("related-more-retry")
-                                    .small()
-                                    .label("重试")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.load_more_related(cx);
-                                    })),
-                            ),
-                    )
-                })
-        });
-
-        div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .track_focus(self.related_focus.handle())
-            .when(related_active, |this| this.key_context(crate::shortcuts::RELATED))
-            .child(
-                div()
-                    .id("player-info-scroll")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .on_scroll(cx.listener(|this, _, window, cx| {
-                        this.schedule_related_more(window, cx);
-                    }))
-                    .track_scroll(&self.scroll)
-                    .child(
-                        div()
-                            .p_4()
-                            .pb_6()
-                            .child(
-                                v_flex()
-                                    .relative()
-                                    .gap_4()
-                                    .when(intro_selected, |this| {
-                                        let color = if related_active {
-                                            primary
-                                        } else {
-                                            primary.opacity(0.4)
-                                        };
-                                        this.child(
-                                            div()
-                                                .absolute()
-                                                .inset_0()
-                                                .rounded(radius)
-                                                .border_2()
-                                                .border_color(color),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .child(
-                                                rigili_core::user::UserRow::new(
-                                            avatar(&details.avatar, 96),
-                                            details.owner.clone(),
-                                        )
-                                        .key(aid)
-                                        .open(Some(std::rc::Rc::new({
-                                            let weak = weak.clone();
-                                            let name = details.owner.to_string();
-                                            move |_: &mut Window, cx: &mut App| {
-                                                let _ = weak.update(cx, |_, cx| {
-                                                    cx.emit(InfoEvent::OpenSpace {
-                                                        mid: owner_mid,
-                                                        name: name.clone(),
-                                                    });
-                                                });
-                                            }
-                                        })))
-                                        .meta(
-                                            div()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .truncate()
-                                                .child(owner_meta),
-                                        )
-                                        .trailing(follow_button)
-                                        .render(cx),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_start()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .id(("info-title-wrap", aid))
-                                            .test_support()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_base()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .cursor(CursorStyle::IBeam)
-                                            .child({
-                                                let title = if expanded {
-                                                    details.title.clone()
-                                                } else {
-                                                    folded_title(&details.title, window, cx)
-                                                };
-                                                SelectableText::with_handle(
-                                                    ("info-title", aid),
-                                                    self.selections.title.clone(),
-                                                    title,
-                                                )
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                v_flex()
-                                    .gap_1()
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_4()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(plain_stat(IconName::Play, details.views.clone()))
-                                            .child(plain_stat(
-                                                IconName::MessageCircle,
-                                                details.danmaku.clone(),
-                                            ))
-                                            .child(plain_stat(
-                                                IconName::Calendar,
-                                                details.pubdate.clone(),
-                                            ))
-                                            .child(rigili_core::expand::toggle(
-                                                "toggle-description",
-                                                self.description_expanded,
-                                                {
-                                                    let weak = weak.clone();
-                                                    move |_, cx| {
-                                                        let _ = weak.update(cx, |this, cx| {
-                                                            this.toggle_description(cx);
-                                                        });
-                                                    }
-                                                },
-                                            )),
-                                    )
-                                    .when_some(expanded_bvid, |this, bvid| this.child(bvid)),
-                            )
-                            .when_some(expanded_description, |this, description| {
-                                this.child(description)
-                            })
-                            .when_some(expanded_tags, |this, tags| this.child(tags))
-                            .when_some(self.refresh_error.clone(), |this, error| {
-                                this.child(div().text_xs().text_color(danger).child(error))
-                            })
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_stretch()
-                                    .child({
-                                        let button = action_button(
-                                            ("like", aid),
-                                            IconName::ThumbsUp,
-                                            format_count(self.like.count).into(),
-                                            ActionState {
-                                                active: liked,
-                                                busy: triple_busy,
-                                                dimmed: self.like.busy,
-                                                pop: self.triple_pop,
-                                            },
-                                            cx,
-                                        )
-
-                                        .tooltip(move |window, cx| {
-                                            Tooltip::new(triple_hint).build(window, cx)
-                                        })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, window, cx| {
-                                                this.begin_like_press(window, cx)
-                                            }),
-                                        )
-                                        .on_mouse_up_out(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.cancel_like_press(cx)
-                                            }),
-                                        )
-                                        .on_click(cx.listener(
-                                            move |this, event: &ClickEvent, window, cx| match event
-                                            {
-                                                ClickEvent::Mouse(_) => {
-                                                    this.finish_like_press(aid, !liked, window, cx)
-                                                }
-                                                _ => this.toggle_like(aid, !liked, cx),
-                                            },
-                                        ));
-                                        if self
-                                            .like_press
-                                            .as_ref()
-                                            .is_some_and(LikePress::shows_ring)
-                                        {
-                                            button.child(hold_ring(
-                                                self.like_press_generation,
-                                                cx.theme().primary,
-                                                cx.theme().foreground.opacity(0.15),
-                                                cx.theme().radius,
-                                            ))
-                                        } else {
-                                            button
+                            .items_stretch()
+                            .child({
+                                let button = action_button(
+                                    ("like", aid),
+                                    IconName::ThumbsUp,
+                                    format_count(self.like.count).into(),
+                                    ActionState {
+                                        active: liked,
+                                        busy: triple_busy,
+                                        dimmed: self.like.busy,
+                                        pop: self.triple_pop,
+                                    },
+                                    cx,
+                                )
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(triple_hint).build(window, cx)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.begin_like_press(window, cx)
+                                    }),
+                                )
+                                .on_mouse_up_out(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| this.cancel_like_press(cx)),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, event: &ClickEvent, window, cx| match event {
+                                        ClickEvent::Mouse(_) => {
+                                            this.finish_like_press(aid, !liked, window, cx)
                                         }
-                                    })
-                                    .child(
-                                        action_button(
-                                            ("coin", aid),
-                                            IconName::Coins,
-                                            format_count(self.coin.count).into(),
-                                            ActionState {
-                                                active: coins_given > 0,
-                                                dimmed: coins_given >= 2,
-                                                pop: self.triple_pop,
-                                                ..Default::default()
-                                            },
-                                            cx,
-                                        )
-
-                                        .on_click({
-                                            let weak = weak.clone();
-                                            move |_, window, cx| {
-                                                let _ = weak.update(cx, |this, cx| {
-                                                    this.open_coin_dialog(window, cx);
-                                                });
-                                            }
-                                        }),
-                                    )
-                                    .child(
-                                        action_button(
-                                            ("favorite", aid),
-                                            IconName::Star,
-                                            format_count(self.favorite.count).into(),
-                                            ActionState {
-                                                active: favorited,
-                                                pop: self.triple_pop,
-                                                ..Default::default()
-                                            },
-                                            cx,
-                                        )
-
-                                        .on_click({
-                                            let weak = weak.clone();
-                                            move |_, window, cx| {
-                                                let _ = weak.update(cx, |this, cx| {
-                                                    this.open_favorite_dialog(window, cx);
-                                                });
-                                            }
-                                        }),
-                                    )
-                                    .child(action_button(
-                                        ("cache", aid),
-                                        IconName::Download,
-                                        "缓存".into(),
-                                        ActionState {
-                                            dimmed: true,
-                                            ..Default::default()
-                                        },
-                                        cx,
+                                        _ => this.toggle_like(aid, !liked, cx),
+                                    },
+                                ));
+                                if self.like_press.as_ref().is_some_and(LikePress::shows_ring) {
+                                    button.child(hold_ring(
+                                        self.like_press_generation,
+                                        cx.theme().primary,
+                                        cx.theme().foreground.opacity(0.15),
+                                        cx.theme().radius,
                                     ))
-                                    .child(
-                                        action_button(
-                                            ("share", aid),
-                                            IconName::Share2,
-                                            format_count(self.share_count).into(),
-                                            ActionState::default(),
-                                            cx,
-                                        )
-
-                                        .on_click({
-                                            let weak = weak.clone();
-                                            move |_, _, cx| {
-                                                let _ = weak.update(cx, |this, cx| this.share(cx));
-                                            }
-                                        }),
-                                    ),
+                                } else {
+                                    button
+                                }
+                            })
+                            .child(
+                                action_button(
+                                    ("coin", aid),
+                                    IconName::Coins,
+                                    format_count(self.coin.count).into(),
+                                    ActionState {
+                                        active: coins_given > 0,
+                                        dimmed: coins_given >= 2,
+                                        pop: self.triple_pop,
+                                        ..Default::default()
+                                    },
+                                    cx,
+                                )
+                                .on_click({
+                                    let weak = weak.clone();
+                                    move |_, window, cx| {
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.open_coin_dialog(window, cx);
+                                        });
+                                    }
+                                }),
                             )
+                            .child(
+                                action_button(
+                                    ("favorite", aid),
+                                    IconName::Star,
+                                    format_count(self.favorite.count).into(),
+                                    ActionState {
+                                        active: favorited,
+                                        pop: self.triple_pop,
+                                        ..Default::default()
+                                    },
+                                    cx,
+                                )
+                                .on_click({
+                                    let weak = weak.clone();
+                                    move |_, window, cx| {
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.open_favorite_dialog(window, cx);
+                                        });
+                                    }
+                                }),
                             )
-                            .child(div().h(px(1.)).w_full().bg(border))
-                            .when_some(pages, |this, pages| this.child(pages))
-                            .when_some(related, |this, related| this.child(related)),
+                            .child(action_button(
+                                ("cache", aid),
+                                IconName::Download,
+                                "缓存".into(),
+                                ActionState {
+                                    dimmed: true,
+                                    ..Default::default()
+                                },
+                                cx,
+                            ))
+                            .child(
+                                action_button(
+                                    ("share", aid),
+                                    IconName::Share2,
+                                    format_count(self.share_count).into(),
+                                    ActionState::default(),
+                                    cx,
+                                )
+                                .on_click({
+                                    let weak = weak.clone();
+                                    move |_, _, cx| {
+                                        let _ = weak.update(cx, |this, cx| this.share(cx));
+                                    }
+                                }),
+                            ),
                     ),
             )
-            .child(Scrollbar::vertical(&self.scroll))
+            .child(div().h(px(1.)).w_full().bg(border))
+            .when_some(pages, |this, pages| this.child(pages))
             .into_any_element()
     }
 }
@@ -1160,17 +1167,16 @@ fn related_row(
     let muted = theme.muted_foreground;
     let accent = theme.accent;
     let primary = theme.primary;
-    let card = VideoCard::from(video.clone());
-    let cover = thumbnail(card.cover(), 240);
-    let title = card.title().to_owned();
-    let author = card.author().to_owned();
-    let author_mid = card.author_mid();
-    let duration = card.duration().to_owned();
-    let views = card.views().to_owned();
-    let danmaku = card.danmaku().to_owned();
+    let cover = thumbnail(&video.pic, 240);
+    let title = video.title.clone();
+    let author = video.owner.name.clone();
+    let duration = format_duration(video.duration);
+    let views = format_count(video.stat.view);
+    let danmaku = format_count(video.stat.danmaku);
 
-    let author_meta = video_meta(("related-author", index as u64), author, None, true).text_color(muted);
-    let author_meta = if author_mid.is_some() {
+    let author_meta =
+        video_meta(("related-author", index as u64), author, None, true).text_color(muted);
+    let author_meta = if video.owner.mid != 0 {
         author_meta
             .cursor_pointer()
             .hover(move |this| this.text_color(primary))
@@ -1184,6 +1190,7 @@ fn related_row(
 
     h_flex()
         .id(("related", index))
+        .test_support()
         .relative()
         .w_full()
         .items_start()
@@ -1289,16 +1296,6 @@ fn related_row(
                     .border_color(color),
             )
         })
-}
-
-fn reveal_related_row(scroll: &ScrollHandle, row: Bounds<Pixels>) -> bool {
-    let offset = scroll.offset();
-    let y = super::scroll_y_to_show(scroll.bounds(), row, offset.y, scroll.max_offset().y);
-    if y == offset.y {
-        return false;
-    }
-    scroll.set_offset(point(offset.x, y));
-    true
 }
 
 pub(crate) fn short_label(page: &VideoPage) -> String {
@@ -1607,8 +1604,7 @@ mod tests {
         let info = VideoInfo {
             bvid: "BV1".into(),
             aid: 7,
-            title: "又是Claude! Levent宣布用全新的数学理论证明ABC猜想等八类重大难题!"
-                .repeat(3),
+            title: "又是Claude! Levent宣布用全新的数学理论证明ABC猜想等八类重大难题!".repeat(3),
             ..Default::default()
         };
         let (window, _) = cx

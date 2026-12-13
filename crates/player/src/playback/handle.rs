@@ -513,6 +513,24 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires RIGILI_TEST_VIDEO and a working libmpv"]
+    fn stopped_preview_wakes_for_the_next_video() {
+        let video = std::env::var("RIGILI_TEST_VIDEO").expect("RIGILI_TEST_VIDEO");
+        let player = Player::new_software(None);
+        player.set_viewport(VideoSize::new(320, 180));
+        for _ in 0..2 {
+            player.load(&video, None, None);
+            wait_until(&player, Duration::from_secs(5), |status| {
+                status.duration > 0. && player.take_frame().is_some()
+            });
+            player.stop();
+            wait_until(&player, Duration::from_secs(3), |status| status.duration == 0.);
+            thread::sleep(Duration::from_millis(400));
+            assert!(player.take_frame().is_none());
+        }
+    }
+
+    #[test]
     #[ignore = "requires RIGILI_TEST_VIDEO, RIGILI_TEST_AUDIO and a working libmpv"]
     fn background_audio_keeps_playing_and_resumes_video() {
         let video = std::env::var("RIGILI_TEST_VIDEO").expect("RIGILI_TEST_VIDEO");
