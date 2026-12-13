@@ -1209,7 +1209,11 @@ fn related_row(
                 .rounded(radius)
                 .overflow_hidden()
                 .bg(muted.opacity(0.12))
-                .child(img(cover).size_full().object_fit(ObjectFit::Cover))
+                .child(
+                    img(rigili_core::image_cache::related_cover(cover))
+                        .size_full()
+                        .object_fit(ObjectFit::Cover),
+                )
                 .child(
                     div()
                         .absolute()

@@ -10,7 +10,8 @@ use rigili_playback::resolve_preview;
 use rigili_player::{Player, VideoFrame, VideoSize};
 
 const HOVER_DELAY: Duration = Duration::from_millis(400);
-const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+const PLAYER_IDLE_RETIRE: Duration = Duration::from_secs(20);
 
 #[derive(Clone)]
 pub(crate) struct PreviewSource {
@@ -24,138 +25,12 @@ impl PreviewSource {
     }
 }
 
-pub(crate) struct PreviewSlot {
-    source: PreviewSource,
-    hovered: bool,
-    generation: u64,
-    epoch: u64,
-    task: Option<Task<()>>,
-    surface: Option<Entity<PreviewSurface>>,
-}
-
-impl PreviewSlot {
-    fn new(source: PreviewSource) -> Self {
-        Self {
-            source,
-            hovered: false,
-            generation: 0,
-            epoch: 0,
-            task: None,
-            surface: None,
-        }
-    }
-
-    pub(crate) fn set_hovered(
-        &mut self,
-        hovered: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.hovered == hovered {
-            return;
-        }
-
-        if hovered {
-            self.hovered = true;
-            self.generation += 1;
-            self.task = None;
-            self.schedule(window, cx);
-        } else {
-            self.stop(Some(window), cx);
-        }
-    }
-
-    pub(crate) fn stop(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        self.hovered = false;
-        self.generation += 1;
-        self.task = None;
-        if let Some(surface) = self.surface.take() {
-            let owner = cx.entity().entity_id();
-            surface.update(cx, |surface, cx| surface.hide(owner, window, cx));
-            cx.notify();
-        }
-    }
-
-    fn schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let generation = self.generation;
-        self.task = Some(cx.spawn_in(window, async move |slot, cx| {
-            cx.background_executor().timer(HOVER_DELAY).await;
-            let _ = slot.update_in(cx, |this, window, cx| {
-                if this.generation == generation && this.hovered {
-                    this.start(window, cx);
-                }
-            });
-        }));
-    }
-
-    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.task = None;
-        let Ok(client) = client::get(cx) else {
-            return;
-        };
-        self.epoch = cx
-            .try_global::<PreviewState>()
-            .map(|state| state.stopped)
-            .unwrap_or_default();
-
-        let generation = self.generation;
-        let bvid = self.source.bvid.to_string();
-        let cid = self.source.cid;
-        let request = Tokio::spawn(cx, async move { resolve_preview(client, bvid, cid).await });
-
-        self.task = Some(cx.spawn_in(window, async move |slot, cx| {
-            let result = request.await;
-            let _ = slot.update_in(cx, |this, window, cx| {
-                if this.generation == generation && this.hovered {
-                    this.finish(result, window, cx);
-                }
-            });
-        }));
-    }
-
-    fn finish(
-        &mut self,
-        result: Result<Result<String, ApiError>, tokio::task::JoinError>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.task = None;
-        let video = match result {
-            Ok(Ok(video)) => video,
-            Ok(Err(_)) | Err(_) => return,
-        };
-        if cx.try_global::<PreviewState>().map(|state| state.stopped) != Some(self.epoch) {
-            return;
-        }
-
-        let Some((surface, arbiter)) = shared(cx) else {
-            return;
-        };
-        let owner = cx.entity().downgrade();
-        arbiter.update(cx, |arbiter, cx| {
-            arbiter.claim(owner.clone(), window, cx);
-        });
-        surface.update(cx, |surface, cx| surface.show(video, owner, window, cx));
-        self.surface = Some(surface);
-        cx.notify();
-    }
-}
-
-impl Render for PreviewSlot {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .absolute()
-            .inset_0()
-            .when_some(self.surface.clone(), |this, surface| this.child(surface))
-    }
-}
-
-struct PreviewSurface {
+pub(crate) struct PreviewSurface {
     player: Option<Player>,
     frame: Option<Arc<RenderImage>>,
-    owner: Option<WeakEntity<PreviewSlot>>,
     generation: u64,
     poll: Option<Task<()>>,
+    retire: Option<Task<()>>,
 }
 
 impl PreviewSurface {
@@ -163,21 +38,15 @@ impl PreviewSurface {
         Self {
             player: None,
             frame: None,
-            owner: None,
             generation: 0,
             poll: None,
+            retire: None,
         }
     }
 
-    fn show(
-        &mut self,
-        video: String,
-        owner: WeakEntity<PreviewSlot>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn show(&mut self, video: String, window: &mut Window, cx: &mut Context<Self>) {
         self.generation += 1;
-        self.owner = Some(owner);
+        self.retire = None;
         if let Some(frame) = self.frame.take() {
             cx.drop_image(frame, Some(window));
         }
@@ -210,38 +79,35 @@ impl PreviewSurface {
         cx.notify();
     }
 
-    fn hide(&mut self, owner: EntityId, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        if self.owner.as_ref().map(|owner| owner.entity_id()) != Some(owner) {
-            return;
-        }
-        self.clear(window, cx);
-    }
-
     fn clear(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        self.owner = None;
         self.generation += 1;
         self.poll = None;
         if let Some(frame) = self.frame.take() {
             cx.drop_image(frame, window);
         }
-        // Releasing the player here and rebuilding it on the next hover leaves
-        // tens of MB in glibc arenas per cycle and never returns it, so one
-        // idle player costs less than the churn.
         if let Some(player) = &self.player {
             player.stop();
+            let generation = self.generation;
+            self.retire = Some(cx.spawn(async move |surface, cx| {
+                cx.background_executor().timer(PLAYER_IDLE_RETIRE).await;
+                let _ = surface.update(cx, |surface, cx| {
+                    if surface.generation != generation {
+                        return;
+                    }
+                    if let Some(player) = surface.player.take() {
+                        cx.background_spawn(async move {
+                            drop(player);
+                            rigili_core::memory::reclaim();
+                        })
+                        .detach();
+                    }
+                });
+            }));
         }
         cx.notify();
     }
 
     fn pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .owner
-            .as_ref()
-            .is_some_and(|owner| owner.upgrade().is_none())
-        {
-            self.clear(Some(window), cx);
-            return;
-        }
         let Some(player) = &self.player else {
             return;
         };
@@ -264,7 +130,8 @@ impl Render for PreviewSurface {
         let player = self.player.clone();
 
         div()
-            .size_full()
+            .absolute()
+            .inset_0()
             .children(
                 self.frame
                     .clone()
@@ -291,89 +158,185 @@ impl Render for PreviewSurface {
 }
 
 #[derive(Default)]
-struct PreviewArbiter {
-    active: Option<WeakEntity<PreviewSlot>>,
+struct PreviewController {
+    pending: Option<SharedString>,
+    active: Option<SharedString>,
+    generation: u64,
+    epoch: u64,
+    task: Option<Task<()>>,
+    surface: Option<Entity<PreviewSurface>>,
 }
 
-impl PreviewArbiter {
-    fn claim(
+impl PreviewController {
+    fn set_hovered(
         &mut self,
-        slot: WeakEntity<PreviewSlot>,
+        card_id: SharedString,
+        source: PreviewSource,
+        hovered: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|active| active.entity_id() == slot.entity_id())
-        {
-            return;
-        }
-
-        if let Some(previous) = self.active.replace(slot) {
-            let _ = previous.update(cx, |slot, cx| slot.stop(Some(window), cx));
+        if hovered {
+            if self.pending.as_ref() == Some(&card_id) || self.active.as_ref() == Some(&card_id) {
+                return;
+            }
+            self.stop_current(Some(window), cx);
+            self.pending = Some(card_id.clone());
+            self.generation += 1;
+            let generation = self.generation;
+            self.task = Some(cx.spawn_in(window, async move |controller, cx| {
+                cx.background_executor().timer(HOVER_DELAY).await;
+                let _ = controller.update_in(cx, |this, window, cx| {
+                    if this.generation == generation && this.pending.as_ref() == Some(&card_id) {
+                        this.start(card_id, source, window, cx);
+                    }
+                });
+            }));
+        } else {
+            self.stop_card(&card_id, Some(window), cx);
         }
     }
 
-    fn stop(&mut self, cx: &mut Context<Self>) {
-        if let Some(active) = self.active.take() {
-            let _ = active.update(cx, |slot, cx| slot.stop(None, cx));
+    fn stop_card(
+        &mut self,
+        card_id: &SharedString,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending.as_ref() == Some(card_id) || self.active.as_ref() == Some(card_id) {
+            self.stop_current(window, cx);
         }
+    }
+
+    fn stop_all(&mut self, cx: &mut Context<Self>) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.stop_current(None, cx);
+    }
+
+    fn stop_current(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.pending = None;
+        let was_active = self.active.take().is_some();
+        self.generation += 1;
+        self.task = None;
+        if let Some(surface) = &self.surface {
+            surface.update(cx, |surface, cx| surface.clear(window, cx));
+        }
+        if was_active {
+            cx.refresh_windows();
+        }
+    }
+
+    fn start(
+        &mut self,
+        card_id: SharedString,
+        source: PreviewSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.task = None;
+        let Ok(client) = client::get(cx) else {
+            return;
+        };
+        let generation = self.generation;
+        let epoch = self.epoch;
+        let bvid = source.bvid.to_string();
+        let cid = source.cid;
+        let request = Tokio::spawn(cx, async move { resolve_preview(client, bvid, cid).await });
+
+        self.task = Some(cx.spawn_in(window, async move |controller, cx| {
+            let result = request.await;
+            let _ = controller.update_in(cx, |this, window, cx| {
+                if this.generation == generation
+                    && this.epoch == epoch
+                    && this.pending.as_ref() == Some(&card_id)
+                {
+                    this.finish(card_id, result, window, cx);
+                }
+            });
+        }));
+    }
+
+    fn finish(
+        &mut self,
+        card_id: SharedString,
+        result: Result<Result<String, ApiError>, tokio::task::JoinError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.task = None;
+        let Ok(Ok(video)) = result else {
+            self.pending = None;
+            return;
+        };
+        let surface = self
+            .surface
+            .get_or_insert_with(|| cx.new(|_| PreviewSurface::new()))
+            .clone();
+        surface.update(cx, |surface, cx| surface.show(video, window, cx));
+        self.active = Some(card_id);
+        cx.refresh_windows();
     }
 }
 
 struct PreviewState {
-    arbiter: Entity<PreviewArbiter>,
-    surface: Option<Entity<PreviewSurface>>,
-    stopped: u64,
+    controller: Entity<PreviewController>,
 }
 
 impl Global for PreviewState {}
-
-fn shared(cx: &mut App) -> Option<(Entity<PreviewSurface>, Entity<PreviewArbiter>)> {
-    if !cx.has_global::<PreviewState>() {
-        return None;
-    }
-    Some(cx.update_global::<PreviewState, _>(|state, cx| {
-        let surface = state
-            .surface
-            .get_or_insert_with(|| cx.new(|_| PreviewSurface::new()))
-            .clone();
-        (surface, state.arbiter.clone())
-    }))
-}
 
 pub(crate) fn init(cx: &mut App) {
     if cx.has_global::<PreviewState>() {
         return;
     }
+    let controller = cx.new(|_| PreviewController::default());
+    cx.set_global(PreviewState { controller });
+}
 
-    let arbiter = cx.new(|_| PreviewArbiter::default());
-    cx.set_global(PreviewState {
-        arbiter,
-        surface: None,
-        stopped: 0,
+pub(crate) fn set_hovered(
+    card_id: SharedString,
+    source: PreviewSource,
+    hovered: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(controller) = cx
+        .try_global::<PreviewState>()
+        .map(|state| state.controller.clone())
+    else {
+        return;
+    };
+    controller.update(cx, |controller, cx| {
+        controller.set_hovered(card_id, source, hovered, window, cx);
     });
 }
 
-pub(crate) fn slot(
-    window: &mut Window,
-    cx: &mut App,
-    id: ElementId,
-    source: PreviewSource,
-) -> Entity<PreviewSlot> {
-    window.use_keyed_state(id, cx, |_, _| PreviewSlot::new(source))
+pub(crate) fn stop_card(card_id: &SharedString, window: &mut Window, cx: &mut App) {
+    let Some(controller) = cx
+        .try_global::<PreviewState>()
+        .map(|state| state.controller.clone())
+    else {
+        return;
+    };
+    controller.update(cx, |controller, cx| {
+        controller.stop_card(card_id, Some(window), cx);
+    });
+}
+
+pub(crate) fn surface_for(card_id: &SharedString, cx: &App) -> Option<Entity<PreviewSurface>> {
+    let controller = cx.try_global::<PreviewState>()?.controller.read(cx);
+    (controller.active.as_ref() == Some(card_id))
+        .then(|| controller.surface.clone())
+        .flatten()
 }
 
 pub(crate) fn stop_all(cx: &mut App) {
-    let Some(state) = cx.try_global::<PreviewState>() else {
+    let Some(controller) = cx
+        .try_global::<PreviewState>()
+        .map(|state| state.controller.clone())
+    else {
         return;
     };
-    let arbiter = state.arbiter.clone();
-    arbiter.update(cx, |arbiter, cx| arbiter.stop(cx));
-    cx.update_global::<PreviewState, _>(|state, _| {
-        state.stopped = state.stopped.wrapping_add(1);
-    });
+    controller.update(cx, |controller, cx| controller.stop_all(cx));
 }
 
 fn render_image(frame: VideoFrame) -> Option<Arc<RenderImage>> {

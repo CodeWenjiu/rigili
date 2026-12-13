@@ -29,7 +29,7 @@ impl SearchItem {
             Self::Media(media) => OpenTarget::Season(media.season_id),
             Self::Live(live) => OpenTarget::Live {
                 room_id: live.room_id,
-                title: live.title.clone(),
+                title: live.title.to_string(),
             },
             Self::Article(article) => OpenTarget::Article(article.id),
             Self::User(user) => OpenTarget::User {

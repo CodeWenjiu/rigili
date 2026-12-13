@@ -45,7 +45,7 @@ pub(crate) fn article_row(
                 .overflow_hidden()
                 .bg(style.placeholder())
                 .child(
-                    img(thumbnail(&article.cover, 320))
+                    img(rigili_core::image_cache::cover(thumbnail(&article.cover, 320)))
                         .size_full()
                         .object_fit(ObjectFit::Cover),
                 ),
@@ -165,7 +165,7 @@ pub(crate) fn preview_card(
         CardLayout {
             id: video.id().clone(),
             cover: video.cover(),
-            title: video.title(),
+            title: video.title_shared(),
             footer: None,
             footer_icon: None,
             title_lines: 1,
@@ -179,9 +179,9 @@ pub(crate) fn preview_card(
             selected,
             active,
             overlay: CardOverlay {
-                leading: Some((IconName::Play, video.views())),
+                leading: Some((IconName::Play, video.views_shared())),
                 secondary: None,
-                trailing: Some(video.duration()),
+                trailing: Some(video.duration_shared()),
                 badge: None,
             },
         },

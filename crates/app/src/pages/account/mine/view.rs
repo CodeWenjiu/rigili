@@ -243,7 +243,7 @@ impl MineView {
             notice: None,
             user_mid: None,
             list_width: px(0.),
-            folder_scroll: PagedList::new(px(1200.)),
+            folder_scroll: PagedList::new(crate::shared::browse::list::LIST_OVERDRAW),
             favorites_keyword: String::new(),
             search,
             cards,

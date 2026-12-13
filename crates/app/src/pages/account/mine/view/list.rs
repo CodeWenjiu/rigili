@@ -345,7 +345,7 @@ fn folder_card(
                 .bg(muted_bg.opacity(0.6))
                 .when(!cover.is_empty(), |this| {
                     this.child(
-                        img(thumbnail(&cover, 480))
+                        img(rigili_core::image_cache::cover(thumbnail(&cover, 480)))
                             .size_full()
                             .object_fit(ObjectFit::Cover),
                     )

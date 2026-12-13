@@ -1,51 +1,39 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
+    io::Cursor,
+    path::PathBuf,
+    rc::{Rc, Weak},
+    sync::{Arc, Condvar, Mutex, OnceLock},
+};
 
+use futures::{AsyncReadExt as _, channel::oneshot};
 use gpui_kit::*;
+use image::{
+    DynamicImage, Frame, ImageFormat, ImageReader, Rgba, RgbaImage,
+    codecs::{gif::GifDecoder, webp::WebPDecoder},
+};
 
-// Decoded thumbnails dominate RSS while scrolling, so bound the cache by
-// decoded bytes instead of entries; this also frees the matching GPU texture.
-// The grid retunes the budget from what it draws: a fixed budget was smaller
-// than one screenful on HiDPI, so scrolling evicted what it had just decoded.
-const COVER_MIN_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+const COVER_MIN_BUDGET_BYTES: usize = 24 * 1024 * 1024;
 const COVER_MAX_BUDGET_BYTES: usize = 64 * 1024 * 1024;
-// Until a grid tunes itself, keep enough entries that the byte budget is what
-// binds; small tiles would otherwise hit the entry cap first.
-const COVER_DEFAULT_ENTRIES: usize = 256;
-const COVER_MIN_ENTRIES: usize = 32;
-const COVER_MAX_ENTRIES: usize = 512;
-// Avatars are many and cheap after resizing, but they must not evict covers.
-const AVATAR_BUDGET_BYTES: usize = 16 * 1024 * 1024;
-const AVATAR_MAX_ENTRIES: usize = 512;
-// The playback page's related list draws small tiles of its own. Sharing the
-// grid's tier let a handful of 240px covers evict what a grid still had on
-// screen, which read as the grid reloading from scratch.
-const RELATED_BUDGET_BYTES: usize = 8 * 1024 * 1024;
-const RELATED_MAX_ENTRIES: usize = 64;
-// A panel's emote sets are a few hundred tiny pictures that users browse while
-// composing. Sharing the avatar tier let comment avatars evict what the picker
-// had just shown, so opening it again refetched those images; an account's
-// static set fits here instead. The byte budget still binds on animated sets,
-// which decode to frames times a picture.
-const EMOTE_BUDGET_BYTES: usize = 32 * 1024 * 1024;
-const EMOTE_MAX_ENTRIES: usize = 1024;
-// Comment pictures are user-uploaded photos and GIFs: the list requests small
-// thumbnails and the viewer a 1280px copy, so bytes bind long before the entry
-// cap. Animated thumbnails decode every frame, which needs more room than the
-// still pictures this tier used to hold.
-const COMMENT_PICTURE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
-const COMMENT_PICTURE_MAX_ENTRIES: usize = 128;
-// The viewer draws one picture at a time. Sharing the list's tier made a large
-// animated picture evict the thumbnails behind it, which immediately reloaded
-// and evicted the picture again; a separate tier keeps both stable.
-const COMMENT_PREVIEW_BUDGET_BYTES: usize = 32 * 1024 * 1024;
-const COMMENT_PREVIEW_MAX_ENTRIES: usize = 4;
-// Storyboard sheets are tens of megabytes each and the pointer can cross many
-// of them while scrubbing. Two entries bound decoding concurrency: evicting a
-// pending entry cancels its decode instead of leaving every sheet in flight.
-const STORYBOARD_BUDGET_BYTES: usize = 24 * 1024 * 1024;
-const STORYBOARD_MAX_ENTRIES: usize = 2;
+const COVER_DEFAULT_ENTRIES: usize = 192;
+const COVER_MIN_ENTRIES: usize = 48;
+const COVER_MAX_ENTRIES: usize = 256;
+const AVATAR_BUDGET_BYTES: usize = 6 * 1024 * 1024;
+const AVATAR_MAX_ENTRIES: usize = 256;
+const RELATED_BUDGET_BYTES: usize = 4 * 1024 * 1024;
+const RELATED_MAX_ENTRIES: usize = 40;
+const EMOTE_BUDGET_BYTES: usize = 12 * 1024 * 1024;
+const EMOTE_MAX_ENTRIES: usize = 512;
+const COMMENT_PICTURE_BUDGET_BYTES: usize = 24 * 1024 * 1024;
+const COMMENT_PICTURE_MAX_ENTRIES: usize = 64;
+const COMMENT_PREVIEW_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+const COMMENT_PREVIEW_MAX_ENTRIES: usize = 2;
+const STORYBOARD_BUDGET_BYTES: usize = 12 * 1024 * 1024;
+const STORYBOARD_MAX_ENTRIES: usize = 1;
 
 const TIER_COUNT: usize = 7;
+const DECODE_THREADS: usize = 2;
 
 #[repr(usize)]
 #[derive(Clone, Copy)]
@@ -82,6 +70,14 @@ impl Tier {
         Self::Storyboards,
     ];
 
+    const PLAYBACK_ONLY: [Self; 5] = [
+        Self::Related,
+        Self::Emotes,
+        Self::CommentPictures,
+        Self::CommentPreviews,
+        Self::Storyboards,
+    ];
+
     fn limits(self) -> (usize, usize) {
         match self {
             Self::Covers => (COVER_MIN_BUDGET_BYTES, COVER_DEFAULT_ENTRIES),
@@ -96,7 +92,7 @@ impl Tier {
 
     fn max_loads(self) -> usize {
         match self {
-            Self::Covers | Self::Avatars => 8,
+            Self::Covers | Self::Avatars => 6,
             Self::Related | Self::Emotes | Self::CommentPictures => 4,
             Self::CommentPreviews | Self::Storyboards => 1,
         }
@@ -105,24 +101,66 @@ impl Tier {
     fn cached(self, cx: &App) -> Entity<LruImageCache> {
         cx.global::<ImageCacheState>().tiers[self as usize].clone()
     }
+
+    fn inner(self, cx: &App) -> Rc<RefCell<CacheInner>> {
+        Rc::clone(&cx.global::<ImageCacheState>().inners[self as usize])
+    }
 }
 
 struct ImageCacheState {
     tiers: [Entity<LruImageCache>; TIER_COUNT],
+    inners: [Rc<RefCell<CacheInner>>; TIER_COUNT],
 }
 
 impl Global for ImageCacheState {}
 
 pub fn init(cx: &mut App) {
-    let tiers = Tier::ALL.map(|tier| {
+    let inners = Tier::ALL.map(|tier| {
         let (budget_bytes, max_entries) = tier.limits();
-        LruImageCache::with_limits(cx, budget_bytes, max_entries, tier.max_loads())
+        CacheInner::new(budget_bytes, max_entries, tier.max_loads())
     });
-    cx.set_global(ImageCacheState { tiers });
+    let tiers = std::array::from_fn(|index| {
+        LruImageCache::from_inner(cx, Rc::clone(&inners[index]))
+    });
+    cx.set_global(ImageCacheState { tiers, inners });
 }
 
 pub fn get(cx: &App) -> Entity<LruImageCache> {
     Tier::Covers.cached(cx)
+}
+
+/// Builds a cover `ImageSource` backed by the cover tier without recording an
+/// entity dependency on virtual-list rows.
+pub fn cover(uri: impl Into<SharedUri>) -> ImageSource {
+    tier_source(Tier::Covers, uri.into())
+}
+
+/// Builds a related-video `ImageSource` backed by the related tier without
+/// recording an entity dependency on virtual-list rows.
+pub fn related_cover(uri: impl Into<SharedUri>) -> ImageSource {
+    tier_source(Tier::Related, uri.into())
+}
+
+fn tier_source(tier: Tier, uri: SharedUri) -> ImageSource {
+    let resource = Resource::Uri(uri);
+    ImageSource::Custom(Arc::new(move |window, cx| {
+        load_tier(tier, &resource, window, cx)
+    }))
+}
+
+fn load_tier(
+    tier: Tier,
+    resource: &Resource,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<ImageResult> {
+    let Some(inner) = cx
+        .try_global::<ImageCacheState>()
+        .map(|state| Rc::clone(&state.inners[tier as usize]))
+    else {
+        return window.use_asset::<ImgResourceLoader>(resource, cx);
+    };
+    load_inner(&inner, resource, window, cx)
 }
 
 pub struct TierStats {
@@ -134,8 +172,8 @@ pub struct TierStats {
 
 pub fn stats(cx: &App) -> [TierStats; TIER_COUNT] {
     Tier::ALL.map(|tier| {
-        let cache = tier.cached(cx);
-        let cache = cache.read(cx);
+        let inner = tier.inner(cx);
+        let cache = inner.borrow();
         TierStats {
             name: tier.name(),
             bytes: cache.bytes,
@@ -176,14 +214,26 @@ pub fn storyboards(cx: &App) -> Entity<LruImageCache> {
 
 /// Drops storyboard sheets once the progress preview is gone.
 pub fn clear_storyboards(cx: &mut App) {
-    let cache = storyboards(cx);
-    cache.update(cx, |cache, cx| cache.clear(cx));
+    let inner = Tier::Storyboards.inner(cx);
+    clear_inner(&inner, cx);
 }
 
 /// Drops full-size comment pictures once their viewer closes.
 pub fn clear_comment_previews(cx: &mut App) {
-    let cache = comment_previews(cx);
-    cache.update(cx, |cache, cx| cache.clear(cx));
+    let inner = Tier::CommentPreviews.inner(cx);
+    clear_inner(&inner, cx);
+}
+
+/// Drops every image tier owned by the playback window when that window closes.
+pub fn clear_playback(cx: &mut App) {
+    if !cx.has_global::<ImageCacheState>() {
+        return;
+    }
+    for tier in Tier::PLAYBACK_ONLY {
+        let inner = tier.inner(cx);
+        clear_inner(&inner, cx);
+    }
+    crate::memory::reclaim();
 }
 
 /// Sizes the cover tier against what the grid actually draws.
@@ -192,42 +242,40 @@ pub fn clear_comment_previews(cx: &mut App) {
 /// keeps a screen and a half so a scroll back does not re-decode.
 pub fn tune(cx: &mut App, window: &mut Window, visible: usize, bytes_each: usize) {
     let (budget_bytes, max_entries) = cover_budget(visible, bytes_each);
-    let covers = get(cx);
-    covers.update(cx, |cache, cx| {
-        cache.set_limits(budget_bytes, max_entries, window, cx);
-    });
+    let inner = Tier::Covers.inner(cx);
+    let evicted = inner
+        .borrow_mut()
+        .set_limits(budget_bytes, max_entries);
+    drop_images(evicted, Some(window), cx);
 }
 
-pub fn cover_budget(visible: usize, bytes_each: usize) -> (usize, usize) {
+pub fn cover_budget(rendered: usize, bytes_each: usize) -> (usize, usize) {
     let bytes_each = bytes_each.max(1);
-    let needed = visible.max(1).saturating_mul(bytes_each).saturating_mul(3) / 2;
+    let needed = rendered.max(1).saturating_mul(bytes_each).saturating_mul(5) / 4;
     let budget_bytes = needed.clamp(COVER_MIN_BUDGET_BYTES, COVER_MAX_BUDGET_BYTES);
     let max_entries = (budget_bytes / bytes_each).clamp(COVER_MIN_ENTRIES, COVER_MAX_ENTRIES);
     (budget_bytes, max_entries)
 }
 
-/// How many covers the tier can still take before it starts evicting. A
-/// look-ahead wider than this evicts what it just started, so the next frame
-/// re-requests the same URLs; callers use it to bound their prefetch. Half the
-/// load slots stay reserved for images already on screen.
+/// How many covers the tier can still take before it starts evicting.
 pub fn room(cx: &mut App) -> usize {
-    let covers = get(cx);
-    covers.read(cx).room()
+    Tier::Covers.inner(cx).borrow().room()
 }
 
 /// Starts a cover load outside the paint path, so a scroll finds it decoded.
-/// Cheap when the tier already holds it: a hash lookup and no work.
 pub fn prefetch(cx: &mut App, window: &mut Window, uri: &str) {
     let resource = Resource::Uri(SharedUri::from(uri.to_owned()));
-    let covers = get(cx);
-    covers.update(cx, |cache, cx| {
-        cache.load(&resource, window, cx);
-    });
+    let inner = Tier::Covers.inner(cx);
+    let _ = load_inner(&inner, &resource, window, cx);
 }
 
 pub struct LruImageCache {
+    inner: Rc<RefCell<CacheInner>>,
+}
+
+struct CacheInner {
     entries: HashMap<u64, Entry>,
-    owner: WeakEntity<Self>,
+    waiters: Vec<EntityId>,
     tick: u64,
     bytes: usize,
     loads: usize,
@@ -259,77 +307,84 @@ impl Item {
             Self::Loading { .. } => None,
         }
     }
+
+    fn take_image(self) -> Option<Arc<RenderImage>> {
+        match self {
+            Self::Ready(Ok(image)) => Some(image),
+            _ => None,
+        }
+    }
 }
 
-impl LruImageCache {
-    fn with_limits(
-        cx: &mut App,
-        budget_bytes: usize,
-        max_entries: usize,
-        max_loads: usize,
-    ) -> Entity<Self> {
-        cx.new(|cx| {
-            cx.on_release(|cache: &mut Self, cx| cache.clear(cx))
-                .detach();
-
-            Self {
-                entries: HashMap::new(),
-                owner: cx.weak_entity(),
-                tick: 0,
-                bytes: 0,
-                loads: 0,
-                budget_bytes,
-                max_entries,
-                max_loads,
-            }
-        })
+impl CacheInner {
+    fn new(budget_bytes: usize, max_entries: usize, max_loads: usize) -> Rc<RefCell<Self>> {
+        Rc::new(RefCell::new(Self {
+            entries: HashMap::new(),
+            waiters: Vec::new(),
+            tick: 0,
+            bytes: 0,
+            loads: 0,
+            budget_bytes,
+            max_entries,
+            max_loads,
+        }))
     }
 
-    fn complete(&mut self, key: u64, result: ImageResult, cx: &mut App) {
+    fn complete(
+        &mut self,
+        key: u64,
+        result: ImageResult,
+    ) -> (Vec<Arc<RenderImage>>, Vec<EntityId>) {
         let Some(entry) = self.entries.get_mut(&key) else {
-            return;
+            return (Vec::new(), Vec::new());
         };
         let bytes = result.as_ref().map_or(0, |image| decoded_bytes(image));
-        let Item::Loading { task, views } = std::mem::replace(&mut entry.item, Item::Ready(result))
+        let Item::Loading { task, mut views } =
+            std::mem::replace(&mut entry.item, Item::Ready(result))
         else {
             unreachable!("a load completes only once")
         };
         task.detach();
         self.loads -= 1;
+        self.tick += 1;
+        entry.used = self.tick;
         entry.bytes = bytes;
         self.bytes += bytes;
-        self.evict(None, None, cx);
-        for view in views {
-            cx.notify(view);
-        }
-    }
-
-    /// Drops every decoded image and cancels the decodes still in flight.
-    pub fn clear(&mut self, cx: &mut App) {
-        for (_, entry) in std::mem::take(&mut self.entries) {
-            if let Some(Ok(image)) = entry.item.get() {
-                cx.drop_image(image.clone(), None);
+        let evicted = self.evict(Some(key));
+        for view in self.waiters.drain(..) {
+            if !views.contains(&view) {
+                views.push(view);
             }
         }
-        self.bytes = 0;
-        self.loads = 0;
+        (evicted, views)
     }
 
-    fn evict(&mut self, keep: Option<u64>, mut window: Option<&mut Window>, cx: &mut App) {
-        if self.bytes <= self.budget_bytes && self.entries.len() <= self.max_entries {
-            return;
+    fn take_all(&mut self) -> Vec<Arc<RenderImage>> {
+        let mut images = Vec::new();
+        for (_, entry) in std::mem::take(&mut self.entries) {
+            if let Some(image) = entry.item.take_image() {
+                images.push(image);
+            }
         }
+        self.waiters.clear();
+        self.bytes = 0;
+        self.loads = 0;
+        images
+    }
 
-        while (self.bytes > self.budget_bytes || self.entries.len() > self.max_entries)
+    fn evict(&mut self, keep: Option<u64>) -> Vec<Arc<RenderImage>> {
+        let mut evicted = Vec::new();
+        while (self.bytes > self.budget_bytes
+            || self.entries.len().saturating_sub(self.loads) > self.max_entries)
             && self.entries.len() > 1
         {
+            let over_entries = self.entries.len().saturating_sub(self.loads) > self.max_entries;
             let Some(victim) = self
                 .entries
                 .iter()
                 .filter(|(key, entry)| {
-                    // Pending loads cannot free pixels. Keep one oversized image drawable.
                     Some(**key) != keep
-                        && (self.entries.len() > self.max_entries
+                        && ((over_entries && matches!(entry.item, Item::Ready(_)))
                             || (entry.bytes > 0 && entry.bytes < self.bytes))
                 })
                 .min_by_key(|(_, entry)| entry.used)
@@ -344,17 +399,11 @@ impl LruImageCache {
             if matches!(entry.item, Item::Loading { .. }) {
                 self.loads -= 1;
             }
-            if let Some(Ok(image)) = entry.item.get() {
-                cx.drop_image(image.clone(), window.as_deref_mut());
+            if let Some(image) = entry.item.take_image() {
+                evicted.push(image);
             }
         }
-    }
-
-    /// Returns an image that has finished decoding, without starting a load.
-    pub fn get(&self, uri: &str) -> Option<Arc<RenderImage>> {
-        let resource = Resource::Uri(SharedUri::from(uri.to_owned()));
-        let key = hash(&resource);
-        self.entries.get(&key)?.item.get()?.as_ref().ok().cloned()
+        evicted
     }
 
     fn room(&self) -> usize {
@@ -371,40 +420,37 @@ impl LruImageCache {
         }
     }
 
-    fn set_limits(
-        &mut self,
-        budget_bytes: usize,
-        max_entries: usize,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
+    fn set_limits(&mut self, budget_bytes: usize, max_entries: usize) -> Vec<Arc<RenderImage>> {
         if self.budget_bytes == budget_bytes && self.max_entries == max_entries {
-            return;
+            return Vec::new();
         }
         self.budget_bytes = budget_bytes;
         self.max_entries = max_entries;
-        self.evict(None, Some(window), cx);
+        self.evict(None)
     }
 
-    fn begin(&mut self, resource: &Resource, cx: &mut App) -> Option<u64> {
+    fn begin(
+        owner: &Rc<RefCell<Self>>,
+        resource: &Resource,
+        cx: &mut App,
+    ) -> Option<u64> {
         let key = hash(resource);
-        self.tick += 1;
-        let used = self.tick;
-        if let Some(entry) = self.entries.get_mut(&key) {
+        let mut cache = owner.borrow_mut();
+        cache.tick += 1;
+        let used = cache.tick;
+        if let Some(entry) = cache.entries.get_mut(&key) {
             entry.used = used;
             return Some(key);
         }
-        if self.loads >= self.max_loads {
+        if cache.loads >= cache.max_loads {
             return None;
         }
-        let future = ImgResourceLoader::load(resource.clone(), cx);
-        let decode = cx.background_executor().spawn(future);
-        let owner = self.owner.clone();
-        let task = cx.spawn(async move |cx| {
-            let result = decode.await;
-            let _ = owner.update(cx, |cache, cx| cache.complete(key, result, cx));
-        });
-        self.entries.insert(
+        cache.loads += 1;
+        drop(cache);
+
+        let task = spawn_load(resource.clone(), Rc::downgrade(owner), key, cx);
+        let mut cache = owner.borrow_mut();
+        cache.entries.insert(
             key,
             Entry {
                 item: Item::Loading {
@@ -415,8 +461,88 @@ impl LruImageCache {
                 bytes: 0,
             },
         );
-        self.loads += 1;
         Some(key)
+    }
+}
+
+fn drop_images(images: Vec<Arc<RenderImage>>, mut window: Option<&mut Window>, cx: &mut App) {
+    for image in images {
+        cx.drop_image(image.clone(), window.as_deref_mut());
+        retire_image(image, cx);
+    }
+}
+
+fn clear_inner(inner: &Rc<RefCell<CacheInner>>, cx: &mut App) {
+    let images = inner.borrow_mut().take_all();
+    drop_images(images, None, cx);
+}
+
+fn load_inner(
+    inner: &Rc<RefCell<CacheInner>>,
+    resource: &Resource,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<ImageResult> {
+    let Some(key) = CacheInner::begin(inner, resource, cx) else {
+        let view = window.current_view();
+        let mut cache = inner.borrow_mut();
+        if !cache.waiters.contains(&view) {
+            cache.waiters.push(view);
+        }
+        return None;
+    };
+    let mut cache = inner.borrow_mut();
+    let entry = cache.entries.get_mut(&key).expect("begun entry");
+    match &mut entry.item {
+        Item::Ready(result) => Some(result.clone()),
+        Item::Loading { views, .. } => {
+            let view = window.current_view();
+            if !views.contains(&view) {
+                views.push(view);
+            }
+            None
+        }
+    }
+}
+
+impl LruImageCache {
+    fn from_inner(cx: &mut App, inner: Rc<RefCell<CacheInner>>) -> Entity<Self> {
+        cx.new(|cx| {
+            cx.on_release(|cache: &mut Self, cx| cache.clear(cx))
+                .detach();
+
+            Self { inner }
+        })
+    }
+
+    #[cfg(test)]
+    fn with_limits(
+        cx: &mut App,
+        budget_bytes: usize,
+        max_entries: usize,
+        max_loads: usize,
+    ) -> Entity<Self> {
+        Self::from_inner(cx, CacheInner::new(budget_bytes, max_entries, max_loads))
+    }
+
+    /// Drops every decoded image and cancels the decodes still in flight.
+    pub fn clear(&mut self, cx: &mut App) {
+        clear_inner(&self.inner, cx);
+    }
+
+    /// Returns an image that has finished decoding, without starting a load.
+    pub fn get(&self, uri: &str) -> Option<Arc<RenderImage>> {
+        let resource = Resource::Uri(SharedUri::from(uri.to_owned()));
+        let key = hash(&resource);
+        self.inner
+            .borrow()
+            .entries
+            .get(&key)?
+            .item
+            .get()?
+            .as_ref()
+            .ok()
+            .cloned()
     }
 }
 
@@ -427,21 +553,324 @@ impl ImageCache for LruImageCache {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
-        let key = self.begin(resource, cx)?;
-        let entry = self.entries.get_mut(&key).expect("begun entry");
-        let loaded = match &mut entry.item {
-            Item::Ready(result) => Some(result.clone()),
-            Item::Loading { views, .. } => {
-                let view = window.current_view();
-                if !views.contains(&view) {
-                    views.push(view);
-                }
-                None
-            }
-        };
-        self.evict(Some(key), Some(window), cx);
-        loaded
+        load_inner(&self.inner, resource, window, cx)
     }
+}
+
+fn finish_load(owner: &Weak<RefCell<CacheInner>>, key: u64, result: ImageResult, cx: &mut App) {
+    let Some(inner) = owner.upgrade() else {
+        return;
+    };
+    let (evicted, views) = inner.borrow_mut().complete(key, result);
+    drop_images(evicted, None, cx);
+    for view in views {
+        cx.notify(view);
+    }
+}
+
+fn spawn_load(
+    resource: Resource,
+    owner: Weak<RefCell<CacheInner>>,
+    key: u64,
+    cx: &mut App,
+) -> Task<()> {
+    match resource {
+        Resource::Uri(uri) => {
+            let client = cx.http_client();
+            let svg_renderer = cx.svg_renderer();
+            let executor = cx.background_executor().clone();
+            cx.spawn(async move |cx| {
+                let bytes = fetch_uri(&client, &uri).await;
+                let result = match bytes {
+                    Ok(bytes) => decode_async(bytes, svg_renderer, &executor).await,
+                    Err(error) => Err(error),
+                };
+                cx.update(|cx| finish_load(&owner, key, result, cx));
+            })
+        }
+        Resource::Path(path) => {
+            let svg_renderer = cx.svg_renderer();
+            let executor = cx.background_executor().clone();
+            let path = path.to_path_buf();
+            cx.spawn(async move |cx| {
+                let result = decode_path_async(path, svg_renderer, &executor).await;
+                cx.update(|cx| finish_load(&owner, key, result, cx));
+            })
+        }
+        Resource::Embedded(_) => {
+            let future = ImgResourceLoader::load(resource, cx);
+            let decode = cx.background_executor().spawn(future);
+            cx.spawn(async move |cx| {
+                let result = decode.await;
+                cx.update(|cx| finish_load(&owner, key, result, cx));
+            })
+        }
+    }
+}
+
+async fn fetch_uri(
+    client: &Arc<dyn gpui_kit::http_client::HttpClient>,
+    uri: &SharedUri,
+) -> Result<Vec<u8>, ImageCacheError> {
+    let mut response = client
+        .get(uri.as_ref(), ().into(), true)
+        .await
+        .map_err(ImageCacheError::from)?;
+    let mut body = Vec::new();
+    response
+        .body_mut()
+        .read_to_end(&mut body)
+        .await
+        .map_err(ImageCacheError::from)?;
+    if !response.status().is_success() {
+        let mut text = String::from_utf8_lossy(&body).into_owned();
+        let first_line = text.lines().next().unwrap_or("").trim_end();
+        text.truncate(first_line.len());
+        return Err(ImageCacheError::BadStatus {
+            uri: uri.clone(),
+            status: response.status(),
+            body: text,
+        });
+    }
+    Ok(body)
+}
+
+async fn decode_async(
+    bytes: Vec<u8>,
+    svg_renderer: SvgRenderer,
+    executor: &BackgroundExecutor,
+) -> ImageResult {
+    if executor.is_test() {
+        return executor
+            .spawn(async move { decode_bytes(bytes, &svg_renderer) })
+            .await;
+    }
+    let (tx, rx) = oneshot::channel();
+    DecodePool::global().push(DecodeJob::Bytes {
+        bytes,
+        svg_renderer,
+        reply: tx,
+    });
+    rx.await
+        .unwrap_or_else(|_| Err(ImageCacheError::Asset("image decode cancelled".into())))
+}
+
+async fn decode_path_async(
+    path: PathBuf,
+    svg_renderer: SvgRenderer,
+    executor: &BackgroundExecutor,
+) -> ImageResult {
+    if executor.is_test() {
+        return executor
+            .spawn(async move {
+                let bytes = std::fs::read(&path).map_err(ImageCacheError::from)?;
+                decode_bytes(bytes, &svg_renderer)
+            })
+            .await;
+    }
+    let (tx, rx) = oneshot::channel();
+    DecodePool::global().push(DecodeJob::Path {
+        path,
+        svg_renderer,
+        reply: tx,
+    });
+    rx.await
+        .unwrap_or_else(|_| Err(ImageCacheError::Asset("image decode cancelled".into())))
+}
+
+fn retire_image(image: Arc<RenderImage>, cx: &App) {
+    if !cx.background_executor().is_test() {
+        DecodePool::global().push(DecodeJob::DropImage(image));
+    }
+}
+
+enum DecodeJob {
+    Bytes {
+        bytes: Vec<u8>,
+        svg_renderer: SvgRenderer,
+        reply: oneshot::Sender<ImageResult>,
+    },
+    Path {
+        path: PathBuf,
+        svg_renderer: SvgRenderer,
+        reply: oneshot::Sender<ImageResult>,
+    },
+    DropImage(Arc<RenderImage>),
+}
+
+// Keep decoded pixel allocations on a tiny fixed pool instead of spraying them
+// across every GPUI background worker; mimalloc returns pages to the OS as soon
+// as the allocating threads drop retired images and collect their heaps.
+struct DecodePool {
+    queue: Mutex<VecDeque<DecodeJob>>,
+    ready: Condvar,
+}
+
+impl DecodePool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<DecodePool> = OnceLock::new();
+        static STARTED: OnceLock<()> = OnceLock::new();
+        let pool = POOL.get_or_init(|| Self {
+            queue: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+        });
+        STARTED.get_or_init(|| {
+            for index in 0..DECODE_THREADS {
+                let _ = std::thread::Builder::new()
+                    .name(format!("img-decode-{index}"))
+                    .spawn(move || pool.worker_loop());
+            }
+        });
+        pool
+    }
+
+    fn push(&self, job: DecodeJob) {
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.push_back(job);
+        self.ready.notify_one();
+    }
+
+    fn worker_loop(&self) {
+        loop {
+            let (job, drained) = {
+                let mut queue = self
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                while queue.is_empty() {
+                    queue = self
+                        .ready
+                        .wait(queue)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                let job = queue.pop_front();
+                (job, queue.is_empty())
+            };
+            if let Some(job) = job {
+                match job {
+                    DecodeJob::Bytes {
+                        bytes,
+                        svg_renderer,
+                        reply,
+                    } => {
+                        if !reply.is_canceled() {
+                            let _ = reply.send(decode_bytes(bytes, &svg_renderer));
+                        }
+                    }
+                    DecodeJob::Path {
+                        path,
+                        svg_renderer,
+                        reply,
+                    } => {
+                        if !reply.is_canceled() {
+                            let result = std::fs::read(&path)
+                                .map_err(ImageCacheError::from)
+                                .and_then(|bytes| decode_bytes(bytes, &svg_renderer));
+                            let _ = reply.send(result);
+                        }
+                    }
+                    DecodeJob::DropImage(image) => {
+                        drop(image);
+                    }
+                }
+            }
+            if drained {
+                crate::memory::collect_thread_heap();
+            }
+        }
+    }
+}
+
+fn decode_bytes(bytes: Vec<u8>, svg_renderer: &SvgRenderer) -> ImageResult {
+    let Ok(format) = image::guess_format(&bytes) else {
+        return svg_renderer
+            .render_single_frame(&bytes, 1.0)
+            .map_err(ImageCacheError::from);
+    };
+
+    match format {
+        ImageFormat::Gif => {
+            let decoder = GifDecoder::new(Cursor::new(&bytes))?;
+            let frames = decode_animated_frames(decoder)?;
+            drop(bytes);
+            Ok(Arc::new(RenderImage::new(frames)))
+        }
+        ImageFormat::WebP => {
+            let mut decoder = WebPDecoder::new(Cursor::new(&bytes))?;
+            if decoder.has_animation() {
+                let _ = decoder.set_background_color(Rgba([0, 0, 0, 0]));
+                let frames = decode_animated_frames(decoder)?;
+                drop(bytes);
+                Ok(Arc::new(RenderImage::new(frames)))
+            } else {
+                let frame = decode_static_decoder(decoder)?;
+                drop(bytes);
+                Ok(Arc::new(RenderImage::new([frame])))
+            }
+        }
+        _ => {
+            let decoder = ImageReader::with_format(Cursor::new(&bytes), format)
+                .into_decoder()
+                .map_err(ImageCacheError::from)?;
+            let frame = decode_static_decoder(decoder)?;
+            drop(bytes);
+            Ok(Arc::new(RenderImage::new([frame])))
+        }
+    }
+}
+
+fn decode_static_decoder(mut decoder: impl image::ImageDecoder) -> Result<Frame, ImageCacheError> {
+    let orientation = decoder.orientation()?;
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    let bgra = dynamic_to_bgra8(image);
+    Ok(Frame::new(bgra))
+}
+
+fn dynamic_to_bgra8(image: DynamicImage) -> RgbaImage {
+    match image {
+        DynamicImage::ImageRgb8(rgb) => {
+            let (width, height) = rgb.dimensions();
+            let raw = rgb.into_raw();
+            let mut bgra = Vec::with_capacity((width as usize) * (height as usize) * 4);
+            for &[r, g, b] in raw.as_chunks::<3>().0 {
+                bgra.extend_from_slice(&[b, g, r, 255]);
+            }
+            RgbaImage::from_raw(width, height, bgra).expect("matching bgra buffer")
+        }
+        DynamicImage::ImageRgba8(mut rgba) => {
+            for pixel in rgba.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+            rgba
+        }
+        other => {
+            let mut rgba = other.into_rgba8();
+            for pixel in rgba.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+            rgba
+        }
+    }
+}
+
+fn decode_animated_frames<'a>(
+    decoder: impl image::AnimationDecoder<'a>,
+) -> Result<Vec<Frame>, ImageCacheError> {
+    let mut frames = Vec::new();
+    for mut frame in decoder.into_frames().flatten() {
+        for pixel in frame.buffer_mut().as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        frames.push(frame);
+    }
+    if frames.is_empty() {
+        return Err(ImageCacheError::Asset("image has no valid frames".into()));
+    }
+    Ok(frames)
 }
 
 fn decoded_bytes(image: &RenderImage) -> usize {
@@ -453,9 +882,20 @@ fn decoded_bytes(image: &RenderImage) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{LruImageCache, Tier, cover_budget, decoded_bytes};
+    use super::{CacheInner, LruImageCache, Tier, cover_budget, decoded_bytes, dynamic_to_bgra8};
     use gpui_kit::{RenderImage, Resource, TestAppContext};
-    use image::{Frame, Rgba, RgbaImage};
+    use image::{DynamicImage, Frame, Rgb, RgbImage, Rgba, RgbaImage};
+
+    #[test]
+    fn converts_rgb_and_rgba_directly_to_bgra() {
+        let rgb = DynamicImage::ImageRgb8(RgbImage::from_pixel(2, 1, Rgb([10, 20, 30])));
+        let bgra = dynamic_to_bgra8(rgb);
+        assert_eq!(bgra.as_raw(), &[30, 20, 10, 255, 30, 20, 10, 255]);
+
+        let rgba = DynamicImage::ImageRgba8(RgbaImage::from_pixel(1, 1, Rgba([1, 2, 3, 4])));
+        let bgra = dynamic_to_bgra8(rgba);
+        assert_eq!(bgra.as_raw(), &[3, 2, 1, 4]);
+    }
 
     #[test]
     fn tiers_index_and_bound_decoded_bytes() {
@@ -468,8 +908,8 @@ mod tests {
         assert_eq!(decoded_bytes(&image), 40 * 30 * 4);
 
         let (budget, entries) = Tier::Storyboards.limits();
-        assert_eq!(entries, 2);
-        assert!(budget <= 32 * 1024 * 1024);
+        assert_eq!(entries, 1);
+        assert!(budget <= 16 * 1024 * 1024);
     }
 
     #[gpui_kit::test]
@@ -490,14 +930,16 @@ mod tests {
         let cache = cx.update(|cx| LruImageCache::with_limits(cx, 1024 * 1024, 64, 3));
         for (index, path) in paths.iter().enumerate() {
             let resource = Resource::Path(path.clone().into());
-            let started =
-                cx.update(|cx| cache.update(cx, |cache, cx| cache.begin(&resource, cx).is_some()));
+            let started = cx.update(|cx| {
+                let inner = std::rc::Rc::clone(&cache.read(cx).inner);
+                CacheInner::begin(&inner, &resource, cx).is_some()
+            });
             assert_eq!(started, index < 3);
         }
 
         let (loads, entries) = cx.update(|cx| {
-            let cache = cache.read(cx);
-            (cache.loads, cache.entries.len())
+            let inner = cache.read(cx).inner.borrow();
+            (inner.loads, inner.entries.len())
         });
         assert_eq!((loads, entries), (3, 3));
 
@@ -512,39 +954,33 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rigili-idle-{}", std::process::id()));
         std::fs::create_dir(&dir).expect("fixture directory");
         let fixture = dir.join("cover.png");
-        RgbaImage::from_pixel(640, 360, Rgba([17, 23, 42, 255]))
+        RgbaImage::from_pixel(480, 270, Rgba([17, 23, 42, 255]))
             .save(&fixture)
             .expect("fixture");
         let (budget, limit) = Tier::Covers.limits();
         let batch = Tier::Covers.max_loads();
         let cache = cx.update(|cx| LruImageCache::with_limits(cx, budget, limit, batch));
         let mut keys = Vec::new();
-        for _ in 0..5 {
+        for _ in 0..10 {
             cx.update(|cx| {
-                cache.update(cx, |cache, cx| {
-                    for _ in 0..batch {
-                        let path = dir.join(format!("{}.png", keys.len()));
-                        std::fs::hard_link(&fixture, &path).expect("fixture link");
-                        keys.push(cache.begin(&Resource::Path(path.into()), cx).expect("slot"));
-                    }
-                })
+                let inner = std::rc::Rc::clone(&cache.read(cx).inner);
+                for _ in 0..batch {
+                    let path = dir.join(format!("{}.png", keys.len()));
+                    std::fs::hard_link(&fixture, &path).expect("fixture link");
+                    keys.push(CacheInner::begin(&inner, &Resource::Path(path.into()), cx).expect("slot"));
+                }
             });
             cx.run_until_parked();
         }
         std::fs::remove_dir_all(dir).expect("remove fixtures");
         cx.update(|cx| {
-            let cache = cache.read(cx);
+            let cache = cache.read(cx).inner.borrow();
             let resident: usize = cache
                 .entries
                 .values()
                 .map(|entry| decoded_bytes(entry.item.get().unwrap().as_ref().unwrap()))
                 .sum();
-            let tile = 640 * 360 * 4;
-            eprintln!(
-                "idle bytes={resident}, entries={}, loads={}",
-                cache.entries.len(),
-                cache.loads
-            );
+            let tile = 480 * 270 * 4;
             assert_eq!(resident, budget / tile * tile);
             assert_eq!(cache.bytes, resident);
             assert_eq!(cache.loads, 0);
@@ -560,18 +996,17 @@ mod tests {
         let cache = cx.update(|cx| LruImageCache::with_limits(cx, 1024, 2, 1));
         let missing = Resource::Embedded("missing-image-cache-fixture".into());
         let key = cx.update(|cx| {
-            cache.update(cx, |cache, cx| {
-                let key = cache.begin(&missing, cx).expect("first load");
-                assert_eq!(cache.begin(&missing, cx), Some(key));
-                assert_eq!(cache.loads, 1);
-                cache.clear(cx);
-                assert_eq!(cache.begin(&missing, cx), Some(key));
-                key
-            })
+            let inner = std::rc::Rc::clone(&cache.read(cx).inner);
+            let key = CacheInner::begin(&inner, &missing, cx).expect("first load");
+            assert_eq!(CacheInner::begin(&inner, &missing, cx), Some(key));
+            assert_eq!(inner.borrow().loads, 1);
+            cache.update(cx, |cache, cx| cache.clear(cx));
+            assert_eq!(CacheInner::begin(&inner, &missing, cx), Some(key));
+            key
         });
         cx.run_until_parked();
         cx.update(|cx| {
-            let cache = cache.read(cx);
+            let cache = cache.read(cx).inner.borrow();
             assert_eq!((cache.loads, cache.bytes), (0, 0));
             assert!(matches!(cache.entries[&key].item.get(), Some(Err(_))));
         });
@@ -581,18 +1016,19 @@ mod tests {
     fn sizes_the_cover_budget_from_the_screen() {
         let megabyte = 1024 * 1024;
 
-        let (budget, entries) = cover_budget(12, 512 * 1024);
-        assert_eq!(budget, 32 * megabyte);
-        assert_eq!(entries, 64);
+        let (budget, entries) = cover_budget(24, 512 * 1024);
+        assert_eq!(budget, 24 * megabyte);
+        assert_eq!(entries, 48);
 
-        let (budget, _) = cover_budget(12, 2 * megabyte);
-        assert_eq!(budget, 36 * megabyte);
+        let (budget, entries) = cover_budget(60, 512 * 1024);
+        assert_eq!(budget, 37 * megabyte + 512 * 1024);
+        assert!(entries >= 60);
 
-        let (budget, _) = cover_budget(60, 2 * megabyte);
+        let (budget, _) = cover_budget(80, 2 * megabyte);
         assert_eq!(budget, 64 * megabyte);
 
         let (budget, entries) = cover_budget(0, 0);
-        assert_eq!(budget, 32 * megabyte);
-        assert_eq!(entries, 512);
+        assert_eq!(budget, 24 * megabyte);
+        assert_eq!(entries, 256);
     }
 }

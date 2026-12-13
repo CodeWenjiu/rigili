@@ -22,12 +22,12 @@ use crate::shared::media::watch_later;
 pub(crate) struct MediaCard<'a> {
     pub(crate) id: SharedString,
     pub(crate) cover: &'a str,
-    pub(crate) title: &'a str,
-    pub(crate) footer: Option<&'a str>,
+    pub(crate) title: SharedString,
+    pub(crate) footer: Option<SharedString>,
     pub(crate) footer_icon: Option<IconName>,
     pub(crate) title_lines: usize,
     pub(crate) thumb_width: u32,
-    pub(crate) overlay: CardOverlay<'a>,
+    pub(crate) overlay: CardOverlay,
     pub(crate) author: Option<MediaAuthor>,
     pub(crate) video: Option<MediaVideo>,
     pub(crate) chrome: CoverChrome,
@@ -85,11 +85,11 @@ pub(crate) struct MediaAuthor {
     pub(crate) on_click: Rc<OpenHandler>,
 }
 
-pub(crate) struct CardOverlay<'a> {
-    pub(crate) leading: Option<(IconName, &'a str)>,
-    pub(crate) secondary: Option<(IconName, &'a str)>,
-    pub(crate) trailing: Option<&'a str>,
-    pub(crate) badge: Option<&'a str>,
+pub(crate) struct CardOverlay {
+    pub(crate) leading: Option<(IconName, SharedString)>,
+    pub(crate) secondary: Option<(IconName, SharedString)>,
+    pub(crate) trailing: Option<SharedString>,
+    pub(crate) badge: Option<SharedString>,
 }
 
 pub(crate) type OpenHandler = dyn Fn(&ClickEvent, &mut Window, &mut App);
@@ -119,12 +119,17 @@ pub(crate) fn media_card(
         active,
     } = card;
 
-    if video.is_some() {
+    let reveal_now = chrome == CoverChrome::Shown;
+    let reveal_on_hover = chrome == CoverChrome::OnHover;
+    let chrome_visible = reveal_now || reveal_on_hover;
+
+    if chrome_visible && video.is_some() {
         watch_later::ensure(window, cx);
     }
-    let in_watch_later = video
-        .as_ref()
-        .is_some_and(|video| watch_later::contains(cx, &video.bvid));
+    let in_watch_later = chrome_visible
+        && video
+            .as_ref()
+            .is_some_and(|video| watch_later::contains(cx, &video.bvid));
     let watch_later_color = if in_watch_later {
         style.primary
     } else {
@@ -139,20 +144,19 @@ pub(crate) fn media_card(
         }
     };
 
-    let preview = video.as_ref().map(|video| {
-        preview::slot(
-            window,
-            cx,
-            ElementId::NamedInteger(id.clone(), 3),
-            PreviewSource::new(video.bvid.clone(), video.cid),
-        )
-    });
+    let has_video = video.is_some();
+    let preview_surface = has_video
+        .then(|| preview::surface_for(&id, cx))
+        .flatten();
+    let hover_preview = video
+        .as_ref()
+        .map(|video| (id.clone(), PreviewSource::new(video.bvid.clone(), video.cid)));
     let cover_click = {
         let on_open = on_open.clone();
-        let preview = preview.clone();
+        let stop_id = has_video.then(|| id.clone());
         move |event: &ClickEvent, window: &mut Window, cx: &mut App| {
-            if let Some(preview) = &preview {
-                preview.update(cx, |preview, cx| preview.stop(Some(&mut *window), cx));
+            if let Some(card_id) = &stop_id {
+                preview::stop_card(card_id, window, cx);
             }
             cx.stop_propagation();
             on_open.as_ref()(event, window, cx);
@@ -167,9 +171,10 @@ pub(crate) fn media_card(
         Some(author) => navigate(author.on_click),
         None => navigate(on_open.clone()),
     };
-    let reveal_now = chrome == CoverChrome::Shown;
-    let reveal_on_hover = chrome == CoverChrome::OnHover;
-    let chrome_visible = reveal_now || reveal_on_hover;
+
+    let has_leading = overlay.leading.is_some();
+    let has_secondary = overlay.secondary.is_some();
+    let has_trailing = overlay.trailing.is_some();
 
     v_flex()
         .w(width)
@@ -193,15 +198,19 @@ pub(crate) fn media_card(
                 .bg(style.placeholder)
                 .cursor_pointer()
                 .on_click(cover_click)
-                .when_some(preview.clone(), |this, preview| {
+                .when_some(hover_preview, |this, (card_id, source)| {
                     this.on_hover(move |hovered, window, cx| {
-                        preview.update(cx, |preview, cx| {
-                            preview.set_hovered(*hovered, window, cx);
-                        });
+                        preview::set_hovered(
+                            card_id.clone(),
+                            source.clone(),
+                            *hovered,
+                            window,
+                            cx,
+                        );
                     })
                 })
                 .child(
-                    img(thumbnail(cover, thumb_width))
+                    img(rigili_core::image_cache::cover(thumbnail(cover, thumb_width)))
                         .size_full()
                         .object_fit(ObjectFit::Cover),
                 )
@@ -215,7 +224,7 @@ pub(crate) fn media_card(
                         scrim
                     })
                 })
-                .when(chrome_visible && preview.is_none(), |this| {
+                .when(chrome_visible && !has_video, |this| {
                     let play = div()
                         .absolute()
                         .inset_0()
@@ -243,7 +252,7 @@ pub(crate) fn media_card(
                         play
                     })
                 })
-                .when_some(preview.clone(), |this, preview| this.child(preview))
+                .when_some(preview_surface, |this, surface| this.child(surface))
                 .when_some(overlay.badge, |this, badge| {
                     this.child(
                         div()
@@ -256,7 +265,7 @@ pub(crate) fn media_card(
                             .bg(style.primary)
                             .text_xs()
                             .text_color(Hsla::white())
-                            .child(badge.to_owned()),
+                            .child(badge),
                     )
                 })
                 .child(
@@ -274,31 +283,26 @@ pub(crate) fn media_card(
                         .text_color(Hsla::white())
                         .bg(cover_scrim())
                         .when_some(overlay.leading, |this, (icon, text)| {
-                            this.child(Icon::new(icon)).child(text.to_owned())
+                            this.child(Icon::new(icon)).child(text)
                         })
                         .when_some(overlay.secondary, |this, (icon, text)| {
                             this.child(
-                                Icon::new(icon).when(overlay.leading.is_some(), |icon| icon.ml_2()),
+                                Icon::new(icon).when(has_leading, |icon| icon.ml_2()),
                             )
-                            .child(text.to_owned())
+                            .child(text)
                         })
                         .child(
                             div()
                                 .flex_1()
-                                .when(
-                                    overlay.leading.is_some() || overlay.secondary.is_some(),
-                                    |this| this.ml_2(),
-                                )
-                                .when(overlay.trailing.is_some(), |this| this.mr_2()),
+                                .when(has_leading || has_secondary, |this| this.ml_2())
+                                .when(has_trailing, |this| this.mr_2()),
                         )
-                        .when_some(overlay.trailing, |this, trailing| {
-                            this.child(trailing.to_owned())
-                        }),
+                        .when_some(overlay.trailing, |this, trailing| this.child(trailing)),
                 )
                 .when(selected, |this| {
                     this.child(selection_outline(style.primary, style.radius, active))
                 })
-                .when_some(video, |this, video| {
+                .when_some(video.filter(|_| chrome_visible), |this, video| {
                     this.child(
                         Button::new(watch_later_id)
                             .ghost()
@@ -343,7 +347,7 @@ pub(crate) fn media_card(
                 .justify_between()
                 .overflow_hidden()
                 .child(
-                    video_title(title_id, title.to_owned(), title_lines, chrome_visible)
+                    video_title(title_id, title, title_lines, chrome_visible)
                         .text_color(style.foreground)
                         .cursor_pointer()
                         .hover(|this| this.text_color(style.primary))
@@ -351,7 +355,7 @@ pub(crate) fn media_card(
                 )
                 .when_some(footer, |this, footer| {
                     this.child(
-                        video_meta(meta_id, footer.to_owned(), footer_icon, chrome_visible)
+                        video_meta(meta_id, footer, footer_icon, chrome_visible)
                             .text_color(style.muted)
                             .cursor_pointer()
                             .hover(|this| this.text_color(style.primary))
@@ -418,11 +422,11 @@ where
     let (footer_icon, secondary) = match kind {
         VideoCardKind::Default => (
             None,
-            (!danmaku.is_empty()).then_some((IconName::MessageCircle, danmaku)),
+            (!danmaku.is_empty()).then(|| (IconName::MessageCircle, card.danmaku_shared())),
         ),
         VideoCardKind::Search => (
             Some(IconName::MonitorPlay),
-            Some((IconName::ThumbsUp, card.like())),
+            Some((IconName::ThumbsUp, card.like_shared())),
         ),
     };
 
@@ -430,8 +434,8 @@ where
         MediaCard {
             id: card.id().clone(),
             cover: card.cover(),
-            title: card.title(),
-            footer: Some(card.meta()),
+            title: card.title_shared(),
+            footer: Some(card.meta_shared()),
             footer_icon,
             title_lines: 2,
             thumb_width: metrics.thumb_width,
@@ -441,9 +445,9 @@ where
                 cid: card.cid(),
             }),
             overlay: CardOverlay {
-                leading: (!views.is_empty()).then_some((IconName::Play, views)),
+                leading: (!views.is_empty()).then(|| (IconName::Play, card.views_shared())),
                 secondary,
-                trailing: (!duration.is_empty()).then_some(duration),
+                trailing: (!duration.is_empty()).then(|| card.duration_shared()),
                 badge: None,
             },
             chrome,
@@ -576,15 +580,15 @@ pub(crate) fn live_card(
         MediaCard {
             id: card.id.clone(),
             cover: &card.cover,
-            title: &card.title,
-            footer: Some(&card.meta),
+            title: card.title.clone(),
+            footer: Some(card.meta.clone()),
             footer_icon,
             title_lines: 2,
             thumb_width: metrics.thumb_width,
             overlay: CardOverlay {
-                leading: Some((IconName::Eye, &card.online)),
+                leading: Some((IconName::Eye, card.online.clone())),
                 secondary: None,
-                trailing: Some("直播中"),
+                trailing: Some(SharedString::from("直播中")),
                 badge: None,
             },
             author: None,
@@ -622,16 +626,16 @@ pub(crate) fn pgc_card(
         MediaCard {
             id: card.id.clone(),
             cover: &card.cover,
-            title: &card.title,
-            footer: Some(&card.subtitle),
+            title: card.title.clone(),
+            footer: Some(card.subtitle.clone()),
             footer_icon,
             title_lines: 2,
             thumb_width: metrics.thumb_width,
             overlay: CardOverlay {
-                leading: (!card.score.is_empty()).then_some((IconName::Star, card.score.as_str())),
+                leading: (!card.score.is_empty()).then(|| (IconName::Star, card.score.clone())),
                 secondary: None,
-                trailing: (!card.index_show.is_empty()).then_some(card.index_show.as_str()),
-                badge: card.badge.as_deref(),
+                trailing: (!card.index_show.is_empty()).then(|| card.index_show.clone()),
+                badge: card.badge.clone(),
             },
             author: None,
             video: None,

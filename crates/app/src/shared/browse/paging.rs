@@ -6,7 +6,7 @@ use rigili_bilibili::ApiError;
 use rigili_core::api_task_error_message;
 use rigili_core::runtime::spawn_api;
 
-use crate::shared::browse::list::PagedList;
+use crate::shared::browse::list::{LIST_OVERDRAW, PagedList};
 
 pub(crate) struct Page<T, M = ()> {
     pub(crate) items: Vec<T>,
@@ -51,7 +51,7 @@ impl<T, M: Default> Paged<T, M> {
             error: None,
             more_error: None,
             generation: 0,
-            scroll: PagedList::new(px(1200.)),
+            scroll: PagedList::new(LIST_OVERDRAW),
         }
     }
 }

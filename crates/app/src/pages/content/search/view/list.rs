@@ -77,7 +77,7 @@ impl SearchView {
                     let on_open = cx.listener(move |_, event: &ClickEvent, _, cx| {
                         cx.emit(OpenLive {
                             room_id,
-                            title: title.clone(),
+                            title: title.to_string(),
                             new_tab: rigili_core::opens_new_tab(event),
                         });
                     });

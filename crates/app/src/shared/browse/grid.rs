@@ -126,9 +126,7 @@ impl CardMetrics {
 fn thumbnail_width(card_width: Pixels, scale_factor: f32) -> u32 {
     const BUCKET: u32 = 32;
     const MIN_WIDTH: u32 = 160;
-    // Decoding and texture upload scale with the pixel count, so keep requests
-    // below the size a 320px card needs at 2x.
-    const MAX_WIDTH: u32 = 640;
+    const MAX_WIDTH: u32 = 480;
 
     let device_width = (card_width.as_f32() * scale_factor).ceil().max(0.) as u32;
     device_width
@@ -241,11 +239,11 @@ mod tests {
     fn thumbnails_follow_the_requested_size() {
         assert_eq!(thumbnail_width(px(50.), 1.), 160);
         assert_eq!(thumbnail_width(px(300.), 1.), 320);
-        assert_eq!(thumbnail_width(px(300.), 2.), 608);
-        assert_eq!(thumbnail_width(px(900.), 2.), 640);
+        assert_eq!(thumbnail_width(px(300.), 2.), 480);
+        assert_eq!(thumbnail_width(px(900.), 2.), 480);
 
         assert_eq!(thumb_bytes(320), 320 * 180 * 4);
-        assert_eq!(thumb_bytes(640), 640 * 360 * 4);
+        assert_eq!(thumb_bytes(480), 480 * 270 * 4);
     }
 
     #[test]

@@ -16,14 +16,14 @@ pub struct VideoCard {
     bvid: String,
     cid: Option<u64>,
     cover: String,
-    title: String,
+    title: SharedString,
     author: String,
     author_mid: Option<u64>,
-    meta: String,
-    duration: String,
-    views: String,
-    danmaku: String,
-    like: String,
+    meta: SharedString,
+    duration: SharedString,
+    views: SharedString,
+    danmaku: SharedString,
+    like: SharedString,
 }
 
 impl VideoCard {
@@ -47,6 +47,10 @@ impl VideoCard {
         &self.title
     }
 
+    pub fn title_shared(&self) -> SharedString {
+        self.title.clone()
+    }
+
     pub fn author(&self) -> &str {
         &self.author
     }
@@ -59,8 +63,16 @@ impl VideoCard {
         &self.meta
     }
 
+    pub fn meta_shared(&self) -> SharedString {
+        self.meta.clone()
+    }
+
     pub fn duration(&self) -> &str {
         &self.duration
+    }
+
+    pub fn duration_shared(&self) -> SharedString {
+        self.duration.clone()
     }
 
     pub fn cid(&self) -> Option<u64> {
@@ -71,19 +83,31 @@ impl VideoCard {
         &self.views
     }
 
+    pub fn views_shared(&self) -> SharedString {
+        self.views.clone()
+    }
+
     pub fn danmaku(&self) -> &str {
         &self.danmaku
+    }
+
+    pub fn danmaku_shared(&self) -> SharedString {
+        self.danmaku.clone()
     }
 
     pub fn like(&self) -> &str {
         &self.like
     }
 
+    pub fn like_shared(&self) -> SharedString {
+        self.like.clone()
+    }
+
     pub fn open(&self) -> OpenVideo {
         OpenVideo {
             bvid: self.bvid.clone(),
             cid: self.cid,
-            title: self.title.clone(),
+            title: self.title.to_string(),
             new_tab: false,
             episode: None,
         }
@@ -101,18 +125,18 @@ impl VideoCard {
             bvid: archive.bvid,
             cid: None,
             cover: archive.pic,
-            title: archive.title,
+            title: archive.title.into(),
             author: author.to_owned(),
             author_mid: (author_mid != 0).then_some(author_mid),
-            meta: format!("{author} · {}", format_date(archive.pubdate)),
-            duration: format_duration(archive.duration),
-            views: format_count(archive.stat.view),
+            meta: format!("{author} · {}", format_date(archive.pubdate)).into(),
+            duration: format_duration(archive.duration).into(),
+            views: format_count(archive.stat.view).into(),
             danmaku: if archive.stat.danmaku != 0 {
-                format_count(archive.stat.danmaku)
+                format_count(archive.stat.danmaku).into()
             } else {
-                String::new()
+                SharedString::default()
             },
-            like: String::new(),
+            like: SharedString::default(),
         }
     }
 }
@@ -136,14 +160,14 @@ impl From<RecommendVideo> for VideoCard {
             bvid,
             cid: (cid != 0).then_some(cid),
             cover: pic,
-            title,
+            title: title.into(),
             author: owner.name.clone(),
             author_mid: (owner.mid != 0).then_some(owner.mid),
-            meta: format!("{} · {}", owner.name, format_date(pubdate)),
-            duration: format_duration(duration),
-            views: format_count(stat.view),
-            danmaku: format_count(stat.danmaku),
-            like: format_count(stat.like),
+            meta: format!("{} · {}", owner.name, format_date(pubdate)).into(),
+            duration: format_duration(duration).into(),
+            views: format_count(stat.view).into(),
+            danmaku: format_count(stat.danmaku).into(),
+            like: format_count(stat.like).into(),
         }
     }
 }
@@ -168,14 +192,14 @@ impl From<PopularVideo> for VideoCard {
             bvid,
             cid: (cid != 0).then_some(cid),
             cover: pic,
-            title,
+            title: title.into(),
             author: owner.name.clone(),
             author_mid: (owner.mid != 0).then_some(owner.mid),
-            meta: format!("{} · {}", owner.name, format_date(pubdate)),
-            duration: format_duration(duration),
-            views: format_count(stat.view),
-            danmaku: format_count(stat.danmaku),
-            like: format_count(stat.like),
+            meta: format!("{} · {}", owner.name, format_date(pubdate)).into(),
+            duration: format_duration(duration).into(),
+            views: format_count(stat.view).into(),
+            danmaku: format_count(stat.danmaku).into(),
+            like: format_count(stat.like).into(),
         }
     }
 }
@@ -201,14 +225,14 @@ impl From<SearchVideo> for VideoCard {
             bvid,
             cid: None,
             cover: pic,
-            title,
+            title: title.into(),
             author: author.clone(),
             author_mid: (mid != 0).then_some(mid),
-            meta: format!("{} · {}", author, format_date(pubdate)),
-            duration: format_duration(duration),
-            views: format_count(play),
-            danmaku: format_count(danmaku),
-            like: format_count(like),
+            meta: format!("{} · {}", author, format_date(pubdate)).into(),
+            duration: format_duration(duration).into(),
+            views: format_count(play).into(),
+            danmaku: format_count(danmaku).into(),
+            like: format_count(like).into(),
         }
     }
 }
@@ -222,14 +246,14 @@ impl From<SpaceVideo> for VideoCard {
             bvid: video.bvid,
             cid: None,
             cover: video.pic,
-            title: video.title,
+            title: video.title.into(),
             author: video.author.clone(),
             author_mid: (video.mid != 0).then_some(video.mid),
-            meta: format!("{} · {}", video.author, format_ymd(video.created)),
-            duration: video.length,
-            views: format_count(video.play),
-            danmaku: format_count(video.video_review),
-            like: String::new(),
+            meta: format!("{} · {}", video.author, format_ymd(video.created)).into(),
+            duration: video.length.into(),
+            views: format_count(video.play).into(),
+            danmaku: format_count(video.video_review).into(),
+            like: SharedString::default(),
         }
     }
 }
@@ -243,14 +267,14 @@ impl From<FavItem> for VideoCard {
             bvid: item.bvid,
             cid: None,
             cover: item.cover,
-            title: item.title,
+            title: item.title.into(),
             author: item.upper.name.clone(),
             author_mid: (item.upper.mid != 0).then_some(item.upper.mid),
-            meta: format!("{} · {}", item.upper.name, format_date(item.pubtime)),
-            duration: format_duration(item.duration),
-            views: format_count(item.cnt_info.play),
-            danmaku: format_count(item.cnt_info.danmaku),
-            like: String::new(),
+            meta: format!("{} · {}", item.upper.name, format_date(item.pubtime)).into(),
+            duration: format_duration(item.duration).into(),
+            views: format_count(item.cnt_info.play).into(),
+            danmaku: format_count(item.cnt_info.danmaku).into(),
+            like: SharedString::default(),
         }
     }
 }
@@ -265,14 +289,14 @@ impl From<HistoryItem> for VideoCard {
             bvid: item.history.bvid,
             cid,
             cover: item.cover,
-            title: item.title,
+            title: item.title.into(),
             author: item.author_name.clone(),
             author_mid: (item.author_mid != 0).then_some(item.author_mid),
-            meta: format!("{} · {}", item.author_name, format_date(item.view_at)),
-            duration: format_duration(item.duration),
-            views: String::new(),
-            danmaku: String::new(),
-            like: String::new(),
+            meta: format!("{} · {}", item.author_name, format_date(item.view_at)).into(),
+            duration: format_duration(item.duration).into(),
+            views: SharedString::default(),
+            danmaku: SharedString::default(),
+            like: SharedString::default(),
         }
     }
 }
@@ -286,14 +310,14 @@ impl From<WatchLaterItem> for VideoCard {
             bvid: item.bvid,
             cid: (item.cid != 0).then_some(item.cid),
             cover: item.pic,
-            title: item.title,
+            title: item.title.into(),
             author: item.owner.name.clone(),
             author_mid: (item.owner.mid != 0).then_some(item.owner.mid),
-            meta: format!("{} · {}", item.owner.name, format_date(item.pubdate)),
-            duration: format_duration(item.duration),
-            views: format_count(item.stat.view),
-            danmaku: format_count(item.stat.danmaku),
-            like: format_count(item.stat.like),
+            meta: format!("{} · {}", item.owner.name, format_date(item.pubdate)).into(),
+            duration: format_duration(item.duration).into(),
+            views: format_count(item.stat.view).into(),
+            danmaku: format_count(item.stat.danmaku).into(),
+            like: format_count(item.stat.like).into(),
         }
     }
 }

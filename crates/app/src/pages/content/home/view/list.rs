@@ -8,7 +8,7 @@ use crate::shared::browse::grid::{
     card_grid_loading, card_text_height, live_card, pgc_card, thumb_bytes, video_card_root,
     with_opening_overlay,
 };
-use crate::shared::browse::list::{paged_footer, track_children_width};
+use crate::shared::browse::list::{LIST_OVERDRAW, paged_footer, track_children_width};
 use crate::shared::browse::open::OpenTargets;
 use crate::shared::ui::state_view::{Layout, empty_state, error_state};
 use rigili_bilibili::thumbnail;
@@ -117,12 +117,15 @@ impl HomeView {
         let count = rows + if footer { 1 } else { 0 };
 
         let row_height = f32::from(frame.metrics.height()).max(1.);
-        let viewport_rows =
-            (f32::from(window.viewport_size().height) / row_height).ceil() as usize + 1;
+        let rendered_rows =
+            ((f32::from(window.viewport_size().height) + 2. * f32::from(LIST_OVERDRAW))
+                / row_height)
+                .ceil() as usize
+                + 2;
         image_cache::tune(
             cx,
             window,
-            columns * viewport_rows,
+            columns * rendered_rows,
             thumb_bytes(frame.metrics.thumb_width),
         );
 

@@ -12,6 +12,7 @@ use crate::shared::ui::scroll;
 use super::paging::Paged;
 
 pub(crate) const LIST_FOOTER_HEIGHT: Pixels = px(56.);
+pub(crate) const LIST_OVERDRAW: Pixels = px(360.);
 const PAGE_GUTTER_REMS: f32 = 1.5;
 
 #[derive(Clone)]

@@ -525,7 +525,7 @@ fn collection_card(
                 .bg(placeholder)
                 .when(!card.cover.is_empty(), |this| {
                     this.child(
-                        img(thumbnail(&card.cover, 480))
+                        img(rigili_core::image_cache::cover(thumbnail(&card.cover, 480)))
                             .size_full()
                             .object_fit(ObjectFit::Cover),
                     )

@@ -79,7 +79,7 @@ impl HomeItem {
             Self::Video(video) => OpenTarget::Video(video.open()),
             Self::Live(live) => OpenTarget::Live {
                 room_id: live.room_id,
-                title: live.title.clone(),
+                title: live.title.to_string(),
             },
             Self::Pgc(pgc) => OpenTarget::Season(pgc.season_id),
         }

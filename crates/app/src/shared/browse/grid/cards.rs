@@ -7,9 +7,9 @@ pub(crate) struct LiveCard {
     pub(crate) id: SharedString,
     pub(crate) room_id: u64,
     pub(crate) cover: String,
-    pub(crate) title: String,
-    pub(crate) meta: String,
-    pub(crate) online: String,
+    pub(crate) title: SharedString,
+    pub(crate) meta: SharedString,
+    pub(crate) online: SharedString,
 }
 
 impl LiveCard {
@@ -35,9 +35,9 @@ impl From<LiveRoom> for LiveCard {
             id: SharedString::from(format!("live:{}", room.roomid)),
             room_id: room.roomid,
             cover: normalize_url(&cover),
-            title: room.title,
-            meta,
-            online: format_count(room.online),
+            title: room.title.into(),
+            meta: meta.into(),
+            online: format_count(room.online).into(),
         }
     }
 }
@@ -54,9 +54,9 @@ impl From<SearchLiveRoom> for LiveCard {
             id: SharedString::from(format!("live:{}", room.room_id)),
             room_id: room.room_id,
             cover: room.cover,
-            title: room.title,
-            meta,
-            online: format_count(room.online),
+            title: room.title.into(),
+            meta: meta.into(),
+            online: format_count(room.online).into(),
         }
     }
 }
@@ -66,11 +66,11 @@ pub(crate) struct PgcCard {
     pub(crate) id: SharedString,
     pub(crate) season_id: u64,
     pub(crate) cover: String,
-    pub(crate) title: String,
-    pub(crate) subtitle: String,
-    pub(crate) score: String,
-    pub(crate) index_show: String,
-    pub(crate) badge: Option<String>,
+    pub(crate) title: SharedString,
+    pub(crate) subtitle: SharedString,
+    pub(crate) score: SharedString,
+    pub(crate) index_show: SharedString,
+    pub(crate) badge: Option<SharedString>,
 }
 
 impl PgcCard {
@@ -85,11 +85,11 @@ impl From<PgcItem> for PgcCard {
             id: SharedString::from(format!("pgc:{}", item.season_id)),
             season_id: item.season_id,
             cover: item.cover,
-            title: item.title,
-            subtitle: item.subtitle,
-            score: item.score,
-            index_show: item.index_show,
-            badge: (!item.badge.is_empty()).then_some(item.badge),
+            title: item.title.into(),
+            subtitle: item.subtitle.into(),
+            score: item.score.into(),
+            index_show: item.index_show.into(),
+            badge: (!item.badge.is_empty()).then(|| item.badge.into()),
         }
     }
 }
@@ -100,11 +100,11 @@ impl From<SearchMedia> for PgcCard {
             id: SharedString::from(format!("pgc:{}", item.season_id)),
             season_id: item.season_id,
             cover: item.cover,
-            title: item.title,
-            subtitle: item.subtitle,
-            score: item.score,
-            index_show: item.index_show,
-            badge: item.badge,
+            title: item.title.into(),
+            subtitle: item.subtitle.into(),
+            score: item.score.into(),
+            index_show: item.index_show.into(),
+            badge: item.badge.map(SharedString::from),
         }
     }
 }

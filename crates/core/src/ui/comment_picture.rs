@@ -26,7 +26,7 @@ const PICTURE_THUMBNAIL_MAX_WIDTH: f32 = 128.;
 const PICTURE_SINGLE_MAX_WIDTH: f32 = 240.;
 const PICTURE_SINGLE_MAX_HEIGHT: f32 = 320.;
 const PICTURE_ANIMATED_MAX_WIDTH: f32 = 160.;
-const PICTURE_PIXEL_RATIO: f32 = 2.;
+const PICTURE_PIXEL_RATIO: f32 = 1.5;
 const FULL_WIDTH: u32 = 1280;
 const FULL_HEIGHT: u32 = 8192;
 const FULL_PIXELS: f32 = 6_000_000.;
@@ -109,7 +109,7 @@ fn thumbnail_url(src: &str, width: f32, native: u32) -> String {
         let width = width.min(PICTURE_ANIMATED_MAX_WIDTH);
         scaled(src, request_width(width, native, 1.))
     } else {
-        scaled_png(src, request_width(width, native, PICTURE_PIXEL_RATIO))
+        scaled(src, request_width(width, native, PICTURE_PIXEL_RATIO))
     }
 }
 
@@ -1154,7 +1154,7 @@ mod tests {
         );
         assert_eq!(
             thumbnail_url("//i0.hdslb.com/bfs/new_dyn/a.jpg", 240., 1920),
-            "https://i0.hdslb.com/bfs/new_dyn/a.jpg@480w.png"
+            "https://i0.hdslb.com/bfs/new_dyn/a.jpg@360w.webp"
         );
     }
 

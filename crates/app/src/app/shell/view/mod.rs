@@ -196,6 +196,7 @@ impl MainView {
                         .is_some_and(|playback| playback.is_for(window_id));
                     if closed {
                         this.playback = None;
+                        image_cache::clear_playback(cx);
                         cx.notify();
                     }
                 });

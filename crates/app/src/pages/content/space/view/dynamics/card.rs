@@ -243,7 +243,10 @@ impl SpaceView {
                     .rounded(radius)
                     .overflow_hidden()
                     .child(
-                        img(thumbnail(&archive.cover, 320))
+                        img(rigili_core::image_cache::cover(thumbnail(
+                            &archive.cover,
+                            320,
+                        )))
                             .size_full()
                             .object_fit(ObjectFit::Cover),
                     ),
@@ -333,7 +336,7 @@ fn dynamic_image(image: &str, count: usize, radius: Pixels) -> AnyElement {
         .rounded(radius)
         .overflow_hidden()
         .child(
-            img(thumbnail(image, 720))
+            img(rigili_core::image_cache::cover(thumbnail(image, 720)))
                 .size_full()
                 .object_fit(ObjectFit::Cover),
         )
