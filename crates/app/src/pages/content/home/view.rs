@@ -1,4 +1,6 @@
 rigili_macro::mod_prv!(feed, list);
+#[cfg(test)]
+rigili_macro::mod_prv!(scroll_tests);
 
 use std::sync::Arc;
 
@@ -55,7 +57,6 @@ impl HomeTab {
             Self::Cinema => 4,
         }
     }
-
 }
 
 pub(crate) enum HomeItem {
@@ -143,14 +144,27 @@ impl crate::shared::browse::list::ListWidth for HomeView {
 
 impl HomeView {
     pub fn new(card_focus: FocusHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::empty(card_focus, window, cx);
+        match client::get(cx) {
+            Ok(client) => {
+                view.client = Some(client);
+                view.load_tab(HomeTab::Recommend, cx);
+            }
+            Err(error) => {
+                let error = api_error_message(error);
+                for state in &mut view.tabs {
+                    state.error = Some(error.clone());
+                }
+            }
+        }
+        view
+    }
+
+    fn empty(card_focus: FocusHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let cards = CardCursor::new(card_focus);
         cards.observe(window, cx);
-        let (client, error) = match client::get(cx) {
-            Ok(client) => (Some(client), None),
-            Err(error) => (None, Some(api_error_message(error))),
-        };
-        let mut view = Self {
-            client,
+        let view = Self {
+            client: None,
             tab: HomeTab::default(),
             tabs: std::array::from_fn(|_| TabState::new()),
             opening: None,
@@ -162,18 +176,13 @@ impl HomeView {
         let weak = cx.entity().downgrade();
         for tab in HomeTab::ALL {
             let weak = weak.clone();
-            view.state(tab).scroll.set_scroll_handler(move |event, _, cx| {
-                let _ = weak.update(cx, |this, cx| this.on_list_scroll(tab, event, cx));
-            });
+            view.state(tab)
+                .scroll
+                .set_scroll_handler(move |event, _, cx| {
+                    let _ = weak.update(cx, |this, cx| this.on_list_scroll(tab, event, cx));
+                });
         }
-        match error {
-            Some(error) => {
-                for tab in HomeTab::ALL {
-                    view.state_mut(tab).error = Some(error.clone());
-                }
-            }
-            None => view.load_tab(HomeTab::Recommend, cx),
-        }
+
         view
     }
 

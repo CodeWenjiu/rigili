@@ -87,7 +87,7 @@ pub(crate) struct MediaAuthor {
 
 pub(crate) struct CardOverlay<'a> {
     pub(crate) leading: Option<(IconName, &'a str)>,
-    pub(crate) secondary: Option<(Option<IconName>, &'a str)>,
+    pub(crate) secondary: Option<(IconName, &'a str)>,
     pub(crate) trailing: Option<&'a str>,
     pub(crate) badge: Option<&'a str>,
 }
@@ -102,7 +102,7 @@ pub(crate) fn media_card(
     window: &mut Window,
     cx: &mut App,
     on_open: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+) -> Stateful<Div> {
     let MediaCard {
         id,
         cover,
@@ -266,7 +266,7 @@ pub(crate) fn media_card(
                         .left_0()
                         .right_0()
                         .items_center()
-                        .gap_3()
+                        .gap_1()
                         .px_2()
                         .pt_4()
                         .pb_1()
@@ -274,24 +274,23 @@ pub(crate) fn media_card(
                         .text_color(Hsla::white())
                         .bg(cover_scrim())
                         .when_some(overlay.leading, |this, (icon, text)| {
-                            this.child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(icon)
-                                    .child(text.to_owned()),
-                            )
+                            this.child(Icon::new(icon)).child(text.to_owned())
                         })
                         .when_some(overlay.secondary, |this, (icon, text)| {
                             this.child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .when_some(icon, |this, icon| this.child(icon))
-                                    .child(text.to_owned()),
+                                Icon::new(icon).when(overlay.leading.is_some(), |icon| icon.ml_2()),
                             )
+                            .child(text.to_owned())
                         })
-                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .flex_1()
+                                .when(
+                                    overlay.leading.is_some() || overlay.secondary.is_some(),
+                                    |this| this.ml_2(),
+                                )
+                                .when(overlay.trailing.is_some(), |this| this.mr_2()),
+                        )
                         .when_some(overlay.trailing, |this, trailing| {
                             this.child(trailing.to_owned())
                         }),
@@ -381,6 +380,21 @@ pub(crate) fn video_card<V>(
 where
     V: EventEmitter<OpenSpace> + 'static,
 {
+    video_card_root(card, kind, frame, view, window, cx, on_open).into_any_element()
+}
+
+pub(crate) fn video_card_root<V>(
+    card: &VideoCard,
+    kind: VideoCardKind,
+    frame: super::CardFrame,
+    view: CardView,
+    window: &mut Window,
+    cx: &mut Context<V>,
+    on_open: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div>
+where
+    V: EventEmitter<OpenSpace> + 'static,
+{
     let CardView {
         chrome,
         selected,
@@ -404,11 +418,11 @@ where
     let (footer_icon, secondary) = match kind {
         VideoCardKind::Default => (
             None,
-            (!danmaku.is_empty()).then_some((Some(IconName::MessageCircle), danmaku)),
+            (!danmaku.is_empty()).then_some((IconName::MessageCircle, danmaku)),
         ),
         VideoCardKind::Search => (
             Some(IconName::MonitorPlay),
-            Some((Some(IconName::ThumbsUp), card.like())),
+            Some((IconName::ThumbsUp, card.like())),
         ),
     };
 
@@ -443,7 +457,6 @@ where
         cx,
         on_open,
     )
-    .into_any_element()
 }
 
 pub(crate) fn video_card_row<V>(

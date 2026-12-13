@@ -1,7 +1,4 @@
-use std::{
-    collections::HashMap,
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 use gpui_kit::*;
 
@@ -215,7 +212,7 @@ pub fn cover_budget(visible: usize, bytes_each: usize) -> (usize, usize) {
 /// load slots stay reserved for images already on screen.
 pub fn room(cx: &mut App) -> usize {
     let covers = get(cx);
-    covers.update(cx, |cache, _| cache.room())
+    covers.read(cx).room()
 }
 
 /// Starts a cover load outside the paint path, so a scroll finds it decoded.
@@ -230,7 +227,7 @@ pub fn prefetch(cx: &mut App, window: &mut Window, uri: &str) {
 
 pub struct LruImageCache {
     entries: HashMap<u64, Entry>,
-    pending: Vec<u64>,
+    owner: WeakEntity<Self>,
     tick: u64,
     bytes: usize,
     loads: usize,
@@ -240,17 +237,27 @@ pub struct LruImageCache {
 }
 
 struct Entry {
-    resource: Resource,
-    item: Option<ImageCacheItem>,
-    loading: bool,
+    item: Item,
     used: u64,
     bytes: usize,
 }
 
-fn release_load(entry: &mut Entry, loads: &mut usize) {
-    if entry.loading {
-        entry.loading = false;
-        *loads = loads.saturating_sub(1);
+type ImageResult = Result<Arc<RenderImage>, ImageCacheError>;
+
+enum Item {
+    Loading {
+        task: Task<()>,
+        views: Vec<EntityId>,
+    },
+    Ready(ImageResult),
+}
+
+impl Item {
+    fn get(&self) -> Option<&ImageResult> {
+        match self {
+            Self::Ready(result) => Some(result),
+            Self::Loading { .. } => None,
+        }
     }
 }
 
@@ -262,11 +269,12 @@ impl LruImageCache {
         max_loads: usize,
     ) -> Entity<Self> {
         cx.new(|cx| {
-            cx.on_release(|cache: &mut Self, cx| cache.clear(cx)).detach();
+            cx.on_release(|cache: &mut Self, cx| cache.clear(cx))
+                .detach();
 
             Self {
                 entries: HashMap::new(),
-                pending: Vec::new(),
+                owner: cx.weak_entity(),
                 tick: 0,
                 bytes: 0,
                 loads: 0,
@@ -277,50 +285,37 @@ impl LruImageCache {
         })
     }
 
-    fn account_pending(&mut self) {
-        if self.pending.is_empty() {
+    fn complete(&mut self, key: u64, result: ImageResult, cx: &mut App) {
+        let Some(entry) = self.entries.get_mut(&key) else {
             return;
+        };
+        let bytes = result.as_ref().map_or(0, |image| decoded_bytes(image));
+        let Item::Loading { task, views } = std::mem::replace(&mut entry.item, Item::Ready(result))
+        else {
+            unreachable!("a load completes only once")
+        };
+        task.detach();
+        self.loads -= 1;
+        entry.bytes = bytes;
+        self.bytes += bytes;
+        self.evict(None, None, cx);
+        for view in views {
+            cx.notify(view);
         }
-        self.pending.retain(|key| {
-            let Some(entry) = self.entries.get_mut(key) else {
-                return false;
-            };
-            if entry.bytes != 0 {
-                return false;
-            }
-            let Some(item) = &entry.item else {
-                return true;
-            };
-            match item.get() {
-                Some(Ok(image)) => {
-                    entry.bytes = decoded_bytes(&image);
-                    self.bytes += entry.bytes;
-                    release_load(entry, &mut self.loads);
-                    false
-                }
-                Some(Err(_)) => {
-                    release_load(entry, &mut self.loads);
-                    false
-                }
-                None => true,
-            }
-        });
     }
 
     /// Drops every decoded image and cancels the decodes still in flight.
     pub fn clear(&mut self, cx: &mut App) {
         for (_, entry) in std::mem::take(&mut self.entries) {
-            if let Some(Ok(image)) = entry.item.as_ref().and_then(|item| item.get()) {
-                cx.drop_image(image, None);
+            if let Some(Ok(image)) = entry.item.get() {
+                cx.drop_image(image.clone(), None);
             }
         }
-        self.pending.clear();
         self.bytes = 0;
         self.loads = 0;
     }
 
-    fn evict(&mut self, keep: Option<u64>, window: &mut Window, cx: &mut App) {
-        self.account_pending();
+    fn evict(&mut self, keep: Option<u64>, mut window: Option<&mut Window>, cx: &mut App) {
         if self.bytes <= self.budget_bytes && self.entries.len() <= self.max_entries {
             return;
         }
@@ -331,19 +326,26 @@ impl LruImageCache {
             let Some(victim) = self
                 .entries
                 .iter()
-                .filter(|(key, _)| Some(**key) != keep)
+                .filter(|(key, entry)| {
+                    // Pending loads cannot free pixels. Keep one oversized image drawable.
+                    Some(**key) != keep
+                        && (self.entries.len() > self.max_entries
+                            || (entry.bytes > 0 && entry.bytes < self.bytes))
+                })
                 .min_by_key(|(_, entry)| entry.used)
                 .map(|(key, _)| *key)
             else {
                 break;
             };
-            let Some(mut entry) = self.entries.remove(&victim) else {
+            let Some(entry) = self.entries.remove(&victim) else {
                 break;
             };
             self.bytes = self.bytes.saturating_sub(entry.bytes);
-            release_load(&mut entry, &mut self.loads);
-            if let Some(Ok(image)) = entry.item.as_ref().and_then(|item| item.get()) {
-                cx.drop_image(image, Some(window));
+            if matches!(entry.item, Item::Loading { .. }) {
+                self.loads -= 1;
+            }
+            if let Some(Ok(image)) = entry.item.get() {
+                cx.drop_image(image.clone(), window.as_deref_mut());
             }
         }
     }
@@ -352,11 +354,10 @@ impl LruImageCache {
     pub fn get(&self, uri: &str) -> Option<Arc<RenderImage>> {
         let resource = Resource::Uri(SharedUri::from(uri.to_owned()));
         let key = hash(&resource);
-        self.entries.get(&key)?.item.as_ref()?.get()?.ok()
+        self.entries.get(&key)?.item.get()?.as_ref().ok().cloned()
     }
 
-    fn room(&mut self) -> usize {
-        self.account_pending();
+    fn room(&self) -> usize {
         if self.bytes > self.budget_bytes {
             0
         } else {
@@ -382,33 +383,39 @@ impl LruImageCache {
         }
         self.budget_bytes = budget_bytes;
         self.max_entries = max_entries;
-        self.evict(None, window, cx);
+        self.evict(None, Some(window), cx);
     }
 
     fn begin(&mut self, resource: &Resource, cx: &mut App) -> Option<u64> {
         let key = hash(resource);
-        self.account_pending();
         self.tick += 1;
         let used = self.tick;
-        if !self.entries.contains_key(&key) && self.loads >= self.max_loads {
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.used = used;
+            return Some(key);
+        }
+        if self.loads >= self.max_loads {
             return None;
         }
-        let entry = self.entries.entry(key).or_insert_with(|| {
-            self.pending.push(key);
+        let future = ImgResourceLoader::load(resource.clone(), cx);
+        let decode = cx.background_executor().spawn(future);
+        let owner = self.owner.clone();
+        let task = cx.spawn(async move |cx| {
+            let result = decode.await;
+            let _ = owner.update(cx, |cache, cx| cache.complete(key, result, cx));
+        });
+        self.entries.insert(
+            key,
             Entry {
-                resource: resource.clone(),
-                item: None,
-                loading: false,
+                item: Item::Loading {
+                    task,
+                    views: Vec::new(),
+                },
                 used,
                 bytes: 0,
-            }
-        });
-        entry.used = used;
-        if entry.item.is_none() && self.loads < self.max_loads {
-            entry.item = Some(ImageCacheItem::new(&entry.resource, cx));
-            entry.loading = true;
-            self.loads += 1;
-        }
+            },
+        );
+        self.loads += 1;
         Some(key)
     }
 }
@@ -422,18 +429,17 @@ impl ImageCache for LruImageCache {
     ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
         let key = self.begin(resource, cx)?;
         let entry = self.entries.get_mut(&key).expect("begun entry");
-        let loaded = entry.item.as_ref().and_then(|item| item.use_image(window));
-        if loaded.is_some() {
-            release_load(entry, &mut self.loads);
-        }
-        if entry.bytes == 0
-            && let Some(Ok(image)) = &loaded
-        {
-            entry.bytes = decoded_bytes(image);
-            self.bytes += entry.bytes;
-        }
-
-        self.evict(Some(key), window, cx);
+        let loaded = match &mut entry.item {
+            Item::Ready(result) => Some(result.clone()),
+            Item::Loading { views, .. } => {
+                let view = window.current_view();
+                if !views.contains(&view) {
+                    views.push(view);
+                }
+                None
+            }
+        };
+        self.evict(Some(key), Some(window), cx);
         loaded
     }
 }
@@ -484,9 +490,8 @@ mod tests {
         let cache = cx.update(|cx| LruImageCache::with_limits(cx, 1024 * 1024, 64, 3));
         for (index, path) in paths.iter().enumerate() {
             let resource = Resource::Path(path.clone().into());
-            let started = cx.update(|cx| {
-                cache.update(cx, |cache, cx| cache.begin(&resource, cx).is_some())
-            });
+            let started =
+                cx.update(|cx| cache.update(cx, |cache, cx| cache.begin(&resource, cx).is_some()));
             assert_eq!(started, index < 3);
         }
 
@@ -499,6 +504,77 @@ mod tests {
         drop(cache);
         cx.run_until_parked();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui_kit::test]
+    fn trims_completed_covers_without_another_frame(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = std::env::temp_dir().join(format!("rigili-idle-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("fixture directory");
+        let fixture = dir.join("cover.png");
+        RgbaImage::from_pixel(640, 360, Rgba([17, 23, 42, 255]))
+            .save(&fixture)
+            .expect("fixture");
+        let (budget, limit) = Tier::Covers.limits();
+        let batch = Tier::Covers.max_loads();
+        let cache = cx.update(|cx| LruImageCache::with_limits(cx, budget, limit, batch));
+        let mut keys = Vec::new();
+        for _ in 0..5 {
+            cx.update(|cx| {
+                cache.update(cx, |cache, cx| {
+                    for _ in 0..batch {
+                        let path = dir.join(format!("{}.png", keys.len()));
+                        std::fs::hard_link(&fixture, &path).expect("fixture link");
+                        keys.push(cache.begin(&Resource::Path(path.into()), cx).expect("slot"));
+                    }
+                })
+            });
+            cx.run_until_parked();
+        }
+        std::fs::remove_dir_all(dir).expect("remove fixtures");
+        cx.update(|cx| {
+            let cache = cache.read(cx);
+            let resident: usize = cache
+                .entries
+                .values()
+                .map(|entry| decoded_bytes(entry.item.get().unwrap().as_ref().unwrap()))
+                .sum();
+            let tile = 640 * 360 * 4;
+            eprintln!(
+                "idle bytes={resident}, entries={}, loads={}",
+                cache.entries.len(),
+                cache.loads
+            );
+            assert_eq!(resident, budget / tile * tile);
+            assert_eq!(cache.bytes, resident);
+            assert_eq!(cache.loads, 0);
+            for key in keys.iter().rev().take(budget / tile) {
+                assert!(cache.entries.contains_key(key));
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn clear_cancels_pending_and_failed_loads_release_slots(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let cache = cx.update(|cx| LruImageCache::with_limits(cx, 1024, 2, 1));
+        let missing = Resource::Embedded("missing-image-cache-fixture".into());
+        let key = cx.update(|cx| {
+            cache.update(cx, |cache, cx| {
+                let key = cache.begin(&missing, cx).expect("first load");
+                assert_eq!(cache.begin(&missing, cx), Some(key));
+                assert_eq!(cache.loads, 1);
+                cache.clear(cx);
+                assert_eq!(cache.begin(&missing, cx), Some(key));
+                key
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let cache = cache.read(cx);
+            assert_eq!((cache.loads, cache.bytes), (0, 0));
+            assert!(matches!(cache.entries[&key].item.get(), Some(Err(_))));
+        });
     }
 
     #[test]

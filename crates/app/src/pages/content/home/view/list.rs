@@ -4,8 +4,9 @@ use gpui_kit::*;
 
 use super::{HomeItem, HomeTab, HomeView};
 use crate::shared::browse::grid::{
-    CARD_GAP, CardFrame, CardGrid, CardView, CoverChrome, VideoCardKind, VideoCards, card_grid_loading,
-    card_text_height, live_card, pgc_card, thumb_bytes, video_card, with_opening_overlay,
+    CARD_GAP, CardFrame, CardGrid, CardView, CoverChrome, VideoCardKind, VideoCards,
+    card_grid_loading, card_text_height, live_card, pgc_card, thumb_bytes, video_card_root,
+    with_opening_overlay,
 };
 use crate::shared::browse::list::{paged_footer, track_children_width};
 use crate::shared::browse::open::OpenTargets;
@@ -26,6 +27,7 @@ impl HomeView {
         let state = self.state(tab);
         let start = row * columns;
         let end = (start + columns).min(state.items.len());
+        let generation = state.generation;
         let opening = self.opening;
         let selection = self.cards.index();
         let active = self.cards.active(window);
@@ -35,13 +37,18 @@ impl HomeView {
             .gap(CARD_GAP)
             .children((start..end).map(|index| {
                 let item = &state.items[index];
-                let target = item.target();
                 let selected = selection == Some(index);
                 let is_opening = item
                     .season_id()
                     .is_some_and(|season_id| opening == Some(season_id));
                 let on_open = cx.listener(move |this, event: &ClickEvent, _, cx| {
-                    this.open_target(target.clone(), rigili_core::opens_new_tab(event), cx);
+                    let state = this.state(tab);
+                    if this.tab == tab
+                        && state.is_current(generation)
+                        && let Some(item) = state.items.get(index)
+                    {
+                        this.open_target(item.target(), rigili_core::opens_new_tab(event), cx);
+                    }
                 });
                 if let HomeItem::Video(video) = item {
                     let id = video.id().clone();
@@ -50,7 +57,7 @@ impl HomeView {
                     } else {
                         CoverChrome::Hidden
                     };
-                    let card = video_card(
+                    video_card_root(
                         video,
                         VideoCardKind::Default,
                         frame,
@@ -62,14 +69,11 @@ impl HomeView {
                         window,
                         cx,
                         on_open,
-                    );
-                    div()
-                        .id(gpui_kit::ElementId::NamedInteger(id.clone(), 9))
-                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                            this.set_hovered(hovered.then(|| id.clone()), cx);
-                        }))
-                        .child(card)
-                        .into_any_element()
+                    )
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        this.set_hovered(hovered.then(|| id.clone()), cx);
+                    }))
+                    .into_any_element()
                 } else {
                     let view = CardView {
                         chrome: CoverChrome::OnHover,
