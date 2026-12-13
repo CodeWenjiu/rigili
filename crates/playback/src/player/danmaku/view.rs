@@ -23,11 +23,13 @@ pub(super) struct DanmakuFrame {
     scroll_seconds: f64,
     opacity: f32,
     enabled: bool,
+    synced_revision: Option<u64>,
     shaped: HashMap<u64, ShapedDanmaku>,
     rendered: HashMap<u64, (f32, f32)>,
 }
 
 struct DanmakuItem {
+    uid: u64,
     id: u64,
     text: SharedString,
     font_size: f32,
@@ -39,7 +41,7 @@ struct DanmakuItem {
 }
 
 #[derive(Clone, Copy)]
-struct DanmakuClock {
+pub(super) struct DanmakuClock {
     media_time: f64,
     at: Instant,
     speed: f64,
@@ -47,11 +49,32 @@ struct DanmakuClock {
 }
 
 impl DanmakuClock {
-    fn time(self) -> f64 {
+    pub(super) fn paused_at(time: f64) -> Self {
+        Self {
+            media_time: time,
+            at: Instant::now(),
+            speed: 1.,
+            playing: false,
+        }
+    }
+
+    pub(super) fn playing(self) -> bool {
+        self.playing
+    }
+
+    pub(super) fn speed(self) -> f64 {
+        self.speed.max(0.01)
+    }
+
+    pub(super) fn set_playing(&mut self, playing: bool) {
+        self.playing = playing;
+    }
+
+    pub(super) fn time(self) -> f64 {
         self.time_at(Instant::now())
     }
 
-    fn time_at(self, now: Instant) -> f64 {
+    pub(super) fn time_at(self, now: Instant) -> f64 {
         if self.playing {
             self.media_time + now.saturating_duration_since(self.at).as_secs_f64() * self.speed
         } else {
@@ -59,21 +82,26 @@ impl DanmakuClock {
         }
     }
 
-    fn anchor(&mut self, time: f64, speed: f64, playing: bool, at: Instant) {
+    pub(super) fn anchor(&mut self, time: f64, speed: f64, playing: bool, at: Instant) {
         self.media_time = time;
         self.at = at;
         self.speed = speed;
         self.playing = playing;
     }
 
-    fn follow(&mut self, time: f64, speed: f64, playing: bool, at: Instant) {
+    pub(super) fn follow(&mut self, time: f64, speed: f64, playing: bool, at: Instant) -> bool {
         if playing != self.playing || (speed - self.speed).abs() > 1e-3 || !playing {
+            let changed = playing != self.playing
+                || (speed - self.speed).abs() > 1e-3
+                || (time - self.media_time).abs() > 1e-3;
             self.anchor(time, speed, playing, at);
-            return;
+            return changed;
         }
         if (time - self.time_at(at)).abs() > RESYNC_SECONDS {
             self.anchor(time, speed, playing, at);
+            return true;
         }
+        false
     }
 }
 
@@ -97,16 +125,12 @@ impl DanmakuFrame {
     pub(super) fn new(font_family: SharedString) -> Self {
         Self {
             items: Vec::new(),
-            clock: DanmakuClock {
-                media_time: 0.,
-                at: Instant::now(),
-                speed: 1.,
-                playing: false,
-            },
+            clock: DanmakuClock::paused_at(0.),
             font_family,
             scroll_seconds: 8.,
             opacity: 1.,
             enabled: true,
+            synced_revision: None,
             shaped: HashMap::new(),
             rendered: HashMap::new(),
         }
@@ -130,11 +154,18 @@ impl DanmakuFrame {
             Instant::now(),
         );
 
+        let revision = state.revision();
+        if self.synced_revision == Some(revision) {
+            return;
+        }
+        self.synced_revision = Some(revision);
+
         self.items.clear();
         if settings.enabled {
             self.items
                 .extend(state.active().iter().filter(|item| item.frozen.is_none()).map(
                     |item| DanmakuItem {
+                        uid: item.uid,
                         id: item.id,
                         text: item.text.clone(),
                         font_size: item.font_size,
@@ -147,24 +178,27 @@ impl DanmakuFrame {
                 ));
         }
 
-        let active: HashSet<u64> = state.active().iter().map(|item| item.id).collect();
-        self.shaped.retain(|id, _| active.contains(id));
-        self.rendered.retain(|id, _| active.contains(id));
+        if !self.shaped.is_empty() || !self.rendered.is_empty() {
+            let active: HashSet<u64> = state.active().iter().map(|item| item.uid).collect();
+            self.shaped.retain(|uid, _| active.contains(uid));
+            self.rendered.retain(|uid, _| active.contains(uid));
+        }
     }
 
     pub(super) fn clear(&mut self) {
         self.items.clear();
         self.shaped.clear();
         self.rendered.clear();
+        self.synced_revision = None;
         self.clock.playing = false;
     }
 
-    pub(super) fn rendered_geometry(&self, id: u64) -> Option<(f32, f32)> {
-        self.rendered.get(&id).copied()
+    pub(super) fn rendered_geometry(&self, uid: u64) -> Option<(f32, f32)> {
+        self.rendered.get(&uid).copied()
     }
 
     pub(super) fn jump_to(&mut self, time: f64) {
-        let speed = self.clock.speed.max(0.01);
+        let speed = self.clock.speed();
         let playing = self.clock.playing;
         self.clock.anchor(time, speed, playing, Instant::now());
     }
@@ -197,6 +231,7 @@ fn paint(
     if width <= 0. {
         return;
     }
+    let scale = window.scale_factor().max(1.0);
     let now = frame.clock.time();
     let theme = cx.theme();
     let badge = theme.primary;
@@ -213,11 +248,17 @@ fn paint(
     } = &mut *frame;
     let animating = clock.playing && items.iter().any(|item| item.scroll);
 
+    // Moving text over video does not benefit from RGB subpixel glyphs and would
+    // otherwise quadruple atlas uploads and CPU rasterization across x subpixels.
+    let previous_text_mode = cx.text_rendering_mode();
+    cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
+
     // Deferred draws land on the compositor overlay above the native video and
     // the info panel, and a canvas does not clip its own paint, so the layer
     // needs an explicit mask to stay inside the player.
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         for item in items.iter() {
+            let _ = item.id;
             let key = ShapeKey {
                 font_size: item.font_size,
                 color: item.color,
@@ -226,19 +267,20 @@ fn paint(
                 badge,
                 badge_foreground,
             };
-            let shaped = shaped.entry(item.id).or_insert_with(|| {
+            let shaped = shaped.entry(item.uid).or_insert_with(|| {
                 shape(item.text.clone(), key, font_family, window)
             });
             if shaped.key != key {
                 *shaped = shape(item.text.clone(), key, font_family, window);
             }
 
-            let x = if item.scroll {
+            let raw_x = if item.scroll {
                 scroll_x(width, shaped.width, item.start, now, *scroll_seconds)
             } else {
                 (width - shaped.width) / 2.
             };
-            rendered.insert(item.id, (x, shaped.width));
+            let x = (raw_x * scale).round() / scale;
+            rendered.insert(item.uid, (x, shaped.width));
             if x > width || x + shaped.width < 0. {
                 continue;
             }
@@ -254,6 +296,8 @@ fn paint(
             );
         }
     });
+
+    cx.set_text_rendering_mode(previous_text_mode);
 
     if animating {
         window.request_animation_frame();
@@ -327,7 +371,13 @@ fn run(text: &str, font_family: &SharedString, color: Hsla) -> TextRun {
     }
 }
 
-fn scroll_x(width: f32, text_width: f32, start: f64, now: f64, scroll_seconds: f64) -> f32 {
+pub(super) fn scroll_x(
+    width: f32,
+    text_width: f32,
+    start: f64,
+    now: f64,
+    scroll_seconds: f64,
+) -> f32 {
     let elapsed = (now - start).max(0.) as f32;
     width - elapsed / scroll_seconds as f32 * (width + text_width)
 }
@@ -432,6 +482,7 @@ mod tests {
             text: "hello".into(),
         }]));
         state.update(0.5, 640., 360.);
+        let uid = state.active()[0].uid;
 
         let frame = Rc::new(RefCell::new(DanmakuFrame::new("sans".into())));
         frame.borrow_mut().sync(&state, 0.5, 1., true);
@@ -459,7 +510,7 @@ mod tests {
         .expect("render uploader danmaku");
 
         assert!(
-            frame.borrow().rendered_geometry(1).is_some(),
+            frame.borrow().rendered_geometry(uid).is_some(),
             "an uploader danmaku must paint with its badge"
         );
     }
@@ -483,6 +534,7 @@ mod tests {
             text: "hello\nworld".into(),
         }]));
         state.update(0.5, 640., 360.);
+        let uid = state.active()[0].uid;
 
         let frame = Rc::new(RefCell::new(DanmakuFrame::new("sans".into())));
         frame.borrow_mut().sync(&state, 0.5, 1., true);
@@ -511,7 +563,7 @@ mod tests {
         .expect("render danmaku");
 
         assert!(
-            frame.borrow().rendered_geometry(1).is_some(),
+            frame.borrow().rendered_geometry(uid).is_some(),
             "a painted danmaku must expose where it landed"
         );
     }

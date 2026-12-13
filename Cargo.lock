@@ -6257,8 +6257,11 @@ dependencies = [
 name = "rigili_playback"
 version = "0.1.0"
 dependencies = [
+ "cosmic-text",
+ "glow",
  "gpui-kit",
  "image",
+ "khronos-egl",
  "raw-window-handle",
  "rigili_bilibili",
  "rigili_core",

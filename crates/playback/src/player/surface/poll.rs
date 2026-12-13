@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::slider::*;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -86,12 +87,15 @@ impl PlayerView {
             if next.duration > 0.0 && (next.duration - self.progress_max).abs() > 0.5 {
                 self.rebuild_progress(next.duration, next.time_pos, window, cx);
             }
-            if self.seeking.is_none() {
+            if self.seeking.is_none()
+                && (self.controls_visible
+                    || next.time_pos.floor() != self.status.time_pos.floor())
+            {
                 self.progress.update(cx, |state, cx| {
                     state.set_value(next.time_pos as f32, window, cx);
                 });
             }
-            if !self.volume_dragging {
+            if !self.volume_dragging && (next.volume - self.status.volume).abs() > 1e-3 {
                 self.volume.update(cx, |state, cx| {
                     state.set_value(next.volume as f32, window, cx);
                 });
@@ -123,6 +127,12 @@ impl PlayerView {
             .set_playing(self.status.phase == PlaybackPhase::Playing && !self.status.paused);
         self.danmaku_demand.set_position(self.playback_time());
 
+        let theme = cx.theme();
+        self.danmaku_layer
+            .set_theme(theme.primary, theme.primary_foreground);
+        let native_allowed = self.status.error.is_none()
+            && !matches!(self.status.phase, PlaybackPhase::Idle | PlaybackPhase::Ended);
+        changed |= self.danmaku_layer.set_native_allowed(native_allowed);
         changed |= self.pump_danmaku();
         self.sync_danmaku_like(cx);
 

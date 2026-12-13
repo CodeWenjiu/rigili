@@ -86,34 +86,39 @@ impl PlayerView {
     }
 
     pub(super) fn sync_native_bounds(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if !self.native_requested || self.native_failed {
-            return;
-        }
-        let Some(area) = self.video_bounds.get() else {
-            return;
-        };
-        if self.status.video_size.is_none() {
-            return;
-        }
-        let bounds = area.to_device_pixels(window.scale_factor());
-        if self.native_bounds == Some(bounds) {
-            return;
-        }
-        self.native_bounds = Some(bounds);
-        let Some(native) = &self.native else {
-            return;
-        };
-        if let Ok(surface) = native.composition.platform_surface() {
-            if surface.set_bounds(bounds).is_err() {
-                self.native_failed = true;
-                self.native_requested = false;
-                self.player.set_native_output(false);
-                let _ = surface.set_visible(false);
-                return;
+        let area = self.video_bounds.get();
+        let scale = window.scale_factor();
+        let mut notify = self.danmaku_layer.sync_native_bounds(
+            area,
+            scale,
+            window.refresh_interval(cx),
+        );
+        if self.native_requested
+            && !self.native_failed
+            && let Some(area) = area
+            && self.status.video_size.is_some()
+        {
+            let bounds = area.to_device_pixels(scale);
+            if self.native_bounds != Some(bounds) {
+                self.native_bounds = Some(bounds);
+                if let Some(native) = &self.native
+                    && let Ok(surface) = native.composition.platform_surface()
+                {
+                    if surface.set_bounds(bounds).is_err() {
+                        self.native_failed = true;
+                        self.native_requested = false;
+                        self.player.set_native_output(false);
+                        let _ = surface.set_visible(false);
+                    } else {
+                        native.output.commit();
+                        notify = true;
+                    }
+                }
             }
-            native.output.commit();
         }
-        cx.notify();
+        if notify {
+            cx.notify();
+        }
     }
 }
 

@@ -32,6 +32,9 @@ tokio = "1"
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = "0.3"
+cosmic-text = "0.19"
+glow = "0.17"
+khronos-egl = { version = "6", features = ["dynamic"] }
 rigili_macro = { path = "crates/macro" }
 rigili_bilibili = { path = "crates/bilibili" }
 rigili_core = { path = "crates/core" }

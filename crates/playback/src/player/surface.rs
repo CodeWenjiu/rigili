@@ -204,8 +204,15 @@ impl PlayerView {
             |this, _, event: &SliderEvent, window, cx| this.on_volume(event, window, cx),
         )];
         let volume_popup = cx.new(|cx| VolumePopup::new(volume.clone(), cx));
-        let font_family = cx.theme().font_family.clone();
-        let danmaku_layer = danmaku::DanmakuLayer::new(persisted.danmaku, font_family);
+        let (font_family, badge_bg, badge_fg) = {
+            let theme = cx.theme();
+            (
+                theme.font_family.clone(),
+                theme.primary,
+                theme.primary_foreground,
+            )
+        };
+        let mut danmaku_layer = danmaku::DanmakuLayer::new(persisted.danmaku, font_family);
 
         let progress_sub = Some(cx.subscribe_in(
             &progress,
@@ -269,6 +276,15 @@ impl PlayerView {
         let mut status = (*status_source).clone();
         status.speed = speed;
         let native = create_native_surface(window);
+        if native.is_some() {
+            danmaku_layer.attach_native(
+                window,
+                native.as_ref().map(|surface| surface.composition.id()),
+                badge_bg,
+                badge_fg,
+                window.refresh_interval(cx),
+            );
+        }
 
         Self {
             player,

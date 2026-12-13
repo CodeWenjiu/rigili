@@ -34,9 +34,12 @@ pub(super) struct DanmakuState {
     font_family: SharedString,
     up_hash: Option<u32>,
     dirty: bool,
+    next_uid: u64,
+    revision: u64,
 }
 
 pub(super) struct ActiveDanmaku {
+    pub(super) uid: u64,
     pub(super) id: u64,
     pub(super) text: SharedString,
     pub(super) font_size: f32,
@@ -55,6 +58,7 @@ pub(super) struct ActiveDanmaku {
 }
 
 pub(super) struct Pinned<'a> {
+    pub(super) uid: u64,
     pub(super) id: u64,
     pub(super) text: &'a str,
     pub(super) font_family: &'a SharedString,
@@ -76,11 +80,20 @@ impl DanmakuState {
         }
     }
 
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub(super) fn set_sorted(&mut self, items: Arc<Vec<Danmaku>>) {
         self.items = items;
         let time = self.last_time.unwrap_or(0.);
         self.cursor = self.items.partition_point(|item| item.time < time);
         self.dirty = true;
+        self.bump_revision();
     }
 
     pub(super) fn set_up_mid(&mut self, mid: u64) {
@@ -95,11 +108,13 @@ impl DanmakuState {
         self.lanes.fill(0.);
         self.up_hash = None;
         self.dirty = true;
+        self.bump_revision();
     }
 
     pub(super) fn seek(&mut self, time: f64) {
         self.reset_at(time);
         self.dirty = true;
+        self.bump_revision();
     }
 
     fn active_limit(&self) -> usize {
@@ -125,6 +140,7 @@ impl DanmakuState {
     pub(super) fn pinned(&self) -> Option<Pinned<'_>> {
         let item = self.active.iter().find(|item| item.frozen.is_some())?;
         Some(Pinned {
+            uid: item.uid,
             id: item.id,
             text: item.text.as_str(),
             font_family: &self.font_family,
@@ -162,9 +178,11 @@ impl DanmakuState {
             *slot = f64::INFINITY;
         }
         self.dirty = true;
+        self.bump_revision();
         true
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn set_pinned_geometry(&mut self, id: u64, x: f32, width: f32) {
         if let Some(item) = self
             .active
@@ -174,6 +192,20 @@ impl DanmakuState {
             item.position.0 = x;
             item.width = width;
             self.dirty = true;
+            self.bump_revision();
+        }
+    }
+
+    pub(super) fn set_pinned_geometry_by_uid(&mut self, uid: u64, x: f32, width: f32) {
+        if let Some(item) = self
+            .active
+            .iter_mut()
+            .find(|item| item.uid == uid && item.frozen.is_some())
+        {
+            item.position.0 = x;
+            item.width = width;
+            self.dirty = true;
+            self.bump_revision();
         }
     }
 
@@ -182,6 +214,7 @@ impl DanmakuState {
             item.liked = liked;
             item.likes = likes;
             self.dirty = true;
+            self.bump_revision();
         }
     }
 
@@ -207,6 +240,7 @@ impl DanmakuState {
             *slot = free_at;
         }
         self.dirty = true;
+        self.bump_revision();
         true
     }
 
@@ -225,12 +259,14 @@ impl DanmakuState {
                 self.cursor = self.items.partition_point(|item| item.time < time);
             }
             self.dirty = true;
+            self.bump_revision();
             return;
         }
         self.active.clear();
         self.apply_metrics();
         self.reset_at(time);
         self.dirty = true;
+        self.bump_revision();
     }
 
     fn apply_metrics(&mut self) {
@@ -295,6 +331,7 @@ impl DanmakuState {
 
         let mut active = std::mem::take(&mut self.active);
         let mut changed = std::mem::take(&mut self.dirty);
+        let mut structural = false;
 
         if resized {
             for item in active.iter_mut() {
@@ -303,6 +340,7 @@ impl DanmakuState {
             self.apply_metrics();
             self.layout_active(&mut active, time, width);
             changed = true;
+            structural = true;
         }
 
         let previous = self.last_time;
@@ -320,6 +358,7 @@ impl DanmakuState {
                 self.reset_at(time);
                 active.clear();
                 changed = true;
+                structural = true;
             }
         }
         self.last_time = Some(time);
@@ -334,7 +373,10 @@ impl DanmakuState {
         }
         let before = active.len();
         active.retain(|item| item.frozen.is_some() || time < item.expires);
-        changed |= active.len() != before;
+        if active.len() != before {
+            changed = true;
+            structural = true;
+        }
         if previous.is_some_and(|last| (time - last).abs() >= TIME_EPSILON)
             && active
                 .iter()
@@ -364,6 +406,7 @@ impl DanmakuState {
             let item = item.clone();
             if self.spawn(&item, time, width, &mut active) {
                 changed = true;
+                structural = true;
                 spawned += 1;
                 if spawned >= MAX_SPAWN_PER_UPDATE {
                     break;
@@ -371,6 +414,9 @@ impl DanmakuState {
             }
         }
 
+        if structural {
+            self.bump_revision();
+        }
         self.active = active;
         changed
     }
@@ -415,7 +461,9 @@ impl DanmakuState {
             }
         };
 
+        self.next_uid = self.next_uid.wrapping_add(1);
         active.push(ActiveDanmaku {
+            uid: self.next_uid,
             id: item.id,
             text: item.text.replace(['\n', '\r'], " ").into(),
             font_size,
@@ -887,5 +935,44 @@ mod tests {
 
         state.update(0.0, 1280., 720.);
         assert!(state.pinned().is_none());
+    }
+
+    #[test]
+    fn revision_stays_stable_while_scrolling_and_live_uids_remain_unique() {
+        let mut state = DanmakuState::with_settings(DanmakuSettings::default(), "sans".into());
+        state.set_sorted(Arc::new(vec![
+            Danmaku {
+                id: 0,
+                time: 0.0,
+                mode: DanmakuMode::Scroll,
+                font_size: 25,
+                color: 0x00ff_ffff,
+                likes: 0,
+                mid_hash: None,
+                text: "live one".into(),
+            },
+            Danmaku {
+                id: 0,
+                time: 0.0,
+                mode: DanmakuMode::Scroll,
+                font_size: 25,
+                color: 0x00ff_ffff,
+                likes: 0,
+                mid_hash: None,
+                text: "live two".into(),
+            },
+        ]));
+        state.update(0.1, 640., 360.);
+        assert_eq!(state.active().len(), 2);
+        assert_ne!(state.active()[0].uid, state.active()[1].uid);
+
+        let rev = state.revision();
+        state.update(0.5, 640., 360.);
+        state.update(1.0, 640., 360.);
+        assert_eq!(state.revision(), rev);
+
+        let (x, y) = state.active()[0].position;
+        assert!(state.pin_at(x + 2., y + 2., 1.0, false));
+        assert_ne!(state.revision(), rev);
     }
 }

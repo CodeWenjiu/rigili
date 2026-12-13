@@ -1,12 +1,11 @@
-rigili_macro::mod_prv!(state);
-rigili_macro::mod_prv!(view);
+rigili_macro::mod_prv!(native, state, view);
 rigili_macro::mod_pub!(super, bar, feed, live);
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
@@ -27,6 +26,7 @@ use rigili_core::toast;
 use crate::player::surface::{OVERLAY_FOREGROUND, PlayerView};
 use crate::settings::DanmakuSettings;
 
+use self::native::NativeDanmaku;
 use self::state::DanmakuState;
 use self::view::DanmakuFrame;
 
@@ -143,24 +143,101 @@ pub(super) struct DanmakuPin {
 pub(super) struct DanmakuLayer {
     state: DanmakuState,
     frame: Rc<RefCell<DanmakuFrame>>,
+    native: Option<NativeDanmaku>,
+    font_family: SharedString,
     playing: bool,
     speed: f64,
+    allow_native_visible: bool,
+    badge_bg: Hsla,
+    badge_fg: Hsla,
 }
 
 impl DanmakuLayer {
     pub(super) fn new(settings: DanmakuSettings, font_family: SharedString) -> Self {
         let frame = Rc::new(RefCell::new(DanmakuFrame::new(font_family.clone())));
         Self {
-            state: DanmakuState::with_settings(settings, font_family),
+            state: DanmakuState::with_settings(settings, font_family.clone()),
             frame,
+            native: None,
+            font_family,
             playing: false,
             speed: 1.,
+            allow_native_visible: true,
+            badge_bg: rgb(0xfb7299).into(),
+            badge_fg: rgb(0xffffff).into(),
         }
+    }
+
+    pub(super) fn attach_native(
+        &mut self,
+        window: &mut Window,
+        video_surface: Option<CompositionSurfaceId>,
+        badge_bg: Hsla,
+        badge_fg: Hsla,
+        refresh_interval: Option<Duration>,
+    ) {
+        self.badge_bg = badge_bg;
+        self.badge_fg = badge_fg;
+        self.native = NativeDanmaku::new(
+            window,
+            video_surface,
+            self.font_family.clone(),
+            badge_bg,
+            badge_fg,
+            refresh_interval,
+        );
+    }
+
+    pub(super) fn set_theme(&mut self, badge_bg: Hsla, badge_fg: Hsla) {
+        self.badge_bg = badge_bg;
+        self.badge_fg = badge_fg;
+    }
+
+    pub(super) fn set_native_allowed(&mut self, allowed: bool) -> bool {
+        self.allow_native_visible = allowed;
+        if !allowed
+            && let Some(native) = &mut self.native
+        {
+            return native.set_visible(false);
+        }
+        false
+    }
+
+    pub(super) fn sync_native_bounds(
+        &mut self,
+        area: Option<Bounds<Pixels>>,
+        scale: f32,
+        refresh_interval: Option<Duration>,
+    ) -> bool {
+        let Some(native) = &mut self.native else {
+            return false;
+        };
+        native.set_frame_interval(refresh_interval);
+        native.sync_bounds(area, scale)
     }
 
     pub(super) fn update(&mut self, time: f64, width: f32, height: f32) -> bool {
         let visible = self.state.settings().enabled;
         let changed = self.state.update(time, width, height);
+        if self.native.as_ref().is_some_and(NativeDanmaku::failed) {
+            self.native = None;
+            self.frame
+                .borrow_mut()
+                .sync(&self.state, time, self.speed, self.playing);
+            return visible;
+        }
+        if let Some(native) = &mut self.native {
+            return native.sync(
+                &self.state,
+                time,
+                self.speed,
+                self.playing,
+                self.allow_native_visible,
+                self.badge_bg,
+                self.badge_fg,
+                false,
+            );
+        }
         self.sync_view(time);
         visible && changed
     }
@@ -175,6 +252,9 @@ impl DanmakuLayer {
     }
 
     pub(super) fn view(&self) -> Option<AnyElement> {
+        if self.native.is_some() {
+            return None;
+        }
         self.state
             .settings()
             .enabled
@@ -182,6 +262,19 @@ impl DanmakuLayer {
     }
 
     fn sync_view(&mut self, time: f64) {
+        if let Some(native) = &mut self.native {
+            native.sync(
+                &self.state,
+                time,
+                self.speed,
+                self.playing,
+                self.allow_native_visible,
+                self.badge_bg,
+                self.badge_fg,
+                true,
+            );
+            return;
+        }
         self.frame
             .borrow_mut()
             .sync(&self.state, time, self.speed, self.playing);
@@ -189,6 +282,9 @@ impl DanmakuLayer {
 
     pub(super) fn clear(&mut self) {
         self.state.clear();
+        if let Some(native) = &mut self.native {
+            native.clear();
+        }
         self.frame.borrow_mut().clear();
     }
 
@@ -203,6 +299,9 @@ impl DanmakuLayer {
 
     pub(super) fn seek(&mut self, time: f64) {
         self.state.seek(time);
+        if let Some(native) = &mut self.native {
+            native.jump_to(time);
+        }
         self.frame.borrow_mut().jump_to(time);
         self.sync_view(time);
     }
@@ -223,18 +322,28 @@ impl DanmakuLayer {
     fn pin_at(&mut self, x: f32, y: f32, time: f64, hold: bool) -> bool {
         let changed = self.state.pin_at(x, y, time, hold);
         if changed {
-            let pinned = self.state.pinned().map(|pin| pin.id);
-            if let Some(id) = pinned
-                && let Some((x, width)) = self.frame.borrow().rendered_geometry(id)
-            {
-                self.state.set_pinned_geometry(id, x, width);
+            let pinned = self.state.pinned().map(|pin| pin.uid);
+            if let Some(uid) = pinned {
+                let geometry = self
+                    .native
+                    .as_ref()
+                    .and_then(|native| native.rendered_geometry(&self.state, uid))
+                    .or_else(|| self.frame.borrow().rendered_geometry(uid));
+                if let Some((x, width)) = geometry {
+                    self.state.set_pinned_geometry_by_uid(uid, x, width);
+                }
             }
+            self.sync_view(time);
         }
         changed
     }
 
     fn unpin(&mut self, time: f64) -> bool {
-        self.state.unpin(time)
+        let changed = self.state.unpin(time);
+        if changed {
+            self.sync_view(time);
+        }
+        changed
     }
 
     fn set_liked(&mut self, id: u64, liked: bool, likes: u32) {
@@ -553,7 +662,7 @@ impl PlayerView {
             ..Default::default()
         };
         let (left, top) = pin.position;
-        let id = ElementId::NamedInteger("danmaku-pinned".into(), pin.id);
+        let id = ElementId::NamedInteger("danmaku-pinned".into(), pin.uid);
         let text_bounds = self.pin_bounds.clone();
         let mut text = div()
             .absolute()

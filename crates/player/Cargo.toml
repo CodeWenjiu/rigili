@@ -10,5 +10,5 @@ repository.workspace = true
 rigili_macro.workspace = true
 rigili_monitor.workspace = true
 thiserror.workspace = true
-glow = "0.17"
-khronos-egl = { version = "6", features = ["dynamic"] }
+glow.workspace = true
+khronos-egl.workspace = true
