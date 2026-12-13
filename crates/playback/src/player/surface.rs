@@ -688,6 +688,7 @@ impl PlayerView {
         self.subtitle_drag = None;
         self.subtitle_cue = None;
         self.subtitle_bounds.set(None);
+        self.clear_danmaku(cx);
         self.native_bounds = None;
         self.native_requested = self.native.is_some() && !self.native_failed;
         if self.native_requested {

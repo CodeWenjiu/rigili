@@ -129,10 +129,6 @@ impl DanmakuState {
         &self.active
     }
 
-    pub(super) fn last_time(&self) -> f64 {
-        self.last_time.unwrap_or(0.)
-    }
-
     pub(super) fn active_count(&self) -> usize {
         self.active.len()
     }

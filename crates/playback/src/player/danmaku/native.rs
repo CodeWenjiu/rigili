@@ -71,6 +71,8 @@ struct SharedState {
     stop: bool,
     failed: bool,
     visible: bool,
+    frame_ready: bool,
+    clear_surface: bool,
     release_vram: bool,
     dirty: bool,
     immediate: bool,
@@ -128,6 +130,7 @@ pub(super) struct NativeDanmaku {
     worker: DanmakuWorkerHandle,
     composition: WindowCompositionSurface,
     visible: bool,
+    surface_mapped: bool,
     bounds: Option<Bounds<DevicePixels>>,
     scale: f32,
     synced_revision: Option<u64>,
@@ -188,6 +191,8 @@ impl NativeDanmaku {
                 stop: false,
                 failed: false,
                 visible: false,
+                frame_ready: false,
+                clear_surface: false,
                 release_vram: false,
                 dirty: false,
                 immediate: false,
@@ -234,6 +239,7 @@ impl NativeDanmaku {
                 },
                 composition: surface,
                 visible: false,
+                surface_mapped: false,
                 bounds: None,
                 scale,
                 synced_revision: None,
@@ -318,14 +324,42 @@ impl NativeDanmaku {
         true
     }
 
+    pub(super) fn pending_map(&self) -> bool {
+        self.visible && !self.surface_mapped
+    }
+
+    fn map_surface(&mut self) -> bool {
+        if self.surface_mapped {
+            return false;
+        }
+        self.surface_mapped = true;
+        if let Ok(surface) = self.composition.platform_surface() {
+            let _ = surface.set_visible(true);
+        }
+        true
+    }
+
+    fn unmap_surface(&mut self) -> bool {
+        if !self.surface_mapped {
+            return false;
+        }
+        self.surface_mapped = false;
+        if let Ok(surface) = self.composition.platform_surface() {
+            let _ = surface.set_visible(false);
+        }
+        true
+    }
+
     pub(super) fn set_visible(&mut self, visible: bool) -> bool {
         if self.visible == visible {
             return false;
         }
         self.visible = visible;
-        if let Ok(surface) = self.composition.platform_surface() {
-            let _ = surface.set_visible(visible);
-        }
+        let map_changed = if visible {
+            false
+        } else {
+            self.unmap_surface()
+        };
         {
             let mut state = self
                 .worker
@@ -334,15 +368,17 @@ impl NativeDanmaku {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.visible = visible;
+            state.frame_ready = false;
             if visible {
                 state.dirty = true;
                 state.immediate = true;
             } else {
+                state.clear_surface = true;
                 state.release_vram = true;
             }
         }
         self.worker.signal.wake.notify_one();
-        true
+        map_changed
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -365,8 +401,13 @@ impl NativeDanmaku {
         let speed = speed.max(0.01);
         let badge = (hsla_to_rgba8(badge_bg), hsla_to_rgba8(badge_fg));
         let revision = danmaku.revision();
-        let want_visible = allow_visible && enabled && self.bounds.is_some();
+        let has_drawable = enabled && danmaku.active().iter().any(|item| item.frozen.is_none());
+        // Keep the subsurface warm across brief empty gaps during playback, but
+        // stay hidden after a clear/disable until new danmaku are ready to draw.
+        let want_visible =
+            allow_visible && enabled && self.bounds.is_some() && (self.visible || has_drawable);
 
+        let visibility_changed = self.visible != want_visible;
         let items_changed = self.synced_revision != Some(revision);
         let meta_changed = (self.synced_opacity - opacity).abs() > 1e-4
             || (self.synced_scroll_seconds - scroll_seconds).abs() > 1e-4
@@ -375,26 +416,42 @@ impl NativeDanmaku {
             || (self.synced_speed - speed).abs() > 1e-3
             || self.synced_badge != badge;
 
-        let visibility_changed = self.set_visible(want_visible);
-
-        if !items_changed && !meta_changed {
-            // Re-anchor only if the engine clock jumped beyond the jitter window.
-            let mut state = self
-                .worker
-                .signal
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let jumped = state.clock.follow(time, speed, active_playing, Instant::now());
-            if jumped || immediate {
-                state.dirty = true;
-                state.immediate = true;
-                drop(state);
+        if !visibility_changed && !items_changed && !meta_changed {
+            if !self.visible {
+                return false;
+            }
+            let (should_map, should_wake) = {
+                let mut state = self
+                    .worker
+                    .signal
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let jumped = state
+                    .clock
+                    .follow(time, speed, active_playing, Instant::now());
+                let wake = jumped || immediate;
+                if wake {
+                    state.dirty = true;
+                    state.immediate = true;
+                }
+                (!self.surface_mapped && state.frame_ready, wake)
+            };
+            if should_wake {
                 self.worker.signal.wake.notify_one();
             }
-            return visibility_changed;
+            return should_map && self.map_surface();
         }
 
+        let showing = visibility_changed && want_visible;
+        let hiding = visibility_changed && !want_visible;
+        let mut map_changed = false;
+
+        if hiding {
+            map_changed |= self.unmap_surface();
+        }
+
+        self.visible = want_visible;
         self.synced_revision = Some(revision);
         self.synced_opacity = opacity;
         self.synced_scroll_seconds = scroll_seconds;
@@ -403,8 +460,8 @@ impl NativeDanmaku {
         self.synced_speed = speed;
         self.synced_badge = badge;
 
-        let new_items = items_changed.then(|| {
-            if enabled {
+        let new_items = (items_changed || showing).then(|| {
+            if want_visible {
                 danmaku
                     .active()
                     .iter()
@@ -425,33 +482,67 @@ impl NativeDanmaku {
             }
         });
 
-        let should_wake = {
+        let (should_wake, should_map) = {
             let mut state = self
                 .worker
                 .signal
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let was_animating = state.clock.playing() && state.items.iter().any(|item| item.scroll);
+            let was_animating =
+                state.visible && state.clock.playing() && state.items.iter().any(|item| item.scroll);
+            state.visible = want_visible;
             state.opacity = opacity;
             state.scroll_seconds = scroll_seconds;
             state.badge_bg = badge.0;
             state.badge_fg = badge.1;
-            let jumped = state.clock.follow(time, speed, active_playing, Instant::now());
-            if let Some(items) = new_items {
-                state.items = items;
-                state.items_revision = revision;
+            if !want_visible {
+                state.frame_ready = false;
+                if !state.items.is_empty() {
+                    state.items.clear();
+                    state.items_revision = state.items_revision.wrapping_add(1);
+                }
+                state.clock.anchor(time, speed, false, Instant::now());
+                if hiding {
+                    state.clear_surface = true;
+                    state.release_vram = true;
+                }
+                (hiding, false)
+            } else {
+                if showing {
+                    state.frame_ready = false;
+                }
+                let jumped = if showing {
+                    state
+                        .clock
+                        .anchor(time, speed, active_playing, Instant::now());
+                    true
+                } else {
+                    state
+                        .clock
+                        .follow(time, speed, active_playing, Instant::now())
+                };
+                if let Some(items) = new_items {
+                    state.items = items;
+                    state.items_revision = state.items_revision.wrapping_add(1);
+                }
+                state.dirty = true;
+                if immediate || meta_changed || showing || jumped {
+                    state.immediate = true;
+                }
+                (
+                    state.immediate || !was_animating,
+                    !self.surface_mapped && state.frame_ready,
+                )
             }
-            state.dirty = true;
-            if immediate || meta_changed || jumped {
-                state.immediate = true;
-            }
-            state.immediate || !was_animating
         };
         if should_wake {
             self.worker.signal.wake.notify_one();
         }
-        visibility_changed
+        if should_map {
+            map_changed |= self.map_surface();
+        }
+        map_changed
     }
 
     pub(super) fn jump_to(&mut self, time: f64) {
@@ -472,7 +563,8 @@ impl NativeDanmaku {
 
     pub(super) fn clear(&mut self) -> bool {
         self.synced_revision = None;
-        let visibility_changed = self.set_visible(false);
+        self.visible = false;
+        let map_changed = self.unmap_surface();
         {
             let mut state = self
                 .worker
@@ -480,9 +572,12 @@ impl NativeDanmaku {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.visible = false;
+            state.frame_ready = false;
             state.items.clear();
             state.items_revision = state.items_revision.wrapping_add(1);
             state.clock.set_playing(false);
+            state.clear_surface = true;
             state.release_vram = true;
         }
         self.worker
@@ -492,7 +587,7 @@ impl NativeDanmaku {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
         self.worker.signal.wake.notify_one();
-        visibility_changed
+        map_changed
     }
 
     pub(super) fn rendered_geometry(&self, danmaku: &DanmakuState, uid: u64) -> Option<(f32, f32)> {
@@ -817,27 +912,32 @@ fn run_worker(
                 if state.stop {
                     break;
                 }
+                if state.clear_surface || (state.release_vram && !state.visible) {
+                    state.clear_surface = false;
+                    state.release_vram = false;
+                    state.frame_ready = false;
+                    drop(state);
+                    surface.attach(None, 0, 0);
+                    surface.commit();
+                    destroy_wayland_buffers(&mut buffers);
+                    gl.release_textures();
+                    atlas.reset();
+                    cached.clear();
+                    local_items.clear();
+                    local_revision = u64::MAX;
+                    rasterizer.clear_glyph_cache();
+                    wl_state.released = [true; SLOTS];
+                    wl_state.frame_pending = false;
+                    full_damage_pending = true;
+                    let _ = connection.flush();
+                    state = signal
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    continue;
+                }
                 if state.release_vram {
                     state.release_vram = false;
-                    if !state.visible {
-                        drop(state);
-                        surface.attach(None, 0, 0);
-                        surface.commit();
-                        destroy_wayland_buffers(&mut buffers);
-                        gl.release_textures();
-                        atlas.reset();
-                        cached.clear();
-                        rasterizer.clear_glyph_cache();
-                        wl_state.released = [true; SLOTS];
-                        wl_state.frame_pending = false;
-                        full_damage_pending = true;
-                        let _ = connection.flush();
-                        state = signal
-                            .state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        continue;
-                    }
                 }
                 if !state.visible || state.surface_size.0 == 0 || state.surface_size.1 == 0 {
                     state = signal
@@ -1128,6 +1228,16 @@ fn run_worker(
         if (full_damage_pending || dmg_h > 0)
             && let Some(buffer) = buffers[slot].as_ref()
         {
+            let still_valid = {
+                let state = signal
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.visible && !state.stop && !state.clear_surface && !state.release_vram
+            };
+            if !still_valid {
+                continue;
+            }
             let _ = buffer.generation;
             wl_state.released[slot] = false;
             surface.attach(Some(&buffer.buffer), 0, 0);
@@ -1151,6 +1261,15 @@ fn run_worker(
             }
             surface.commit();
             let _ = connection.flush();
+            {
+                let mut state = signal
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.visible && !state.clear_surface && !state.release_vram {
+                    state.frame_ready = true;
+                }
+            }
             last_commit_at = Instant::now();
             slot_cursor = (slot + 1) % SLOTS;
         }
@@ -1183,7 +1302,7 @@ fn wait_interruptible(signal: &WorkerSignal, duration: Duration) {
         .state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if state.stop || state.immediate || state.release_vram {
+    if state.stop || state.immediate || state.clear_surface || state.release_vram {
         return;
     }
     let _ = signal

@@ -13,6 +13,9 @@ use super::{IDLE_POLL_INTERVAL, PAUSED_POLL_INTERVAL, POLL_INTERVAL, PlayerEvent
 
 impl PlayerView {
     pub(super) fn poll_interval(&self) -> Duration {
+        if self.danmaku_layer.pending_native_map() {
+            return POLL_INTERVAL;
+        }
         poll_interval(self.status.phase, self.status.paused)
     }
 

@@ -1466,6 +1466,7 @@ impl PlayerWindow {
         self.session = None;
         self.player.update(cx, |player, cx| {
             player.clear_danmaku_source(cx);
+            player.clear_danmaku(cx);
             player.set_subtitles(Vec::new(), None, Vec::new(), cx);
         });
         info.update(cx, |info, cx| info.set_busy(true, cx));

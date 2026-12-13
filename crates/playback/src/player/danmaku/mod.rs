@@ -203,6 +203,10 @@ impl DanmakuLayer {
         false
     }
 
+    pub(super) fn pending_native_map(&self) -> bool {
+        self.native.as_ref().is_some_and(NativeDanmaku::pending_map)
+    }
+
     pub(super) fn sync_native_bounds(
         &mut self,
         area: Option<Bounds<Pixels>>,
@@ -288,9 +292,9 @@ impl DanmakuLayer {
         self.frame.borrow_mut().clear();
     }
 
-    pub(super) fn set_sorted(&mut self, items: Arc<Vec<Danmaku>>) {
+    pub(super) fn set_sorted(&mut self, items: Arc<Vec<Danmaku>>, time: f64) {
         self.state.set_sorted(items);
-        self.sync_view(self.state.last_time());
+        self.sync_view(time);
     }
 
     pub(super) fn set_up_mid(&mut self, mid: u64) {
@@ -358,12 +362,16 @@ impl DanmakuLayer {
 impl PlayerView {
     pub(crate) fn clear_danmaku(&mut self, cx: &mut Context<Self>) {
         self.danmaku_demand.set_position(0.);
+        self.danmaku_pin = None;
+        self.pin_bounds.set(None);
+        self.like_bounds.set(None);
         self.danmaku_layer.clear();
         cx.notify();
     }
 
     pub(crate) fn set_danmaku(&mut self, items: Arc<Vec<Danmaku>>, cx: &mut Context<Self>) {
-        self.danmaku_layer.set_sorted(items);
+        let time = self.playback_time();
+        self.danmaku_layer.set_sorted(items, time);
         cx.notify();
     }
 
@@ -787,16 +795,19 @@ mod tests {
         use crate::settings::DanmakuSettings;
 
         let mut layer = DanmakuLayer::new(DanmakuSettings::default(), "sans".into());
-        layer.set_sorted(Arc::new(vec![Danmaku {
-            id: 1,
-            time: 0.0,
-            mode: DanmakuMode::Scroll,
-            font_size: 25,
-            color: 0x00ff_ffff,
-            likes: 0,
-            mid_hash: None,
-            text: "hello".into(),
-        }]));
+        layer.set_sorted(
+            Arc::new(vec![Danmaku {
+                id: 1,
+                time: 0.0,
+                mode: DanmakuMode::Scroll,
+                font_size: 25,
+                color: 0x00ff_ffff,
+                likes: 0,
+                mid_hash: None,
+                text: "hello".into(),
+            }]),
+            0.0,
+        );
         assert!(layer.update(0.0, 640., 360.));
         assert_eq!(layer.active_count(), 1);
 
@@ -824,16 +835,19 @@ mod tests {
         use crate::settings::DanmakuSettings;
 
         let mut layer = DanmakuLayer::new(DanmakuSettings::default(), "sans".into());
-        layer.set_sorted(Arc::new(vec![Danmaku {
-            id: 1,
-            time: 1.0,
-            mode: DanmakuMode::Scroll,
-            font_size: 25,
-            color: 0x00ff_ffff,
-            likes: 0,
-            mid_hash: None,
-            text: "hello".into(),
-        }]));
+        layer.set_sorted(
+            Arc::new(vec![Danmaku {
+                id: 1,
+                time: 1.0,
+                mode: DanmakuMode::Scroll,
+                font_size: 25,
+                color: 0x00ff_ffff,
+                likes: 0,
+                mid_hash: None,
+                text: "hello".into(),
+            }]),
+            0.0,
+        );
         let settings = DanmakuSettings {
             enabled: false,
             ..layer.settings()
