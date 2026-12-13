@@ -11,17 +11,36 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 static ALLOCATOR: dhat::Alloc = dhat::Alloc;
 
 fn tune_allocator() {
-    // mimalloc defers purging freed pages by `purge_delay` milliseconds. Threads
-    // that touch multi-megabyte buffers keep one such page each while idle, so
-    // purge eagerly to keep the resident set close to live data.
+    // mimalloc v3 enum indices from `mimalloc.h`: commit on demand, purge
+    // immediately at 64KiB granularity, disable THP, and avoid retaining
+    // empty pages per thread.
+    const MI_OPTION_ARENA_EAGER_COMMIT: libmimalloc_sys::mi_option_t = 4;
     const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
-    // SAFETY: this only updates mimalloc's global option table and runs before
-    // any worker thread exists.
-    unsafe { libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, 0) };
+    const MI_OPTION_PAGE_RECLAIM_ON_FREE: libmimalloc_sys::mi_option_t = 35;
+    const MI_OPTION_PAGE_FULL_RETAIN: libmimalloc_sys::mi_option_t = 36;
+    const MI_OPTION_PAGE_COMMIT_ON_DEMAND: libmimalloc_sys::mi_option_t = 40;
+    const MI_OPTION_ALLOW_THP: libmimalloc_sys::mi_option_t = 43;
+    const MI_OPTION_MINIMAL_PURGE_SIZE: libmimalloc_sys::mi_option_t = 44;
+    // SAFETY: runs at startup before any worker thread exists.
+    unsafe {
+        libmimalloc_sys::mi_option_set(MI_OPTION_ARENA_EAGER_COMMIT, 0);
+        libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, 0);
+        libmimalloc_sys::mi_option_set(MI_OPTION_PAGE_RECLAIM_ON_FREE, 1);
+        libmimalloc_sys::mi_option_set(MI_OPTION_PAGE_FULL_RETAIN, 0);
+        libmimalloc_sys::mi_option_set(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+        libmimalloc_sys::mi_option_set(MI_OPTION_ALLOW_THP, 0);
+        libmimalloc_sys::mi_option_set(MI_OPTION_MINIMAL_PURGE_SIZE, 64);
+    }
 
-    // mimalloc requests 2MiB transparent huge pages, so fragmented heaps round
-    // every touched region up to 2MiB and never hand the slack back.
-    // `libc` only exposes this prctl command on Android and Fuchsia.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: configuring glibc malloc thresholds at startup bounds arena bloat
+    // from libmpv, ffmpeg, and Mesa threads.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 128 * 1024);
+    }
+
     #[cfg(target_os = "linux")]
     const PR_SET_THP_DISABLE: libc::c_int = 41;
     #[cfg(target_os = "linux")]
@@ -95,15 +114,18 @@ fn create_log_file(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 fn watch_memory() {
-    // Long sessions grow on both sides of the FFI boundary. RSS is the kernel's
-    // resident footprint; mimalloc reports its own committed estimate, so use
-    // the two trends for direction instead of subtracting them.
     std::thread::Builder::new()
         .name("mem-watch".into())
         .spawn(|| {
+            use std::io::Read as _;
+
             let mut tick = 0u64;
+            let mut status = String::with_capacity(2048);
             loop {
-                let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+                status.clear();
+                if let Ok(mut file) = std::fs::File::open("/proc/self/status") {
+                    let _ = file.read_to_string(&mut status);
+                }
                 let mut commit = 0usize;
                 let mut peak_commit = 0usize;
                 // SAFETY: `mi_process_info` only writes the counters it is
@@ -130,6 +152,9 @@ fn watch_memory() {
                 };
                 rigili_monitor::record(snapshot);
                 if tick.is_multiple_of(30) {
+                    if tick > 0 {
+                        rigili_core::memory::trim_c_heap();
+                    }
                     rigili_monitor::monitor!(
                         "mem",
                         "rss={}MB hwm={}MB swap={}MB threads={} mimalloc={}MB peak={}MB",

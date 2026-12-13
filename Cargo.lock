@@ -6232,6 +6232,8 @@ dependencies = [
  "futures",
  "gpui-kit",
  "image",
+ "libc",
+ "libmimalloc-sys",
  "rigili_bilibili",
  "rigili_macro",
  "serde",

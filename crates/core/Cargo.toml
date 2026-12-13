@@ -9,7 +9,9 @@ repository.workspace = true
 [dependencies]
 futures = "0.3"
 gpui-kit.workspace = true
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+libc.workspace = true
+libmimalloc-sys.workspace = true
 rigili_bilibili.workspace = true
 rigili_macro.workspace = true
 serde.workspace = true
