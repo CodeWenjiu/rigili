@@ -7,10 +7,9 @@ use std::{
 
 use crate::{
     VideoSize,
-    mpv::RenderWake,
     playback::{
-        BufferedRange, Command, NativeSlot, PlaybackPhase, RenderBackend, StatusSlot, VideoFrame,
-        WorkerSlots, lock, mutate_status,
+        BufferedRange, Command, NativeSlot, PlaybackPhase, RenderBackend, RenderWake, StatusSlot,
+        VideoFrame, WorkerSlots, lock, mutate_status,
     },
 };
 
@@ -870,9 +869,7 @@ pub(crate) fn run_engine_worker(
                         }
                         state.publish_status(&slots.status, None);
                     }
-                    Command::SetSpeed(speed)
-                    | Command::SetSpeedSmooth(speed)
-                    | Command::SetHoldSpeed(speed) => {
+                    Command::SetSpeed(speed) => {
                         state.speed = speed.clamp(0.25, 4.0);
                         state.stretcher.set_speed(state.speed);
                         state.clock.set_speed(state.speed);
@@ -881,7 +878,6 @@ pub(crate) fn run_engine_worker(
                         }
                         state.publish_status(&slots.status, None);
                     }
-                    Command::SetHoldMode(_) => {}
                     Command::SetVideoEnabled(enabled) => {
                         if state.video_enabled != enabled {
                             state.video_enabled = enabled;
@@ -967,7 +963,7 @@ mod tests {
     #[ignore = "requires RIGILI_TEST_VIDEO, VA-API, and a Vulkan GPU with DMA-BUF"]
     fn plays_vaapi_native_dmabuf_on_vulkan() {
         let video = std::env::var("RIGILI_TEST_VIDEO").expect("RIGILI_TEST_VIDEO");
-        let player = Player::new(None);
+        let player = Player::new();
         player.set_viewport(VideoSize::new(640, 360));
         player.set_native_output(true);
         player.load(&video, None, None);

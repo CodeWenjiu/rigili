@@ -1,5 +1,4 @@
 use std::{
-    path::Path,
     sync::{
         Arc, Condvar, Mutex,
         mpsc::{self, Sender},
@@ -9,16 +8,13 @@ use std::{
 };
 
 use crate::{
-    OsdOverlay, VideoSize,
-    mpv::RenderWake,
+    VideoSize,
     native::{NATIVE_SLOTS, NativeFrame},
 };
 
 use super::{
-    overlay::OsdSlot,
     status::{PlayerStatus, StatusSlot, VideoFrame},
-    sync::{lock, mutate_status},
-    worker::{WorkerSlots, run_worker},
+    sync::{RenderWake, lock, mutate_status},
 };
 
 #[derive(Clone)]
@@ -30,11 +26,16 @@ struct PlayerInner {
     sender: Mutex<Sender<Command>>,
     frame: Arc<Mutex<Option<VideoFrame>>>,
     status: Arc<StatusSlot>,
-    osd: Arc<OsdSlot>,
     viewport: Mutex<VideoSize>,
     wake: Arc<RenderWake>,
     worker: Mutex<Option<JoinHandle<()>>>,
     native: Arc<NativeSlot>,
+}
+
+pub(crate) struct WorkerSlots {
+    pub(crate) frame: Arc<Mutex<Option<VideoFrame>>>,
+    pub(crate) status: Arc<StatusSlot>,
+    pub(crate) native: Arc<NativeSlot>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,9 +62,6 @@ pub(crate) enum Command {
     SetVolume(f64),
     SetMute(bool),
     SetSpeed(f64),
-    SetSpeedSmooth(f64),
-    SetHoldSpeed(f64),
-    SetHoldMode(bool),
     SetVideoEnabled(bool),
     SetRendering(bool),
     SetViewport(VideoSize),
@@ -72,44 +70,35 @@ pub(crate) enum Command {
 }
 
 impl Player {
-    pub fn new(fonts: Option<&Path>) -> Self {
-        Self::spawn(RenderBackend::GpuPreferred, fonts)
+    pub fn new() -> Self {
+        Self::spawn(RenderBackend::GpuPreferred)
     }
 
     /// Creates a player that always renders on the CPU, for small previews.
-    pub fn new_software(fonts: Option<&Path>) -> Self {
-        Self::spawn(RenderBackend::Software, fonts)
+    pub fn new_software() -> Self {
+        Self::spawn(RenderBackend::Software)
     }
 
-    fn spawn(backend: RenderBackend, fonts: Option<&Path>) -> Self {
-        let fonts = fonts.map(Path::to_path_buf);
+    fn spawn(backend: RenderBackend) -> Self {
         let (sender, receiver) = mpsc::channel();
         let frame = Arc::new(Mutex::new(None));
         let status = Arc::new(StatusSlot::new(Arc::new(PlayerStatus::default())));
         let wake = Arc::new(RenderWake::default());
         let native = Arc::new(NativeSlot::default());
-        let osd = Arc::new(OsdSlot::default());
 
         let worker_frame = Arc::clone(&frame);
         let worker_status = Arc::clone(&status);
         let worker_wake = Arc::clone(&wake);
         let worker_native = Arc::clone(&native);
-        let worker_osd = Arc::clone(&osd);
-        let use_mpv = std::env::var("RIGILI_ENGINE").is_ok_and(|value| value == "mpv");
         let worker = thread::Builder::new()
-            .name(if use_mpv { "rigili-mpv" } else { "rigili-player" }.into())
+            .name("rigili-player".into())
             .spawn(move || {
                 let slots = WorkerSlots {
                     frame: worker_frame,
                     status: worker_status,
                     native: worker_native,
-                    osd: worker_osd,
                 };
-                if use_mpv {
-                    run_worker(receiver, backend, worker_wake, slots, fonts);
-                } else {
-                    crate::engine::run_engine_worker(receiver, backend, worker_wake, slots);
-                }
+                crate::engine::run_engine_worker(receiver, backend, worker_wake, slots);
             });
 
         let worker = match worker {
@@ -127,7 +116,6 @@ impl Player {
                 sender: Mutex::new(sender),
                 frame,
                 status,
-                osd,
                 viewport: Mutex::new(VideoSize::default()),
                 wake,
                 worker: Mutex::new(worker),
@@ -201,31 +189,19 @@ impl Player {
         self.send(Command::SetRendering(enabled));
     }
 
-    /// Changes speed immediately. mpv reinitializes the audio chain on a speed
-    /// change, which can stall playback; prefer [`Player::set_speed_smooth`]
-    /// during playback.
     pub fn set_speed(&self, speed: f64) {
         self.send(Command::SetSpeed(speed.clamp(0.25, 4.0)));
     }
 
-    /// Changes speed after briefly relaxing A/V sync, then restores sync and
-    /// evens out the delay once the new speed settles. Avoids the stall mpv
-    /// causes when it reinitializes the audio chain (mpv-player/mpv#13694).
     pub fn set_speed_smooth(&self, speed: f64) {
-        self.send(Command::SetSpeedSmooth(speed.clamp(0.25, 4.0)));
+        self.set_speed(speed);
     }
 
-    /// Changes speed for a temporary fast-forward. The caller enables relaxed
-    /// A/V sync around it with [`Player::set_hold_mode`].
     pub fn set_hold_speed(&self, speed: f64) {
-        self.send(Command::SetHoldSpeed(speed.clamp(0.25, 4.0)));
+        self.set_speed(speed);
     }
 
-    /// Relaxes A/V sync for a temporary fast-forward. Disabling it restores
-    /// sync after a short settle period.
-    pub fn set_hold_mode(&self, enabled: bool) {
-        self.send(Command::SetHoldMode(enabled));
-    }
+    pub fn set_hold_mode(&self, _enabled: bool) {}
 
     pub fn set_viewport(&self, size: VideoSize) {
         if size.width == 0 || size.height == 0 {
@@ -240,12 +216,6 @@ impl Player {
         drop(viewport);
 
         self.send(Command::SetViewport(size));
-    }
-
-    /// Replaces the external ASS overlay drawn over the video, or clears it.
-    pub fn set_osd(&self, overlay: Option<OsdOverlay>) {
-        self.inner.osd.put(overlay);
-        self.inner.wake.signal();
     }
 
     pub fn take_frame(&self) -> Option<VideoFrame> {
@@ -297,7 +267,7 @@ impl Player {
 
 impl Default for Player {
     fn default() -> Self {
-        Self::new(None)
+        Self::new()
     }
 }
 
@@ -416,13 +386,13 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires RIGILI_TEST_VIDEO and a working libmpv"]
+    #[ignore = "requires RIGILI_TEST_VIDEO"]
     fn plays_a_local_file() {
         let path = std::env::var("RIGILI_TEST_VIDEO").expect("RIGILI_TEST_VIDEO");
         let audio = std::env::var("RIGILI_TEST_AUDIO")
             .ok()
             .filter(|path| !path.is_empty());
-        let player = Player::new(None);
+        let player = Player::new();
         player.set_viewport(VideoSize::new(1280, 720));
         player.load(&path, audio.as_deref(), None);
 
@@ -513,10 +483,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires RIGILI_TEST_VIDEO and a working libmpv"]
+    #[ignore = "requires RIGILI_TEST_VIDEO"]
     fn stopped_preview_wakes_for_the_next_video() {
         let video = std::env::var("RIGILI_TEST_VIDEO").expect("RIGILI_TEST_VIDEO");
-        let player = Player::new_software(None);
+        let player = Player::new_software();
         player.set_viewport(VideoSize::new(320, 180));
         for _ in 0..2 {
             player.load(&video, None, None);
@@ -531,11 +501,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires RIGILI_TEST_VIDEO, RIGILI_TEST_AUDIO and a working libmpv"]
+    #[ignore = "requires RIGILI_TEST_VIDEO and RIGILI_TEST_AUDIO"]
     fn background_audio_keeps_playing_and_resumes_video() {
         let video = std::env::var("RIGILI_TEST_VIDEO").expect("RIGILI_TEST_VIDEO");
         let audio = std::env::var("RIGILI_TEST_AUDIO").expect("RIGILI_TEST_AUDIO");
-        let player = Player::new(None);
+        let player = Player::new();
         player.set_viewport(VideoSize::new(1280, 720));
         player.load(&video, Some(&audio), None);
         wait_until(&player, Duration::from_secs(10), |status| {

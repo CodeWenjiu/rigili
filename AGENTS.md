@@ -68,8 +68,8 @@ nix build .#default         # 构建包含 .desktop 与图标的 Nix 包
 视频流排障（编译期开关，关闭时零开销）：
 
 ```bash
-cargo run --features video-monitor                        # API 请求、选流、mpv 事件与缓存快照
-RIGILI_MPV_LOG=debug cargo run --features video-monitor   # 同时提高 mpv 日志级别
+cargo run --features video-monitor                        # API 请求、选流、播放事件与缓存快照
+RIGILI_AV_LOG=debug cargo run --features video-monitor    # 同时提高 FFmpeg 日志级别
 just run-monitor                                          # 同上，等价于第一条
 just run-heap-profile                                     # dhat 堆剖析，退出后写 dhat-heap.json
 ```

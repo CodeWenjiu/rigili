@@ -596,7 +596,7 @@ impl PlayerWindow {
     }
 
     fn new_player() -> Player {
-        Player::new(None)
+        Player::new()
     }
 
     fn stash_session(&mut self, cx: &mut Context<Self>) {

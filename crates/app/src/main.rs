@@ -34,7 +34,7 @@ fn tune_allocator() {
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: configuring glibc malloc thresholds at startup bounds arena bloat
-    // from libmpv, ffmpeg, and Mesa threads.
+    // from FFmpeg, VA-API, PipeWire, and Vulkan driver threads.
     unsafe {
         libc::mallopt(libc::M_ARENA_MAX, 2);
         libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);

@@ -265,7 +265,7 @@ impl PlayerView {
             }
         });
 
-        let player = Player::new(None);
+        let player = Player::new();
         let speed = SPEEDS
             .iter()
             .copied()

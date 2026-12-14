@@ -1,5 +1,4 @@
-rigili_macro::mod_prv!(sync, worker);
-rigili_macro::mod_flat!(handle, overlay, status);
+rigili_macro::mod_prv!(sync);
+rigili_macro::mod_flat!(handle, status);
 
-pub(crate) use sync::{lock, mutate_status};
-pub(crate) use worker::WorkerSlots;
+pub(crate) use sync::{RenderWake, lock, mutate_status};

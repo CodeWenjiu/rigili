@@ -37,8 +37,6 @@ tracing-subscriber = "0.3"
 cosmic-text = "0.19"
 ash = "0.38"
 naga = { version = "30.0", features = ["wgsl-in", "spv-out"] }
-glow = "0.17"
-khronos-egl = { version = "6", features = ["dynamic"] }
 rigili_macro = { path = "crates/macro" }
 rigili_bilibili = { path = "crates/bilibili" }
 rigili_core = { path = "crates/core" }

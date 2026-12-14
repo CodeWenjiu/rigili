@@ -6281,15 +6281,12 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "cc",
- "glow",
- "khronos-egl",
  "libc",
  "naga",
  "pkg-config",
  "reqwest",
  "rigili_macro",
  "rigili_monitor",
- "thiserror 2.0.21",
  "tokio",
 ]
 

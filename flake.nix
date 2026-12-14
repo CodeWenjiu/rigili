@@ -29,7 +29,7 @@
             extensions = [ "rust-src" "llvm-tools" ];
           };
 
-          # Libraries linked or dlopen()ed by GPUI, winit, blade, libmpv and wry.
+          # Libraries linked or dlopen()ed by GPUI, winit, blade, FFmpeg/VA-API and wry.
           runtimeLibs = with pkgs; [
             # Windowing and input
             wayland
@@ -46,11 +46,10 @@
             libxext
             libxrender
 
-            # GPUI renders through Vulkan on Linux
+            # GPUI and video/danmaku renderers use pure Vulkan on Linux
             vulkan-headers
             vulkan-loader
             vulkan-validation-layers
-            libglvnd
             mesa
             libdrm
 
@@ -63,7 +62,6 @@
             ffmpeg-headless
             libva
             pipewire
-            mpv-unwrapped
             alsa-lib
 
             # Networking and compression
@@ -77,8 +75,7 @@
             glib
           ];
 
-          # The application links libmpv but does not use the optional
-          # WebView stack; keep the package closure limited to what it loads.
+          # Keep the package closure limited to what the native Vulkan + FFmpeg app loads.
           appLibs = with pkgs; [
             wayland
             wayland-protocols
@@ -95,7 +92,6 @@
             libxrender
             vulkan-headers
             vulkan-loader
-            libglvnd
             mesa
             libdrm
             fontconfig
@@ -104,7 +100,6 @@
             ffmpeg-headless
             libva
             pipewire
-            mpv-unwrapped
             alsa-lib
           ];
 
