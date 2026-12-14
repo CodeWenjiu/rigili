@@ -11,7 +11,7 @@ use rigili_player::{Player, VideoFrame, VideoSize};
 
 const HOVER_DELAY: Duration = Duration::from_millis(400);
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
-const PLAYER_IDLE_RETIRE: Duration = Duration::from_secs(20);
+const PLAYER_IDLE_RETIRE: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub(crate) struct PreviewSource {
@@ -94,17 +94,32 @@ impl PreviewSurface {
                     if surface.generation != generation {
                         return;
                     }
-                    if let Some(player) = surface.player.take() {
-                        cx.background_spawn(async move {
-                            drop(player);
-                            rigili_core::memory::reclaim();
-                        })
-                        .detach();
-                    }
+                    surface.drop_player(cx);
                 });
             }));
         }
         cx.notify();
+    }
+
+    fn retire_now(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.generation += 1;
+        self.poll = None;
+        self.retire = None;
+        if let Some(frame) = self.frame.take() {
+            cx.drop_image(frame, window);
+        }
+        self.drop_player(cx);
+        cx.notify();
+    }
+
+    fn drop_player(&mut self, cx: &mut Context<Self>) {
+        if let Some(player) = self.player.take() {
+            cx.background_spawn(async move {
+                drop(player);
+                rigili_core::memory::reclaim();
+            })
+            .detach();
+        }
     }
 
     fn pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -210,7 +225,16 @@ impl PreviewController {
 
     fn stop_all(&mut self, cx: &mut Context<Self>) {
         self.epoch = self.epoch.wrapping_add(1);
-        self.stop_current(None, cx);
+        self.pending = None;
+        let was_active = self.active.take().is_some();
+        self.generation += 1;
+        self.task = None;
+        if let Some(surface) = &self.surface {
+            surface.update(cx, |surface, cx| surface.retire_now(None, cx));
+        }
+        if was_active {
+            cx.refresh_windows();
+        }
     }
 
     fn stop_current(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {

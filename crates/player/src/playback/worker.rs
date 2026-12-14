@@ -55,14 +55,14 @@ const PLAYBACK_CACHE: &[(&str, &str)] = &[
     ("cache-secs", "15"),
     ("demuxer-max-bytes", "20MiB"),
     ("demuxer-max-back-bytes", "4MiB"),
-    ("vd-lavc-threads", "4"),
+    ("vd-lavc-threads", "2"),
 ];
 
 const PREVIEW_CACHE: &[(&str, &str)] = &[
-    ("cache-secs", "4"),
-    ("demuxer-max-bytes", "4MiB"),
+    ("cache-secs", "3"),
+    ("demuxer-max-bytes", "2MiB"),
     ("demuxer-max-back-bytes", "1MiB"),
-    ("vd-lavc-threads", "2"),
+    ("vd-lavc-threads", "1"),
     ("aid", "no"),
     ("ao", "null"),
 ];

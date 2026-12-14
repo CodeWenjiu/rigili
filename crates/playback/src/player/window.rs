@@ -27,10 +27,7 @@ const INFO_MIN_WINDOW: Pixels = px(1000.);
 // Play URLs carry a time-limited CDN token, so a cached one is only trusted
 // for a short while; past that a tab pays the resolve cost again.
 const STREAMS_TTL: Duration = Duration::from_secs(600);
-
-const WARM_TTL: Duration = Duration::from_secs(60);
-const MAX_WARM_TABS: usize = 1;
-const WARM_REAP_INTERVAL: Duration = Duration::from_secs(15);
+const BACKGROUND_REAP_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaylistAdd {
@@ -94,10 +91,8 @@ struct Tab {
     subtitle_loading: Option<usize>,
     subtitle_task: Option<Task<()>>,
     streams: Option<CachedStreams>,
-    /// Background audio is exempt from the paused players' TTL and size limit.
+    /// Only tabs actively playing background audio keep their own player.
     player: Option<Player>,
-    last_used: Instant,
-    warm_since: Option<Instant>,
     background_idle_since: Option<Instant>,
 }
 
@@ -108,7 +103,6 @@ struct CachedStreams {
 
 impl Tab {
     fn take_player(&mut self) -> Option<Player> {
-        self.warm_since = None;
         self.background_idle_since = None;
         self.player.take()
     }
@@ -117,20 +111,6 @@ impl Tab {
         self.background_playing = false;
         self.resume = stash_resume(status.phase, status.time_pos, self.resume);
         self.paused = status.paused;
-    }
-
-    fn is_warm(&self) -> bool {
-        self.warm_since
-            .is_some_and(|since| since.elapsed() < WARM_TTL)
-            && self.loaded
-            && self.streams.is_some()
-    }
-
-    fn warm_expired(&self) -> bool {
-        self.player.is_some()
-            && self
-                .warm_since
-                .is_some_and(|since| since.elapsed() >= WARM_TTL)
     }
 }
 
@@ -265,8 +245,6 @@ impl PlayerWindow {
             subtitle_task: None,
             streams: None,
             player: None,
-            last_used: Instant::now(),
-            warm_since: None,
             background_idle_since: None,
         }
     }
@@ -364,15 +342,21 @@ impl PlayerWindow {
         }
         let previous = self.active;
         self.stash_session(cx);
-        let outgoing = self.player.update(cx, |view, cx| {
-            view.swap_player(
-                Self::new_player(),
-                crate::settings::DEFAULT_VOLUME,
-                false,
-                cx,
-            )
-        });
-        self.keep_warm(previous, outgoing);
+        if self.tabs[previous].background_playing {
+            let outgoing = self.player.update(cx, |view, cx| {
+                view.swap_player(
+                    Self::new_player(),
+                    crate::settings::DEFAULT_VOLUME,
+                    false,
+                    cx,
+                )
+            });
+            self.tabs[previous].player = Some(outgoing);
+        } else {
+            self.player.update(cx, |view, cx| {
+                view.reuse_player(crate::settings::DEFAULT_VOLUME, false, cx);
+            });
+        }
         let tab = self.make_tab(window, cx, request.clone());
         let index = (previous + 1).min(self.tabs.len());
         self.tabs.insert(index, tab);
@@ -452,23 +436,44 @@ impl PlayerWindow {
 
     fn activate(&mut self, index: usize, previous: Option<usize>, cx: &mut Context<Self>) {
         let background = self.tabs[index].background_playing;
-        let warm = background || self.tabs[index].is_warm();
         let (volume, muted) = (self.tabs[index].volume, self.tabs[index].muted);
-        let incoming = self.tabs[index]
-            .take_player()
-            .unwrap_or_else(Self::new_player);
-        let outgoing = self
-            .player
-            .update(cx, |view, cx| view.swap_player(incoming, volume, muted, cx));
-        if let Some(previous) = previous {
-            self.keep_warm(previous, outgoing);
+        let incoming = self.tabs[index].take_player();
+        let keep_previous = previous.is_some_and(|prev| self.tabs[prev].background_playing);
+        let mut retired = Vec::new();
+        match incoming {
+            Some(player) => {
+                let outgoing = self
+                    .player
+                    .update(cx, |view, cx| view.swap_player(player, volume, muted, cx));
+                if let Some(prev) = previous.filter(|_| keep_previous) {
+                    self.tabs[prev].player = Some(outgoing);
+                } else {
+                    retired.push(outgoing);
+                }
+            }
+            None if keep_previous => {
+                let outgoing = self.player.update(cx, |view, cx| {
+                    view.swap_player(Self::new_player(), volume, muted, cx)
+                });
+                if let Some(prev) = previous {
+                    self.tabs[prev].player = Some(outgoing);
+                }
+            }
+            None => {
+                self.player
+                    .update(cx, |view, cx| view.reuse_player(volume, muted, cx));
+            }
+        }
+        if !retired.is_empty() {
+            cx.background_spawn(async move {
+                drop(retired);
+                rigili_core::memory::reclaim();
+            })
+            .detach();
         }
         self.active = index;
-        self.tabs[index].last_used = Instant::now();
         if background {
-            self.resume_warm(true, cx);
-        } else if warm {
-            self.resume_warm(false, cx);
+            self.resume_background(cx);
         } else {
             self.restore_active(cx);
         }
@@ -476,31 +481,15 @@ impl PlayerWindow {
         cx.notify();
     }
 
-    fn keep_warm(&mut self, index: usize, player: Player) {
-        let tab = &mut self.tabs[index];
-        if tab.is_live {
-            return;
-        }
-        tab.player = Some(player);
-        tab.warm_since = Some(Instant::now());
-        tab.last_used = Instant::now();
-    }
-
-    fn resume_warm(&mut self, background: bool, cx: &mut Context<Self>) {
+    fn resume_background(&mut self, cx: &mut Context<Self>) {
         let status = self.player.read(cx).status();
         let reload = status.error.is_some()
             || matches!(status.phase, PlaybackPhase::Idle | PlaybackPhase::Ended);
-        if background {
-            self.tab_mut().leave_background(status);
-            self.player.update(cx, |player, _| {
-                player.set_video_enabled(true);
-                player.set_rendering(true);
-            });
-        } else {
-            self.player.update(cx, |player, _| {
-                player.set_rendering(true);
-            });
-        }
+        self.tab_mut().leave_background(status);
+        self.player.update(cx, |player, _| {
+            player.set_video_enabled(true);
+            player.set_rendering(true);
+        });
         if reload {
             self.restore_active(cx);
             return;
@@ -555,7 +544,7 @@ impl PlayerWindow {
             loop {
                 async_cx
                     .background_executor()
-                    .timer(WARM_REAP_INTERVAL)
+                    .timer(BACKGROUND_REAP_INTERVAL)
                     .await;
                 if this
                     .update(async_cx, |this, cx| {
@@ -590,30 +579,11 @@ impl PlayerWindow {
                 }
                 tab.leave_background(&status);
                 audio_changed = true;
-            } else if !tab.warm_expired() {
+            } else if tab.player.is_none() {
                 continue;
             }
-            rigili_monitor::monitor!("player", "tab {}: retired warm player", tab.id);
+            rigili_monitor::monitor!("player", "tab {}: retired background player", tab.id);
             retired.extend(tab.take_player());
-        }
-        while self.tabs.iter().filter(|tab| tab.player.is_some()).count() > MAX_WARM_TABS {
-            let Some(index) = self
-                .tabs
-                .iter()
-                .enumerate()
-                .filter(|(index, tab)| {
-                    *index != self.active
-                        && tab.player.is_some()
-                        && !tab.loading
-                        && !tab.background_playing
-                })
-                .min_by_key(|(_, tab)| tab.last_used)
-                .map(|(index, _)| index)
-            else {
-                break;
-            };
-            rigili_monitor::monitor!("player", "tab {}: evicted warm player", self.tabs[index].id);
-            retired.extend(self.tabs[index].take_player());
         }
         if !retired.is_empty() {
             cx.background_spawn(async move {
@@ -1763,7 +1733,7 @@ fn background_finished(
 ) -> bool {
     // Idle can be transient during a stream change. Tab switches also run the reaper.
     if status.phase == PlaybackPhase::Idle {
-        return now.duration_since(*idle_since.get_or_insert(now)) >= WARM_REAP_INTERVAL;
+        return now.duration_since(*idle_since.get_or_insert(now)) >= BACKGROUND_REAP_INTERVAL;
     }
     *idle_since = None;
     status.phase == PlaybackPhase::Ended
@@ -1785,7 +1755,7 @@ mod tests {
     use rigili_player::{PlaybackPhase, PlayerStatus};
 
     use super::{
-        Advance, InfoTab, PlaybackSource, WARM_REAP_INTERVAL, apply_preferred_quality,
+        Advance, InfoTab, PlaybackSource, BACKGROUND_REAP_INTERVAL, apply_preferred_quality,
         background_finished, can_focus_panel, choose_advance, display_title,
         keeps_background_audio, panel_visibility, same_source, stash_resume,
     };
@@ -1914,8 +1884,8 @@ mod tests {
     #[test]
     fn background_audio_must_stay_idle_for_a_full_reaper_interval() {
         let now = Instant::now();
-        let halfway = now + WARM_REAP_INTERVAL / 2;
-        let next = now + WARM_REAP_INTERVAL;
+        let halfway = now + BACKGROUND_REAP_INTERVAL / 2;
+        let next = now + BACKGROUND_REAP_INTERVAL;
         let idle = PlayerStatus::default();
         let mut since = None;
         assert!(!background_finished(&idle, &mut since, now));
@@ -1930,7 +1900,7 @@ mod tests {
     #[test]
     fn background_audio_survives_stream_changes_and_nonfatal_errors() {
         let now = Instant::now();
-        let next = now + WARM_REAP_INTERVAL;
+        let next = now + BACKGROUND_REAP_INTERVAL;
         for (phase, paused) in [
             (PlaybackPhase::Playing, false),
             (PlaybackPhase::Playing, true),

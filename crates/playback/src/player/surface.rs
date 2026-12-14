@@ -657,6 +657,18 @@ impl PlayerView {
             self.player.set_native_output(false);
         }
         let outgoing = std::mem::replace(&mut self.player, incoming);
+        self.reset_for_session(volume, muted, cx);
+        outgoing
+    }
+
+    pub(super) fn reuse_player(&mut self, volume: f64, muted: bool, cx: &mut Context<Self>) {
+        self.player.stop();
+        self.player.set_video_enabled(true);
+        self.player.set_rendering(true);
+        self.reset_for_session(volume, muted, cx);
+    }
+
+    fn reset_for_session(&mut self, volume: f64, muted: bool, cx: &mut Context<Self>) {
         if let Some(hold) = self.speed_hold.take() {
             self.status.speed = hold.previous;
         }
@@ -703,7 +715,6 @@ impl PlayerView {
         self.player.redraw();
         self.last_pump = Instant::now();
         cx.notify();
-        outgoing
     }
 
     pub(super) fn adopt_streams(&mut self, streams: &Streams, cx: &mut Context<Self>) {

@@ -29,8 +29,8 @@ const OPTIONS: &[(&str, &str)] = &[
     ("cache", "yes"),
     // Bilibili streams are a few Mbit/s, so a smaller read-ahead bounds a
     // player's cache without touching normal playback.
-    ("demuxer-max-bytes", "64MiB"),
-    ("demuxer-max-back-bytes", "16MiB"),
+    ("demuxer-max-bytes", "20MiB"),
+    ("demuxer-max-back-bytes", "4MiB"),
     // The curl stream backend spins at 100% CPU once a paused transfer's
     // connection is gone; lavf's HTTP backend stays idle in the same state.
     // Re-test before enabling it again, see "网络传输" in roadmap.md.
