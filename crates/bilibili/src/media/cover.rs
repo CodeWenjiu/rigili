@@ -76,6 +76,23 @@ pub fn banner(url: &str, width: u32) -> String {
     scaled(url, width)
 }
 
+/// Builds a resized WebP URL for static Bilibili emotes while leaving animated
+/// GIFs and third-party hosts untouched.
+pub fn emote(url: &str, size: u32) -> String {
+    let normalized = normalize_url(url);
+    let (_, rest) = image_parts(&normalized);
+    let path = rest.split('?').next().unwrap_or(rest);
+    if path.len() >= 4 && path[path.len() - 4..].eq_ignore_ascii_case(".gif") {
+        return normalized;
+    }
+    let host = path.split('/').next().unwrap_or("");
+    if rest.starts_with("bfs/") || host == "hdslb.com" || host.ends_with(".hdslb.com") {
+        scaled(&normalized, size)
+    } else {
+        normalized
+    }
+}
+
 fn image_parts(url: &str) -> (&'static str, &str) {
     let rest = url
         .strip_prefix("http://")
@@ -94,7 +111,8 @@ fn image_parts(url: &str) -> (&'static str, &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        avatar, banner, normalize_url, scaled, scaled_gif, scaled_png, sprite, square, thumbnail,
+        avatar, banner, emote, normalize_url, scaled, scaled_gif, scaled_png, sprite, square,
+        thumbnail,
     };
 
     #[test]
@@ -171,6 +189,18 @@ mod tests {
         assert_eq!(
             scaled_gif("//i0.hdslb.com/bfs/new_dyn/a.gif@160w.webp", 800),
             "https://i0.hdslb.com/bfs/new_dyn/a.gif@800w.gif"
+        );
+        assert_eq!(
+            emote("//i0.hdslb.com/bfs/emote/doge.png", 64),
+            "https://i0.hdslb.com/bfs/emote/doge.png@64w.webp"
+        );
+        assert_eq!(
+            emote("https://i0.hdslb.com/bfs/emote/wave.gif", 64),
+            "https://i0.hdslb.com/bfs/emote/wave.gif"
+        );
+        assert_eq!(
+            emote("https://example.com/custom.png", 64),
+            "https://example.com/custom.png"
         );
     }
 }

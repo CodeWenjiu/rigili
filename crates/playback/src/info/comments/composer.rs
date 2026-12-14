@@ -8,7 +8,7 @@ use gpui_kit::component::*;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rigili_bilibili::api::comment::CommentReply;
-use rigili_bilibili::{is_emote_image, normalize_url};
+use rigili_bilibili::{emote as emote_url, is_emote_image};
 use rigili_core::client;
 use rigili_core::emotes;
 use rigili_core::runtime::spawn_api;
@@ -136,7 +136,7 @@ impl InfoPanel {
                                         }
                                         let text = emote.text.clone();
                                         let icon = if is_emote_image(&emote.url) {
-                                            img(normalize_url(&emote.url))
+                                            img(emote_url(&emote.url, 64))
                                                 .image_cache(&images)
                                                 .size(px(26.))
                                                 .object_fit(ObjectFit::Contain)
@@ -191,7 +191,7 @@ impl InfoPanel {
                         .overflow_x_scroll()
                         .children(packages.iter().enumerate().map(|(index, package)| {
                             let icon = is_emote_image(&package.url)
-                                .then(|| normalize_url(&package.url));
+                                .then(|| emote_url(&package.url, 64));
                             div()
                                 .id(("comment-emote-package", index as u64))
                                 .h(px(28.))

@@ -1,4 +1,4 @@
-use rigili_bilibili::{CommentContent, CommentEmote, is_emote_image};
+use rigili_bilibili::{CommentContent, CommentEmote, emote as emote_url, is_emote_image};
 
 pub fn message_markdown(content: &CommentContent) -> String {
     let mut markdown = String::with_capacity(content.message.len() + 40);
@@ -29,11 +29,7 @@ pub fn message_markdown(content: &CommentContent) -> String {
             break;
         };
         push_message_text(&mut markdown, &rest[..index]);
-        let url = if emote.url.starts_with("//") {
-            format!("https:{}", emote.url)
-        } else {
-            emote.url.clone()
-        };
+        let url = emote_url(&emote.url, 64);
         markdown.push_str("<img src=\"");
         markdown.push_str(&escape_attr(&url));
         markdown.push_str("\" width=\"20\" height=\"20\" alt=\"");
@@ -115,7 +111,7 @@ mod tests {
 
         assert_eq!(
             message_markdown(&content),
-            "a <img src=\"https://i0.hdslb.com/doge.png\" width=\"20\" height=\"20\" alt=\"[doge]\" /> \\<b\\>"
+            "a <img src=\"https://i0.hdslb.com/doge.png@64w.webp\" width=\"20\" height=\"20\" alt=\"[doge]\" /> \\<b\\>"
         );
     }
 }

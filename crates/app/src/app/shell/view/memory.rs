@@ -40,5 +40,7 @@ fn log_image_tiers(cx: &App) {
             tier.loads
         ));
     }
+    let (l2_bytes, l2_entries) = rigili_core::image_cache::encoded_stats(cx);
+    line.push_str(&format!(" l2={}KB/{l2_entries}", l2_bytes / 1024));
     rigili_monitor::monitor!("mem-img", "{line}");
 }
