@@ -92,8 +92,8 @@ impl Tier {
 
     fn max_loads(self) -> usize {
         match self {
-            Self::Covers | Self::Avatars => 6,
-            Self::Related | Self::Emotes | Self::CommentPictures => 4,
+            Self::Covers | Self::Avatars => 16,
+            Self::Related | Self::Emotes | Self::CommentPictures => 8,
             Self::CommentPreviews | Self::Storyboards => 1,
         }
     }
