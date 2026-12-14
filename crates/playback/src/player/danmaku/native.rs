@@ -1,4 +1,4 @@
-rigili_macro::mod_prv!(atlas, gl, raster);
+rigili_macro::mod_prv!(atlas, raster, vk);
 
 use std::{
     collections::{HashMap, HashSet},
@@ -24,8 +24,8 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
 
 use self::{
     atlas::{AtlasRect, ShelfAtlas},
-    gl::{DanmakuGl, ExportedDmabuf, QuadInstance, SLOTS},
     raster::StripRasterizer,
+    vk::{DRM_FORMAT_ARGB8888, DanmakuVk, ExportedDmabuf, QuadInstance, SLOTS},
 };
 use super::{
     state::DanmakuState,
@@ -639,10 +639,13 @@ fn hsla_to_rgba8(color: Hsla) -> [u8; 4] {
     ]
 }
 
+const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+
 struct WaylandState {
     released: [bool; SLOTS],
     frame_pending: bool,
     failed: bool,
+    argb8888_modifiers: Vec<u64>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandState {
@@ -683,13 +686,25 @@ impl Dispatch<wl_region::WlRegion, ()> for WaylandState {
 
 impl Dispatch<ZwpLinuxDmabufV1, ()> for WaylandState {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &ZwpLinuxDmabufV1,
-        _: zwp_linux_dmabuf_v1::Event,
+        event: zwp_linux_dmabuf_v1::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let zwp_linux_dmabuf_v1::Event::Modifier {
+            format,
+            modifier_hi,
+            modifier_lo,
+        } = event
+            && format == DRM_FORMAT_ARGB8888
+        {
+            let modifier = (u64::from(modifier_hi) << 32) | u64::from(modifier_lo);
+            if modifier != DRM_FORMAT_MOD_INVALID && !state.argb8888_modifiers.contains(&modifier) {
+                state.argb8888_modifiers.push(modifier);
+            }
+        }
     }
 }
 
@@ -826,7 +841,7 @@ fn run_worker(
             }
         };
     let qh = queue.handle();
-    let dmabuf = match globals.bind::<ZwpLinuxDmabufV1, WaylandState, ()>(&qh, 2..=4, ()) {
+    let dmabuf = match globals.bind::<ZwpLinuxDmabufV1, WaylandState, ()>(&qh, 2..=3, ()) {
         Ok(dmabuf) => dmabuf,
         Err(error) => {
             let _ = ready_tx.send(Err(format!("linux-dmabuf unavailable: {error}")));
@@ -846,14 +861,21 @@ fn run_worker(
         }
     };
 
+    let mut wl_state = WaylandState {
+        released: [true; SLOTS],
+        frame_pending: false,
+        failed: false,
+        argb8888_modifiers: Vec::new(),
+    };
+
     let empty = compositor.create_region(&qh, ());
     surface.set_input_region(Some(&empty));
     surface.commit();
     empty.destroy();
-    let _ = connection.flush();
+    let _ = queue.roundtrip(&mut wl_state);
 
-    let mut gl = match DanmakuGl::new() {
-        Ok(gl) => gl,
+    let mut gpu = match DanmakuVk::new(&wl_state.argb8888_modifiers) {
+        Ok(gpu) => gpu,
         Err(error) => {
             dmabuf.destroy();
             let _ = connection.flush();
@@ -868,11 +890,6 @@ fn run_worker(
     let mut active_uids: HashSet<u64> = HashSet::new();
     let mut style_key: Option<StyleKey> = None;
     let mut buffers: [Option<CachedBuffer>; SLOTS] = std::array::from_fn(|_| None);
-    let mut wl_state = WaylandState {
-        released: [true; SLOTS],
-        frame_pending: false,
-        failed: false,
-    };
 
     let _ = ready_tx.send(Ok(()));
 
@@ -913,7 +930,7 @@ fn run_worker(
                     surface.attach(None, 0, 0);
                     surface.commit();
                     destroy_wayland_buffers(&mut buffers);
-                    gl.release_textures();
+                    gpu.release_textures();
                     atlas.reset();
                     cached.clear();
                     local_items.clear();
@@ -995,7 +1012,7 @@ fn run_worker(
             break;
         }
 
-        if local_items.is_empty() && !gl.has_surface() {
+        if local_items.is_empty() && !gpu.has_surface() {
             continue;
         }
 
@@ -1012,7 +1029,7 @@ fn run_worker(
             continue;
         }
 
-        match gl.ensure_surface(surface_size.0, surface_size.1) {
+        match gpu.ensure_surface(surface_size.0, surface_size.1) {
             Ok(Some(exported)) => {
                 build_wayland_buffers(&dmabuf, &qh, &exported, &mut buffers);
                 wl_state.released = [true; SLOTS];
@@ -1094,12 +1111,12 @@ fn run_worker(
                 need_repack = true;
                 break;
             };
-            if gl.ensure_atlas(atlas.width(), atlas.height()).is_err() {
+            if gpu.ensure_atlas(atlas.width(), atlas.height()).is_err() {
                 mark_failed(&signal);
                 need_repack = false;
                 break;
             }
-            gl.upload_strip(rect.x, rect.y, rect.width, rect.height, strip.pixels);
+            gpu.upload_strip(rect.x, rect.y, rect.width, rect.height, strip.pixels);
             new_widths.push((item.uid, strip.logical_width));
             widths_dirty = true;
             cached.insert(
@@ -1135,11 +1152,11 @@ fn run_worker(
                 let Some(rect) = atlas.allocate(strip.width, strip.height) else {
                     continue;
                 };
-                if gl.ensure_atlas(atlas.width(), atlas.height()).is_err() {
+                if gpu.ensure_atlas(atlas.width(), atlas.height()).is_err() {
                     mark_failed(&signal);
                     break;
                 }
-                gl.upload_strip(rect.x, rect.y, rect.width, rect.height, strip.pixels);
+                gpu.upload_strip(rect.x, rect.y, rect.width, rect.height, strip.pixels);
                 new_widths.push((item.uid, strip.logical_width));
                 widths_dirty = true;
                 cached.insert(
@@ -1221,7 +1238,7 @@ fn run_worker(
             }
         }
 
-        let (dmg_y, dmg_h) = gl.draw_slot(slot, &instances, opacity);
+        let (dmg_y, dmg_h) = gpu.draw_slot(slot, &instances, opacity);
 
         if (full_damage_pending || dmg_h > 0)
             && let Some(buffer) = buffers[slot].as_ref()

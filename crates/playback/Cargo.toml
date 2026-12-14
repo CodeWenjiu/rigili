@@ -10,10 +10,10 @@ repository.workspace = true
 video-monitor = ["rigili_monitor/video-monitor"]
 
 [dependencies]
+ash.workspace = true
 cosmic-text.workspace = true
-glow.workspace = true
 gpui-kit.workspace = true
-khronos-egl.workspace = true
+naga.workspace = true
 raw-window-handle = "0.6"
 rigili_bilibili.workspace = true
 rigili_core.workspace = true
