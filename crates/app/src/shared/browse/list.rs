@@ -42,6 +42,7 @@ impl PagedList {
     }
 
     pub(crate) fn scroll_to(&self, offset: ListOffset) {
+        self.motion.stop();
         self.state.scroll_to(offset);
     }
 
@@ -52,12 +53,13 @@ impl PagedList {
                 offset_in_item: px(0.),
             });
         } else {
-            self.state.scroll_to_reveal_item(index);
+            self.reveal_item(index);
         }
     }
 
     pub(crate) fn reveal_item(&self, index: usize) {
-        self.state.scroll_to_reveal_item(index);
+        self.motion.stop();
+        rigili_core::scroll::reveal_list_item(&self.state, index, gpui_kit::Edges::default());
     }
 
     pub(crate) fn render<V, R, T>(
@@ -239,8 +241,8 @@ mod tests {
     use gpui_kit::prelude::*;
     use gpui_kit::test::{TestEventExt as _, TestWindowExt};
     use gpui_kit::{
-        App, Bounds, Context, InputEvent as _, IntoElement, Pixels, Render, ScrollDelta, ScrollEvent,
-        TestAppContext, Window, div, point, px,
+        App, Bounds, Context, InputEvent as _, IntoElement, ListOffset, Pixels, Render, ScrollDelta,
+        ScrollEvent, TestAppContext, Window, div, point, px,
     };
 
     use super::PagedList;
@@ -357,6 +359,59 @@ mod tests {
         assert!(
             after_coast < after_gesture,
             "momentum should keep scrolling: {after_gesture:?} -> {after_coast:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn reveal_item_does_not_scroll_up_when_row_is_already_visible(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, |_| Fixture {
+            list: PagedList::new(px(400.)),
+        });
+        frames(cx, window, 2);
+
+        // Scroll so row 5 is partially clipped at the top (40px rows inside the viewport).
+        // Moving focus up to a lower row that is already fully visible must not scroll the list;
+        // GPUI's `scroll_to_reveal_item` previously scrolled up when `start_ix == scroll_top.item_ix`
+        // with a smaller `offset_in_item`.
+        cx.update(|cx| {
+            view.read(cx).list.scroll_to(ListOffset {
+                item_ix: 5,
+                offset_in_item: px(30.),
+            });
+        });
+        frames(cx, window, 2);
+
+        let before = cx.update(|cx| view.read(cx).list.offset().y);
+        let visible_row = cx.update(|cx| {
+            let state = &view.read(cx).list.state;
+            let viewport = state.viewport_bounds();
+            // Pick the lowest row whose bottom sits strictly above the viewport bottom
+            // (the exact target of pressing `k` from the bottom visible row).
+            (6..30)
+                .rev()
+                .find(|&ix| {
+                    state.bounds_for_item(ix).is_some_and(|row| {
+                        row.top() >= viewport.top() && row.bottom() <= viewport.bottom() - px(10.)
+                    })
+                })
+                .expect("a fully visible row above the bottom edge")
+        });
+
+        cx.update(|cx| view.read(cx).list.reveal_item(visible_row));
+        frames(cx, window, 2);
+        let after = cx.update(|cx| view.read(cx).list.offset().y);
+        assert_eq!(
+            after, before,
+            "revealing already-visible row {visible_row} must not scroll (before {before:?}, after {after:?})"
+        );
+
+        // Revealing the partially clipped top row 5 must scroll up to uncover its top edge.
+        cx.update(|cx| view.read(cx).list.reveal_item(5));
+        frames(cx, window, 2);
+        let uncovered = cx.update(|cx| view.read(cx).list.offset().y);
+        assert!(
+            uncovered > before,
+            "revealing clipped top row 5 must scroll up (before {before:?}, after {uncovered:?})"
         );
     }
 }

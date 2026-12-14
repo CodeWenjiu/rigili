@@ -113,7 +113,7 @@ impl Motion {
         true
     }
 
-    fn stop(&self) {
+    pub(crate) fn stop(&self) {
         let mut state = self.0.borrow_mut();
         state.running = false;
         state.kind = Kind::Idle;
