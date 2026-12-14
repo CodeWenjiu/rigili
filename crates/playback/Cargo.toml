@@ -23,7 +23,7 @@ rigili_player.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 image = { version = "0.25", default-features = false }
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
 

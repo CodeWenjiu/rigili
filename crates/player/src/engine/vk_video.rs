@@ -7,34 +7,59 @@ use std::{
 use ash::vk;
 
 use crate::{
-    Dmabuf, DmabufPlane, NATIVE_SLOTS, NativeFrame, VideoSize,
+    Dmabuf, DmabufPlane, HdrCapabilities, NATIVE_SLOTS, NativeFrame, TransferKind, VideoColorInfo,
+    VideoSize,
     vk_shared::{SharedVkDevice, shared_vk_device},
 };
 
-use super::ffmpeg::{PIX_NV12, PIX_P010, PIX_YUV420P, PIX_YUV420P10, RawVideoFrame, VaapiDmabuf};
+use super::ffmpeg::{
+    PIX_NV12, PIX_P010, PIX_YUV420P, PIX_YUV420P10, RawVideoFrame, TRC_HLG, TRC_PQ, VaapiDmabuf,
+};
 
 const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
+const DRM_FORMAT_ABGR2101010: u32 = u32::from_le_bytes(*b"AB30");
+const DRM_FORMAT_ARGB2101010: u32 = u32::from_le_bytes(*b"AR30");
 const DRM_FORMAT_R8: u32 = u32::from_le_bytes(*b"R8  ");
 const DRM_FORMAT_GR88: u32 = u32::from_le_bytes(*b"GR88");
 const DRM_FORMAT_R16: u32 = u32::from_le_bytes(*b"R16 ");
 const DRM_FORMAT_GR32: u32 = u32::from_le_bytes(*b"GR32");
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
-const SLOT_FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OutputFormat {
+    #[default]
+    SdrBgra8,
+    Hdr10Abgr,
+    Hdr10Argb,
+}
+
+impl OutputFormat {
+    fn vk_format(self) -> vk::Format {
+        match self {
+            Self::SdrBgra8 => vk::Format::B8G8R8A8_UNORM,
+            Self::Hdr10Abgr => vk::Format::A2B10G10R10_UNORM_PACK32,
+            Self::Hdr10Argb => vk::Format::A2R10G10B10_UNORM_PACK32,
+        }
+    }
+
+    fn drm_fourcc(self) -> u32 {
+        match self {
+            Self::SdrBgra8 => DRM_FORMAT_ARGB8888,
+            Self::Hdr10Abgr => DRM_FORMAT_ABGR2101010,
+            Self::Hdr10Argb => DRM_FORMAT_ARGB2101010,
+        }
+    }
+
+    fn is_hdr(self) -> bool {
+        !matches!(self, Self::SdrBgra8)
+    }
+}
 
 const WGSL_VIDEO: &str = r#"
 struct Params {
-    // Letterboxed video rect in normalized [0..1] viewport UV space: (x0, y0, x1, y1)
     rect: vec4<f32>,
-    // mode: 0 = bi-planar (NV12/P010), 1 = tri-planar (YUV420P/10)
-    // color_space: 0 = BT.709, 1 = BT.601, 2 = BT.2020
-    // color_trc: 0 = SDR, 1 = PQ, 2 = HLG
-    // full_range: 0 = limited, 1 = full
     flags: vec4<u32>,
-    // shift_scale: multiplier for 10-bit unpacked YUV420P10 (64.0) vs normalized (1.0)
-    shift_scale: f32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
+    extra: vec4<f32>,
 };
 
 @group(0) @binding(0) var video_sampler: sampler;
@@ -58,25 +83,43 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
     return out;
 }
 
-fn pq_to_linear(v: vec3<f32>) -> vec3<f32> {
-    let m1 = 0.1593017578125;
-    let m2 = 78.84375;
-    let c1 = 0.8359375;
-    let c2 = 18.8515625;
-    let c3 = 18.6875;
-    let p = pow(max(v, vec3<f32>(0.0)), vec3<f32>(1.0 / m2));
-    let num = max(p - vec3<f32>(c1), vec3<f32>(0.0));
-    let den = max(vec3<f32>(c2) - vec3<f32>(c3) * p, vec3<f32>(1e-6));
-    return pow(num / den, vec3<f32>(1.0 / m1)) * 100.0;
+const PQ_M1: f32 = 0.1593017578125;
+const PQ_M2: f32 = 78.84375;
+const PQ_C1: f32 = 0.8359375;
+const PQ_C2: f32 = 18.8515625;
+const PQ_C3: f32 = 18.6875;
+const SDR_REF_WHITE_NITS: f32 = 203.0;
+
+fn pq_to_nits_vec(v: vec3<f32>) -> vec3<f32> {
+    let p = pow(clamp(v, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / PQ_M2));
+    let num = max(p - vec3<f32>(PQ_C1), vec3<f32>(0.0));
+    let den = max(vec3<f32>(PQ_C2) - vec3<f32>(PQ_C3) * p, vec3<f32>(1e-6));
+    return pow(num / den, vec3<f32>(1.0 / PQ_M1)) * 10000.0;
 }
 
-fn hlg_to_linear(v: vec3<f32>) -> vec3<f32> {
+fn pq_to_nits_scalar(v: f32) -> f32 {
+    let p = pow(clamp(v, 0.0, 1.0), 1.0 / PQ_M2);
+    let num = max(p - PQ_C1, 0.0);
+    let den = max(PQ_C2 - PQ_C3 * p, 1e-6);
+    return pow(num / den, 1.0 / PQ_M1) * 10000.0;
+}
+
+fn nits_to_pq_scalar(nits: f32) -> f32 {
+    let y = pow(clamp(nits / 10000.0, 0.0, 1.0), PQ_M1);
+    return pow((PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y), PQ_M2);
+}
+
+fn hlg_to_nits(v: vec3<f32>) -> vec3<f32> {
+    let c_v = clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
     let a = 0.17883277;
     let b = 0.28466892;
     let c = 0.55991073;
-    let lo = (v * v) / 3.0;
-    let hi = (exp((v - vec3<f32>(c)) / a) + vec3<f32>(b)) / 12.0;
-    return select(hi, lo, v <= vec3<f32>(0.5)) * 10.0;
+    let lo = (c_v * c_v) / 3.0;
+    let hi = (exp((c_v - vec3<f32>(c)) / a) + vec3<f32>(b)) / 12.0;
+    let scene = select(hi, lo, c_v <= vec3<f32>(0.5));
+    let ys = dot(scene, vec3<f32>(0.2627, 0.6780, 0.0593));
+    let ootf = pow(max(ys, 1e-6), 0.2);
+    return scene * ootf * 1000.0;
 }
 
 fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
@@ -86,15 +129,51 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     return select(hi, lo, clamped <= vec3<f32>(0.0031308));
 }
 
-fn tonemap_hdr(linear_bt2020: vec3<f32>) -> vec3<f32> {
-    // BT.2020 linear -> BT.709 linear
-    let r = 1.6605 * linear_bt2020.r - 0.5876 * linear_bt2020.g - 0.0728 * linear_bt2020.b;
-    let g = -0.1246 * linear_bt2020.r + 1.1329 * linear_bt2020.g - 0.0083 * linear_bt2020.b;
-    let b = -0.0182 * linear_bt2020.r - 0.1006 * linear_bt2020.g + 1.1187 * linear_bt2020.b;
-    let rgb709 = max(vec3<f32>(r, g, b), vec3<f32>(0.0));
-    // Smooth Reinhard-extended tone curve preserving highlights
-    let mapped = rgb709 / (rgb709 + vec3<f32>(1.0));
-    return linear_to_srgb(mapped);
+fn tonemap_bt2390_to_sdr(rgb_nits: vec3<f32>, src_peak_nits: f32) -> vec3<f32> {
+    let lum = dot(rgb_nits, vec3<f32>(0.2627, 0.6780, 0.0593));
+    if (lum <= 1e-6) {
+        return vec3<f32>(0.0);
+    }
+
+    let src_peak = max(src_peak_nits, SDR_REF_WHITE_NITS);
+    let max_pq = max(nits_to_pq_scalar(src_peak), 1e-5);
+    let dst_pq = nits_to_pq_scalar(SDR_REF_WHITE_NITS);
+    let e1 = clamp(nits_to_pq_scalar(lum) / max_pq, 0.0, 1.0);
+    let max_lum = dst_pq / max_pq;
+    let ks = max(1.5 * max_lum - 0.5, 0.0);
+
+    var e2 = e1;
+    if (e1 > ks) {
+        let t = (e1 - ks) / max(1.0 - ks, 1e-5);
+        let t2 = t * t;
+        let t3 = t2 * t;
+        e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * ks
+            + (t3 - 2.0 * t2 + t) * (1.0 - ks)
+            + (-2.0 * t3 + 3.0 * t2) * max_lum;
+    }
+
+    let out_lum = pq_to_nits_scalar(e2 * max_pq);
+    let mapped = (rgb_nits * (out_lum / lum)) / SDR_REF_WHITE_NITS;
+
+    var rgb709 = vec3<f32>(
+         1.660491 * mapped.r - 0.587641 * mapped.g - 0.072850 * mapped.b,
+        -0.124550 * mapped.r + 1.132900 * mapped.g - 0.008349 * mapped.b,
+        -0.018151 * mapped.r - 0.100579 * mapped.g + 1.118730 * mapped.b,
+    );
+
+    let l709 = clamp(dot(rgb709, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    let min_c = min(min(rgb709.r, rgb709.g), rgb709.b);
+    if (min_c < 0.0 && l709 > min_c) {
+        let factor = l709 / (l709 - min_c);
+        rgb709 = vec3<f32>(l709) + (rgb709 - vec3<f32>(l709)) * factor;
+    }
+    let max_c = max(max(rgb709.r, rgb709.g), rgb709.b);
+    if (max_c > 1.0 && max_c > l709) {
+        let factor = (1.0 - l709) / (max_c - l709);
+        rgb709 = vec3<f32>(l709) + (rgb709 - vec3<f32>(l709)) * factor;
+    }
+
+    return linear_to_srgb(rgb709);
 }
 
 @fragment
@@ -109,17 +188,20 @@ fn fs_main(input: VsOut) -> @location(0) vec4<f32> {
     let cs = params.flags.y;
     let trc = params.flags.z;
     let full = params.flags.w;
+    let shift_scale = params.extra.x;
+    let src_peak_nits = params.extra.y;
+    let passthrough_hdr = params.extra.z > 0.5;
 
-    var y = textureSample(tex_y, video_sampler, uv).r * params.shift_scale;
+    var y = textureSample(tex_y, video_sampler, uv).r * shift_scale;
     var cb: f32;
     var cr: f32;
     if (mode == 0u) {
-        let uv_s = textureSample(tex_u, video_sampler, uv).rg * params.shift_scale;
+        let uv_s = textureSample(tex_u, video_sampler, uv).rg * shift_scale;
         cb = uv_s.x;
         cr = uv_s.y;
     } else {
-        cb = textureSample(tex_u, video_sampler, uv).r * params.shift_scale;
-        cr = textureSample(tex_v, video_sampler, uv).r * params.shift_scale;
+        cb = textureSample(tex_u, video_sampler, uv).r * shift_scale;
+        cr = textureSample(tex_v, video_sampler, uv).r * shift_scale;
     }
 
     if (full == 0u) {
@@ -133,21 +215,18 @@ fn fs_main(input: VsOut) -> @location(0) vec4<f32> {
 
     var rgb: vec3<f32>;
     if (cs == 1u) {
-        // BT.601
         rgb = vec3<f32>(
             y + 1.402 * cr,
             y - 0.344136 * cb - 0.714136 * cr,
             y + 1.772 * cb,
         );
     } else if (cs == 2u) {
-        // BT.2020
         rgb = vec3<f32>(
             y + 1.4746 * cr,
             y - 0.164553 * cb - 0.571353 * cr,
             y + 1.8814 * cb,
         );
     } else {
-        // BT.709
         rgb = vec3<f32>(
             y + 1.5748 * cr,
             y - 0.187324 * cb - 0.468124 * cr,
@@ -155,10 +234,12 @@ fn fs_main(input: VsOut) -> @location(0) vec4<f32> {
         );
     }
 
-    if (trc == 1u) {
-        rgb = tonemap_hdr(pq_to_linear(rgb));
+    if (trc != 0u && passthrough_hdr) {
+        rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    } else if (trc == 1u) {
+        rgb = tonemap_bt2390_to_sdr(pq_to_nits_vec(rgb), src_peak_nits);
     } else if (trc == 2u) {
-        rgb = tonemap_hdr(hlg_to_linear(rgb));
+        rgb = tonemap_bt2390_to_sdr(hlg_to_nits(rgb), 1000.0);
     } else {
         rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     }
@@ -172,8 +253,7 @@ fn fs_main(input: VsOut) -> @location(0) vec4<f32> {
 struct VideoParams {
     rect: [f32; 4],
     flags: [u32; 4],
-    shift_scale: f32,
-    _pad: [f32; 3],
+    extra: [f32; 4],
 }
 
 struct VkBufferAlloc {
@@ -208,8 +288,16 @@ impl OutputSlot {
     }
 }
 
+struct HdrPipeline {
+    format: OutputFormat,
+    render_pass: vk::RenderPass,
+    pipeline: vk::Pipeline,
+    modifiers: Vec<u64>,
+}
+
 pub(super) struct VkVideoRenderer {
     vk: Arc<SharedVkDevice>,
+    spv: Vec<u32>,
     cmd_pool: vk::CommandPool,
     cmd_buf: vk::CommandBuffer,
     fence: vk::Fence,
@@ -219,6 +307,8 @@ pub(super) struct VkVideoRenderer {
     descriptor_set: vk::DescriptorSet,
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    hdr_target: Option<HdrPipeline>,
+    hdr_probe_failed: bool,
     sampler: vk::Sampler,
     params_buf: VkBufferAlloc,
     staging: Option<VkBufferAlloc>,
@@ -226,6 +316,7 @@ pub(super) struct VkVideoRenderer {
     sw_planes: [Option<VkImageAlloc>; 3],
     slots: [OutputSlot; NATIVE_SLOTS],
     slot_size: VideoSize,
+    slot_format: OutputFormat,
     slot_generation: u64,
     next_generation: u64,
 }
@@ -256,12 +347,12 @@ impl VkVideoRenderer {
         let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
             .map_err(|error| format!("create video fence: {error}"))?;
 
-        let render_pass = create_render_pass(device)?;
+        let render_pass = create_render_pass(device, OutputFormat::SdrBgra8.vk_format())?;
         let descriptor_set_layout = create_descriptor_set_layout(device)?;
         let (descriptor_pool, descriptor_set) =
             create_descriptor_set(device, descriptor_set_layout)?;
-        let (pipeline_layout, pipeline) =
-            create_pipeline(device, render_pass, descriptor_set_layout, &spv)?;
+        let pipeline_layout = create_pipeline_layout(device, descriptor_set_layout)?;
+        let pipeline = create_graphics_pipeline(device, render_pass, pipeline_layout, &spv)?;
 
         let sampler_info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::LINEAR)
@@ -297,6 +388,7 @@ impl VkVideoRenderer {
 
         Ok(Self {
             vk,
+            spv,
             cmd_pool,
             cmd_buf,
             fence,
@@ -306,6 +398,8 @@ impl VkVideoRenderer {
             descriptor_set,
             pipeline_layout,
             pipeline,
+            hdr_target: None,
+            hdr_probe_failed: false,
             sampler,
             params_buf,
             staging: None,
@@ -313,6 +407,7 @@ impl VkVideoRenderer {
             sw_planes: [None, None, None],
             slots: std::array::from_fn(|_| OutputSlot::empty()),
             slot_size: VideoSize::default(),
+            slot_format: OutputFormat::SdrBgra8,
             slot_generation: 0,
             next_generation: 1,
         })
@@ -324,11 +419,13 @@ impl VkVideoRenderer {
         viewport: VideoSize,
         frame: &RawVideoFrame,
         vaapi: &VaapiDmabuf,
+        hdr_caps: HdrCapabilities,
     ) -> Result<NativeFrame, String> {
         if vaapi.layers.len() < 2 {
             return Err("VA-API export returned fewer than 2 layers".into());
         }
-        self.ensure_slot(slot_index, viewport)?;
+        let output_format = self.resolve_output_format(frame_transfer(frame), hdr_caps);
+        self.ensure_slot(slot_index, viewport, output_format)?;
 
         let imported_y = self.import_vaapi_layer(vaapi, 0, vaapi.width, vaapi.height)?;
         let imported_uv = match self.import_vaapi_layer(
@@ -352,9 +449,8 @@ impl VkVideoRenderer {
             imported_uv.view,
             self.dummy_tex.view,
             0,
-            frame.color_space,
-            frame.color_trc,
-            frame.full_range,
+            frame,
+            output_format,
             1.0,
             true,
             &[imported_y.image, imported_uv.image],
@@ -371,12 +467,14 @@ impl VkVideoRenderer {
         slot_index: usize,
         viewport: VideoSize,
         frame: &RawVideoFrame,
+        hdr_caps: HdrCapabilities,
     ) -> Result<NativeFrame, String> {
         let w = frame.width.max(1) as u32;
         let h = frame.height.max(1) as u32;
         let cw = w.div_ceil(2);
         let ch = h.div_ceil(2);
-        self.ensure_slot(slot_index, viewport)?;
+        let output_format = self.resolve_output_format(frame_transfer(frame), hdr_caps);
+        self.ensure_slot(slot_index, viewport, output_format)?;
 
         let (mode, shift_scale) = match frame.pix_fmt {
             PIX_YUV420P => {
@@ -418,9 +516,8 @@ impl VkVideoRenderer {
             u_view,
             v_view,
             mode,
-            frame.color_space,
-            frame.color_trc,
-            frame.full_range,
+            frame,
+            output_format,
             shift_scale,
             false,
             &[],
@@ -439,6 +536,7 @@ impl VkVideoRenderer {
             destroy_buffer_alloc(&self.vk.device, staging);
         }
         self.slot_size = VideoSize::default();
+        self.slot_format = OutputFormat::SdrBgra8;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -451,9 +549,8 @@ impl VkVideoRenderer {
         u_view: vk::ImageView,
         v_view: vk::ImageView,
         mode: u32,
-        color_space: i32,
-        color_trc: i32,
-        full_range: i32,
+        frame: &RawVideoFrame,
+        output_format: OutputFormat,
         shift_scale: f32,
         transition_external: bool,
         external_images: &[vk::Image],
@@ -462,17 +559,23 @@ impl VkVideoRenderer {
             .framebuffer
             .ok_or("missing video slot framebuffer")?;
 
+        let transfer = frame_transfer(frame);
+        let passthrough_hdr = output_format.is_hdr();
         let rect = letterbox_rect(viewport, video_size);
         let params = VideoParams {
             rect,
             flags: [
                 mode,
-                color_space.max(0) as u32,
-                color_trc.max(0) as u32,
-                full_range.max(0) as u32,
+                frame.color_space.max(0) as u32,
+                frame.color_trc.max(0) as u32,
+                frame.full_range.max(0) as u32,
             ],
-            shift_scale,
-            _pad: [0.0; 3],
+            extra: [
+                shift_scale,
+                source_peak_nits(frame, transfer),
+                if passthrough_hdr { 1.0 } else { 0.0 },
+                0.0,
+            ],
         };
         // SAFETY: params_buf is persistently mapped for size_of::<VideoParams>().
         unsafe {
@@ -493,8 +596,15 @@ impl VkVideoRenderer {
             self.params_buf.buffer,
         );
 
-        let render_pass = self.render_pass;
-        let pipeline = self.pipeline;
+        let (render_pass, pipeline) = if passthrough_hdr {
+            let hdr = self
+                .hdr_target
+                .as_ref()
+                .ok_or("missing HDR graphics pipeline")?;
+            (hdr.render_pass, hdr.pipeline)
+        } else {
+            (self.render_pass, self.pipeline)
+        };
         let pipeline_layout = self.pipeline_layout;
         let descriptor_set = self.descriptor_set;
 
@@ -582,11 +692,23 @@ impl VkVideoRenderer {
             .ok_or("missing exported slot dmabuf")?
             .try_clone()
             .map_err(|error| format!("clone video dmabuf fd: {error}"))?;
+        let color = if passthrough_hdr {
+            VideoColorInfo {
+                transfer,
+                max_cll: frame.max_cll,
+                max_fall: frame.max_fall,
+                mastering_max_nits: frame.mastering_max_nits,
+                mastering_min_ten_thousandths: frame.mastering_min_ten_thousandths,
+            }
+        } else {
+            VideoColorInfo::default()
+        };
         Ok(NativeFrame {
             slot: slot_index as u8,
             width: viewport.width,
             height: viewport.height,
             dmabuf,
+            color,
         })
     }
 
@@ -878,26 +1000,106 @@ impl VkVideoRenderer {
         })
     }
 
-    fn ensure_slot(&mut self, slot_index: usize, size: VideoSize) -> Result<(), String> {
+    fn resolve_output_format(
+        &mut self,
+        transfer: TransferKind,
+        hdr_caps: HdrCapabilities,
+    ) -> OutputFormat {
+        if !hdr_caps.supports(transfer) {
+            return OutputFormat::SdrBgra8;
+        }
+        let candidates = [
+            (hdr_caps.ab30, OutputFormat::Hdr10Abgr),
+            (hdr_caps.ar30, OutputFormat::Hdr10Argb),
+        ];
+        if let Some(existing) = &self.hdr_target
+            && candidates
+                .iter()
+                .any(|&(allowed, fmt)| allowed && fmt == existing.format)
+        {
+            return existing.format;
+        }
+        if self.hdr_probe_failed {
+            return OutputFormat::SdrBgra8;
+        }
+        for (allowed, fmt) in candidates {
+            if !allowed {
+                continue;
+            }
+            let modifiers = self.vk.query_exportable_modifiers_for(fmt.vk_format());
+            if self.vk.ext_drm_modifier.is_some() && modifiers.is_empty() {
+                continue;
+            }
+            match create_render_pass(&self.vk.device, fmt.vk_format()).and_then(|rp| {
+                match create_graphics_pipeline(
+                    &self.vk.device,
+                    rp,
+                    self.pipeline_layout,
+                    &self.spv,
+                ) {
+                    Ok(pipeline) => Ok((rp, pipeline)),
+                    Err(error) => {
+                        // SAFETY: clean up render pass on pipeline error.
+                        unsafe { self.vk.device.destroy_render_pass(rp, None) };
+                        Err(error)
+                    }
+                }
+            }) {
+                Ok((render_pass, pipeline)) => {
+                    if let Some(old) = self.hdr_target.take() {
+                        self.vk.wait_queue_idle();
+                        self.destroy_slots();
+                        // SAFETY: queue is idle and dependent framebuffers are destroyed.
+                        unsafe {
+                            self.vk.device.destroy_pipeline(old.pipeline, None);
+                            self.vk.device.destroy_render_pass(old.render_pass, None);
+                        }
+                    }
+                    self.hdr_target = Some(HdrPipeline {
+                        format: fmt,
+                        render_pass,
+                        pipeline,
+                        modifiers,
+                    });
+                    return fmt;
+                }
+                Err(_) => continue,
+            }
+        }
+        self.hdr_probe_failed = true;
+        OutputFormat::SdrBgra8
+    }
+
+    fn ensure_slot(
+        &mut self,
+        slot_index: usize,
+        size: VideoSize,
+        format: OutputFormat,
+    ) -> Result<(), String> {
         if size.width == 0 || size.height == 0 {
             return Err("empty video viewport".into());
         }
         if slot_index >= NATIVE_SLOTS {
             return Err(format!("invalid video slot index {slot_index}"));
         }
-        if self.slot_size != size {
+        if self.slot_size != size || self.slot_format != format {
             self.vk.wait_queue_idle();
             self.destroy_slots();
             self.slot_generation = self.next_generation;
             self.next_generation = self.next_generation.wrapping_add(1);
             self.slot_size = size;
+            self.slot_format = format;
         }
         if self.slots[slot_index].image.is_some() {
             return Ok(());
         }
 
-        let (img, dmabuf) =
-            self.create_exportable_slot(size.width, size.height, self.slot_generation)?;
+        let (img, dmabuf) = self.create_exportable_slot(
+            size.width,
+            size.height,
+            self.slot_generation,
+            format,
+        )?;
         if let Err(error) = transition_image(
             &self.vk,
             self.cmd_buf,
@@ -910,9 +1112,17 @@ impl VkVideoRenderer {
             return Err(error);
         }
 
+        let render_pass = if format.is_hdr() {
+            self.hdr_target
+                .as_ref()
+                .ok_or("missing HDR render pass")?
+                .render_pass
+        } else {
+            self.render_pass
+        };
         let attachments = [img.view];
         let fb_info = vk::FramebufferCreateInfo::default()
-            .render_pass(self.render_pass)
+            .render_pass(render_pass)
             .attachments(&attachments)
             .width(size.width)
             .height(size.height)
@@ -951,8 +1161,16 @@ impl VkVideoRenderer {
         width: u32,
         height: u32,
         generation: u64,
+        format: OutputFormat,
     ) -> Result<(VkImageAlloc, Dmabuf), String> {
-        let export_modifiers = self.vk.export_modifiers();
+        let vk_format = format.vk_format();
+        let export_modifiers = if format.is_hdr() {
+            self.hdr_target
+                .as_ref()
+                .map_or(&[][..], |hdr| hdr.modifiers.as_slice())
+        } else {
+            self.vk.export_modifiers()
+        };
         let mut ext_info = vk::ExternalMemoryImageCreateInfo::default()
             .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
         let mut mod_list_info = vk::ImageDrmFormatModifierListCreateInfoEXT::default()
@@ -962,7 +1180,7 @@ impl VkVideoRenderer {
             self.vk.ext_drm_modifier.is_some() && !export_modifiers.is_empty();
         let mut img_info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
-            .format(SLOT_FORMAT)
+            .format(vk_format)
             .extent(vk::Extent3D {
                 width,
                 height,
@@ -1038,7 +1256,7 @@ impl VkVideoRenderer {
         let view_info = vk::ImageViewCreateInfo::default()
             .image(image)
             .view_type(vk::ImageViewType::TYPE_2D)
-            .format(SLOT_FORMAT)
+            .format(vk_format)
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 base_mip_level: 0,
@@ -1073,7 +1291,7 @@ impl VkVideoRenderer {
                         image,
                         memory,
                         view,
-                        format: SLOT_FORMAT,
+                        format: vk_format,
                         width,
                         height,
                     },
@@ -1110,7 +1328,7 @@ impl VkVideoRenderer {
                         image,
                         memory,
                         view,
-                        format: SLOT_FORMAT,
+                        format: vk_format,
                         width,
                         height,
                     },
@@ -1124,7 +1342,7 @@ impl VkVideoRenderer {
                         image,
                         memory,
                         view,
-                        format: SLOT_FORMAT,
+                        format: vk_format,
                         width,
                         height,
                     },
@@ -1137,7 +1355,7 @@ impl VkVideoRenderer {
         let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
         let dmabuf = Dmabuf {
             generation,
-            fourcc: DRM_FORMAT_ARGB8888,
+            fourcc: format.drm_fourcc(),
             modifier,
             planes: vec![DmabufPlane {
                 fd,
@@ -1151,7 +1369,7 @@ impl VkVideoRenderer {
                 image,
                 memory,
                 view,
-                format: SLOT_FORMAT,
+                format: vk_format,
                 width,
                 height,
             },
@@ -1187,6 +1405,10 @@ impl Drop for VkVideoRenderer {
         // SAFETY: all dependent resources have already been destroyed; shared
         // VkDevice/VkInstance live in `self.vk` and drop after this body.
         unsafe {
+            if let Some(hdr) = self.hdr_target.take() {
+                device.destroy_pipeline(hdr.pipeline, None);
+                device.destroy_render_pass(hdr.render_pass, None);
+            }
             device.destroy_sampler(self.sampler, None);
             device.destroy_pipeline(self.pipeline, None);
             device.destroy_pipeline_layout(self.pipeline_layout, None);
@@ -1251,9 +1473,28 @@ fn compile_video_wgsl() -> Result<Vec<u32>, String> {
         .map_err(|error| format!("compile video SPIR-V: {error}"))
 }
 
-fn create_render_pass(device: &ash::Device) -> Result<vk::RenderPass, String> {
+fn frame_transfer(frame: &RawVideoFrame) -> TransferKind {
+    match frame.color_trc {
+        TRC_PQ => TransferKind::Pq,
+        TRC_HLG => TransferKind::Hlg,
+        _ => TransferKind::Sdr,
+    }
+}
+
+fn source_peak_nits(frame: &RawVideoFrame, transfer: TransferKind) -> f32 {
+    match transfer {
+        TransferKind::Pq => {
+            let peak = frame.max_cll.max(frame.mastering_max_nits);
+            if peak > 203 { peak as f32 } else { 1000.0 }
+        }
+        TransferKind::Hlg => 1000.0,
+        TransferKind::Sdr => 203.0,
+    }
+}
+
+fn create_render_pass(device: &ash::Device, format: vk::Format) -> Result<vk::RenderPass, String> {
     let attachments = [vk::AttachmentDescription::default()
-        .format(SLOT_FORMAT)
+        .format(format)
         .samples(vk::SampleCountFlags::TYPE_1)
         .load_op(vk::AttachmentLoadOp::DONT_CARE)
         .store_op(vk::AttachmentStoreOp::STORE)
@@ -1407,27 +1648,27 @@ fn update_video_descriptors(
     unsafe { device.update_descriptor_sets(&writes, &[]) };
 }
 
-fn create_pipeline(
+fn create_pipeline_layout(
+    device: &ash::Device,
+    set_layout: vk::DescriptorSetLayout,
+) -> Result<vk::PipelineLayout, String> {
+    let set_layouts = [set_layout];
+    let layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+    // SAFETY: set_layout belongs to device.
+    unsafe { device.create_pipeline_layout(&layout_info, None) }
+        .map_err(|error| format!("create video pipeline layout: {error}"))
+}
+
+fn create_graphics_pipeline(
     device: &ash::Device,
     render_pass: vk::RenderPass,
-    set_layout: vk::DescriptorSetLayout,
+    pipeline_layout: vk::PipelineLayout,
     spv: &[u32],
-) -> Result<(vk::PipelineLayout, vk::Pipeline), String> {
+) -> Result<vk::Pipeline, String> {
     let module_info = vk::ShaderModuleCreateInfo::default().code(spv);
     // SAFETY: spv is validated SPIR-V.
     let shader = unsafe { device.create_shader_module(&module_info, None) }
         .map_err(|error| format!("create video shader module: {error}"))?;
-    let set_layouts = [set_layout];
-    let layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
-    // SAFETY: set_layout belongs to device.
-    let pipeline_layout = match unsafe { device.create_pipeline_layout(&layout_info, None) } {
-        Ok(layout) => layout,
-        Err(error) => {
-            // SAFETY: clean up shader on error.
-            unsafe { device.destroy_shader_module(shader, None) };
-            return Err(format!("create video pipeline layout: {error}"));
-        }
-    };
 
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
@@ -1482,12 +1723,8 @@ fn create_pipeline(
     unsafe { device.destroy_shader_module(shader, None) };
 
     match result {
-        Ok(pipelines) => Ok((pipeline_layout, pipelines[0])),
-        Err((_, error)) => {
-            // SAFETY: clean up pipeline layout on error.
-            unsafe { device.destroy_pipeline_layout(pipeline_layout, None) };
-            Err(format!("create video graphics pipeline: {error}"))
-        }
+        Ok(pipelines) => Ok(pipelines[0]),
+        Err((_, error)) => Err(format!("create video graphics pipeline: {error}")),
     }
 }
 
@@ -1757,9 +1994,12 @@ fn transition_image(
 
 #[cfg(test)]
 mod tests {
-    use super::{VkVideoRenderer, compile_video_wgsl, letterbox_rect};
-    use crate::VideoSize;
-    use crate::engine::ffmpeg::{PIX_YUV420P, RawVideoFrame};
+    use super::{
+        DRM_FORMAT_ABGR2101010, DRM_FORMAT_ARGB8888, VkVideoRenderer, compile_video_wgsl,
+        letterbox_rect,
+    };
+    use crate::engine::ffmpeg::{PIX_P010, PIX_YUV420P, RawVideoFrame, TRC_PQ};
+    use crate::{HdrCapabilities, TransferKind, VideoSize};
 
     #[test]
     fn compiles_video_wgsl_to_valid_spirv() {
@@ -1795,11 +2035,60 @@ mod tests {
             full_range: 0,
             planes: [y.as_ptr(), u.as_ptr(), v.as_ptr()],
             linesize: [64, 32, 32],
+            ..RawVideoFrame::default()
         };
         let out = vk
-            .render_software(0, VideoSize::new(320, 180), &frame)
+            .render_software(0, VideoSize::new(320, 180), &frame, HdrCapabilities::default())
             .expect("render software YUV420P");
         assert_eq!((out.width, out.height), (320, 180));
+        assert_eq!(out.dmabuf.fourcc, DRM_FORMAT_ARGB8888);
+        assert_eq!(out.color.transfer, TransferKind::Sdr);
         assert_eq!(out.dmabuf.planes.len(), 1);
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan GPU with 10-bit DMA-BUF export"]
+    fn renders_hdr10_p010_for_both_sdr_tonemap_and_10bit_passthrough() {
+        let mut vk = VkVideoRenderer::new().expect("init VkVideoRenderer");
+        let y = vec![32768u16; 64 * 36];
+        let uv = vec![32768u16; 64 * 18];
+        let frame = RawVideoFrame {
+            pts: 0.0,
+            duration: 0.033,
+            width: 64,
+            height: 36,
+            pix_fmt: PIX_P010,
+            color_space: 2,
+            color_trc: TRC_PQ,
+            full_range: 0,
+            max_cll: 1000,
+            max_fall: 400,
+            mastering_max_nits: 1000,
+            mastering_min_ten_thousandths: 50,
+            planes: [y.as_ptr().cast(), uv.as_ptr().cast(), std::ptr::null()],
+            linesize: [128, 128, 0],
+        };
+
+        let sdr = vk
+            .render_software(0, VideoSize::new(320, 180), &frame, HdrCapabilities::default())
+            .expect("HDR10 -> SDR BT.2390 tonemap");
+        assert_eq!(sdr.dmabuf.fourcc, DRM_FORMAT_ARGB8888);
+        assert_eq!(sdr.color.transfer, TransferKind::Sdr);
+
+        let hdr_caps = HdrCapabilities {
+            pq: true,
+            hlg: true,
+            ab30: true,
+            ar30: true,
+        };
+        let hdr = vk
+            .render_software(0, VideoSize::new(320, 180), &frame, hdr_caps)
+            .expect("HDR10 10-bit passthrough");
+        assert_eq!(hdr.dmabuf.fourcc, DRM_FORMAT_ABGR2101010);
+        assert_eq!(hdr.color.transfer, TransferKind::Pq);
+        assert_eq!(hdr.color.max_cll, 1000);
+        assert_eq!(hdr.color.max_fall, 400);
+        assert_eq!(hdr.color.mastering_max_nits, 1000);
+        assert_eq!(hdr.color.mastering_min_ten_thousandths, 50);
     }
 }

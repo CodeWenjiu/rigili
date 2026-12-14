@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::{
-    VideoSize,
+    HdrCapabilities, TransferKind, VideoSize,
     playback::{
         BufferedRange, Command, NativeSlot, PlaybackPhase, RenderBackend, RenderWake, StatusSlot,
         VideoFrame, WorkerSlots, lock, mutate_status,
@@ -15,7 +15,9 @@ use crate::{
 
 use self::{
     audio::{AUDIO_SAMPLE_RATE, AudioSink},
-    ffmpeg::{AvSession, DemuxStep, PIX_VAAPI, RawVideoFrame, ReceiveStatus, VaapiDmabuf},
+    ffmpeg::{
+        AvSession, DemuxStep, PIX_VAAPI, RawVideoFrame, ReceiveStatus, TRC_HLG, TRC_PQ, VaapiDmabuf,
+    },
     tempo::TempoStretcher,
     vk_video::VkVideoRenderer,
 };
@@ -90,6 +92,8 @@ struct EngineState {
     vk_renderer: Option<VkVideoRenderer>,
     vk_failed: bool,
     native_enabled: bool,
+    hdr_caps: HdrCapabilities,
+    logged_hdr_mode: Option<(i32, bool)>,
     viewport: VideoSize,
     video_size: Option<VideoSize>,
     duration: f64,
@@ -127,6 +131,8 @@ impl EngineState {
             vk_renderer: None,
             vk_failed: false,
             native_enabled: false,
+            hdr_caps: HdrCapabilities::default(),
+            logged_hdr_mode: None,
             viewport: VideoSize::default(),
             video_size: None,
             duration: 0.0,
@@ -237,6 +243,7 @@ impl EngineState {
         self.last_video_pts = 0.0;
         self.last_audio_pts = 0.0;
         self.last_frame_rgba = None;
+        self.logged_hdr_mode = None;
         self.current_video_url = None;
         self.current_audio_url = None;
         self.phase = PlaybackPhase::Idle;
@@ -700,15 +707,39 @@ impl EngineState {
                     capped_video_output_size(self.viewport, VideoSize::new(vid_w, vid_h));
                 let rendered = if let Some(vk) = &mut self.vk_renderer {
                     if let Some(vaapi) = &pending.vaapi {
-                        vk.render_vaapi(slot, target_vp, &pending.frame, vaapi)
+                        vk.render_vaapi(slot, target_vp, &pending.frame, vaapi, self.hdr_caps)
                     } else {
-                        vk.render_software(slot, target_vp, &pending.frame)
+                        vk.render_software(slot, target_vp, &pending.frame, self.hdr_caps)
                     }
                 } else {
                     Err("missing Vulkan renderer".into())
                 };
                 match rendered {
                     Ok(native_frame) => {
+                        let passthrough = native_frame.color.transfer != TransferKind::Sdr;
+                        let mode_key = (pending.frame.color_trc, passthrough);
+                        if self.logged_hdr_mode != Some(mode_key) {
+                            self.logged_hdr_mode = Some(mode_key);
+                            if pending.frame.color_trc == TRC_PQ || pending.frame.color_trc == TRC_HLG {
+                                let label = if pending.frame.color_trc == TRC_PQ {
+                                    "PQ"
+                                } else {
+                                    "HLG"
+                                };
+                                let mode = if passthrough {
+                                    "10-bit passthrough"
+                                } else {
+                                    "SDR BT.2390 tonemap"
+                                };
+                                rigili_monitor::monitor!(
+                                    "player",
+                                    "hdr mode: {label} -> {mode} (max_cll={} max_fall={} mastering_max={})",
+                                    pending.frame.max_cll,
+                                    pending.frame.max_fall,
+                                    pending.frame.mastering_max_nits
+                                );
+                            }
+                        }
                         native.publish(native_frame);
                         return;
                     }
@@ -926,6 +957,15 @@ pub(crate) fn run_engine_worker(
                             state.redraw_last(&slots.frame, &slots.native);
                         }
                     }
+                    Command::SetHdrCapabilities(caps) => {
+                        if state.hdr_caps != caps {
+                            state.hdr_caps = caps;
+                            state.logged_hdr_mode = None;
+                            if state.paused && state.video_session.is_some() {
+                                state.redraw_last(&slots.frame, &slots.native);
+                            }
+                        }
+                    }
                     Command::Redraw => {
                         if state.paused {
                             state.redraw_last(&slots.frame, &slots.native);
@@ -974,7 +1014,7 @@ mod tests {
     };
 
     use super::capped_video_output_size;
-    use crate::{Player, VideoSize};
+    use crate::{HdrCapabilities, Player, TransferKind, VideoSize};
 
     #[test]
     fn caps_video_dmabuf_to_source_resolution_while_preserving_viewport_aspect() {
@@ -1048,6 +1088,63 @@ mod tests {
             thread::sleep(Duration::from_millis(15));
         }
         assert!(resized, "expected resized 240x180 frame while paused");
+        assert!(!player.native_output_failed());
+    }
+
+    #[test]
+    #[ignore = "requires RIGILI_TEST_HDR_VIDEO, VA-API 10-bit P010, and Vulkan 10-bit DMA-BUF"]
+    fn plays_vaapi_hdr10_passthrough_and_sdr_tonemap() {
+        let video = std::env::var("RIGILI_TEST_HDR_VIDEO").expect("RIGILI_TEST_HDR_VIDEO");
+        let player = Player::new();
+        player.set_viewport(VideoSize::new(320, 180));
+        player.set_native_output(true);
+        player.set_hdr_capabilities(HdrCapabilities {
+            pq: true,
+            hlg: true,
+            ab30: true,
+            ar30: true,
+        });
+        player.load(&video, None, None);
+
+        let ab30 = u32::from_le_bytes(*b"AB30");
+        let ar30 = u32::from_le_bytes(*b"AR30");
+        let ar24 = u32::from_le_bytes(*b"AR24");
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut hdr_frame = None;
+        while Instant::now() < deadline && hdr_frame.is_none() {
+            assert!(
+                !player.native_output_failed(),
+                "native Vulkan HDR10 failed: {:?}",
+                player.status().error
+            );
+            for frame in player.take_native_frames() {
+                let info = (frame.dmabuf.fourcc, frame.color);
+                player.native_frame_released(frame.slot);
+                hdr_frame = Some(info);
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        let (fourcc, color) = hdr_frame.expect("expected at least one HDR10 frame");
+        assert!(fourcc == ab30 || fourcc == ar30, "unexpected HDR fourcc {fourcc:#x}");
+        assert_eq!(color.transfer, TransferKind::Pq);
+        assert_eq!(color.max_cll, 1000);
+        assert_eq!(color.max_fall, 400);
+        assert_eq!(color.mastering_max_nits, 1000);
+
+        player.set_hdr_capabilities(HdrCapabilities::default());
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut sdr_fallback = false;
+        while Instant::now() < deadline && !sdr_fallback {
+            for frame in player.take_native_frames() {
+                if frame.dmabuf.fourcc == ar24 && frame.color.transfer == TransferKind::Sdr {
+                    sdr_fallback = true;
+                }
+                player.native_frame_released(frame.slot);
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(sdr_fallback, "expected fallback to AR24 SDR tonemapped frame");
         assert!(!player.native_output_failed());
     }
 }

@@ -13,6 +13,7 @@
 #include <libavutil/hwcontext_vaapi.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/log.h>
+#include <libavutil/mastering_display_metadata.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libswresample/swresample.h>
@@ -103,6 +104,10 @@ typedef struct {
     int32_t color_space;
     int32_t color_trc;
     int32_t full_range;
+    uint32_t max_cll;
+    uint32_t max_fall;
+    uint32_t mastering_max_nits;
+    uint32_t mastering_min_ten_thousandths;
     const uint8_t *planes[3];
     int32_t linesize[3];
 } RigiliVideoFrame;
@@ -609,6 +614,66 @@ static int map_color_trc(enum AVColorTransferCharacteristic trc) {
     }
 }
 
+static void extract_hdr_metadata(
+    const AVFrame *f,
+    const AVStream *st,
+    RigiliVideoFrame *out
+) {
+    out->max_cll = 0;
+    out->max_fall = 0;
+    out->mastering_max_nits = 0;
+    out->mastering_min_ten_thousandths = 0;
+
+    const AVContentLightMetadata *cll = NULL;
+    const AVFrameSideData *sd_cll = av_frame_get_side_data(f, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
+    if (sd_cll && sd_cll->size >= sizeof(AVContentLightMetadata)) {
+        cll = (const AVContentLightMetadata *)sd_cll->data;
+    } else if (st && st->codecpar) {
+        const AVPacketSideData *psd = av_packet_side_data_get(
+            st->codecpar->coded_side_data,
+            st->codecpar->nb_coded_side_data,
+            AV_PKT_DATA_CONTENT_LIGHT_LEVEL
+        );
+        if (psd && psd->size >= sizeof(AVContentLightMetadata)) {
+            cll = (const AVContentLightMetadata *)psd->data;
+        }
+    }
+    if (cll) {
+        out->max_cll = cll->MaxCLL;
+        out->max_fall = cll->MaxFALL;
+    }
+
+    const AVMasteringDisplayMetadata *mdm = NULL;
+    const AVFrameSideData *sd_mdm =
+        av_frame_get_side_data(f, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
+    if (sd_mdm && sd_mdm->size >= sizeof(AVMasteringDisplayMetadata)) {
+        mdm = (const AVMasteringDisplayMetadata *)sd_mdm->data;
+    } else if (st && st->codecpar) {
+        const AVPacketSideData *psd = av_packet_side_data_get(
+            st->codecpar->coded_side_data,
+            st->codecpar->nb_coded_side_data,
+            AV_PKT_DATA_MASTERING_DISPLAY_METADATA
+        );
+        if (psd && psd->size >= sizeof(AVMasteringDisplayMetadata)) {
+            mdm = (const AVMasteringDisplayMetadata *)psd->data;
+        }
+    }
+    if (mdm && mdm->has_luminance) {
+        if (mdm->max_luminance.den > 0) {
+            double max_nits = av_q2d(mdm->max_luminance);
+            if (max_nits > 0.0 && max_nits <= 100000.0) {
+                out->mastering_max_nits = (uint32_t)(max_nits + 0.5);
+            }
+        }
+        if (mdm->min_luminance.den > 0) {
+            double min_nits = av_q2d(mdm->min_luminance);
+            if (min_nits >= 0.0 && min_nits <= 100.0) {
+                out->mastering_min_ten_thousandths = (uint32_t)(min_nits * 10000.0 + 0.5);
+            }
+        }
+    }
+}
+
 /* Returns: 1 = got frame, 0 = need more packets (EAGAIN), -1 = EOF, -2 = error */
 int rigili_av_receive_video(RigiliAv *ctx, RigiliVideoFrame *out) {
     if (!ctx || !ctx->video_dec) return -1;
@@ -626,9 +691,23 @@ int rigili_av_receive_video(RigiliAv *ctx, RigiliVideoFrame *out) {
     out->duration = f->duration > 0 ? (double)f->duration * av_q2d(st->time_base) : 0.0;
     out->width = f->width;
     out->height = f->height;
-    out->color_space = map_color_space(f->colorspace, f->height);
-    out->color_trc = map_color_trc(f->color_trc);
-    out->full_range = f->color_range == AVCOL_RANGE_JPEG ? 1 : 0;
+
+    enum AVColorSpace cs = f->colorspace;
+    if (cs == AVCOL_SPC_UNSPECIFIED && st && st->codecpar) {
+        cs = st->codecpar->color_space;
+    }
+    enum AVColorTransferCharacteristic trc = f->color_trc;
+    if (trc == AVCOL_TRC_UNSPECIFIED && st && st->codecpar) {
+        trc = st->codecpar->color_trc;
+    }
+    enum AVColorRange range = f->color_range;
+    if (range == AVCOL_RANGE_UNSPECIFIED && st && st->codecpar) {
+        range = st->codecpar->color_range;
+    }
+    out->color_space = map_color_space(cs, f->height);
+    out->color_trc = map_color_trc(trc);
+    out->full_range = range == AVCOL_RANGE_JPEG ? 1 : 0;
+    extract_hdr_metadata(f, st, out);
     for (int i = 0; i < 3; i++) {
         out->planes[i] = f->data[i];
         out->linesize[i] = f->linesize[i];

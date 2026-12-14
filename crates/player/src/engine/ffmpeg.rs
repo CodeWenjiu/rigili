@@ -30,6 +30,9 @@ struct RawStreamInfo {
     audio_codec: [c_char; 32],
 }
 
+pub(super) const TRC_PQ: i32 = 1;
+pub(super) const TRC_HLG: i32 = 2;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct RawVideoFrame {
@@ -41,6 +44,10 @@ pub(super) struct RawVideoFrame {
     pub(super) color_space: i32,
     pub(super) color_trc: i32,
     pub(super) full_range: i32,
+    pub(super) max_cll: u32,
+    pub(super) max_fall: u32,
+    pub(super) mastering_max_nits: u32,
+    pub(super) mastering_min_ten_thousandths: u32,
     pub(super) planes: [*const u8; 3],
     pub(super) linesize: [i32; 3],
 }
@@ -56,6 +63,10 @@ impl Default for RawVideoFrame {
             color_space: 0,
             color_trc: 0,
             full_range: 0,
+            max_cll: 0,
+            max_fall: 0,
+            mastering_max_nits: 0,
+            mastering_min_ten_thousandths: 0,
             planes: [std::ptr::null(); 3],
             linesize: [0; 3],
         }

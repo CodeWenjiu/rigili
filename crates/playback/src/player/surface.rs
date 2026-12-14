@@ -276,10 +276,11 @@ impl PlayerView {
         let mut status = (*status_source).clone();
         status.speed = speed;
         let native = create_native_surface(window);
-        if native.is_some() {
+        if let Some(surface) = &native {
+            player.set_hdr_capabilities(surface.output.hdr_capabilities());
             danmaku_layer.attach_native(
                 window,
-                native.as_ref().map(|surface| surface.composition.id()),
+                Some(surface.composition.id()),
                 badge_bg,
                 badge_fg,
                 window.refresh_interval(cx),

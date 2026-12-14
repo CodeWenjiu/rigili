@@ -45,6 +45,46 @@ impl Dmabuf {
     }
 }
 
+/// Transfer function of a rendered native frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TransferKind {
+    #[default]
+    Sdr,
+    Pq,
+    Hlg,
+}
+
+/// Color space and HDR static metadata carried by a native video frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoColorInfo {
+    pub transfer: TransferKind,
+    pub max_cll: u32,
+    pub max_fall: u32,
+    pub mastering_max_nits: u32,
+    pub mastering_min_ten_thousandths: u32,
+}
+
+/// HDR passthrough capabilities advertised by the active Wayland compositor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HdrCapabilities {
+    pub pq: bool,
+    pub hlg: bool,
+    pub ab30: bool,
+    pub ar30: bool,
+}
+
+impl HdrCapabilities {
+    pub fn supports(&self, transfer: TransferKind) -> bool {
+        let has_10bit = self.ab30 || self.ar30;
+        has_10bit
+            && match transfer {
+                TransferKind::Sdr => false,
+                TransferKind::Pq => self.pq,
+                TransferKind::Hlg => self.hlg,
+            }
+    }
+}
+
 /// A rendered frame that a compositor can present without a CPU copy.
 #[derive(Debug)]
 pub struct NativeFrame {
@@ -52,4 +92,5 @@ pub struct NativeFrame {
     pub width: u32,
     pub height: u32,
     pub dmabuf: Dmabuf,
+    pub color: VideoColorInfo,
 }

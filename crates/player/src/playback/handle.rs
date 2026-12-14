@@ -9,7 +9,7 @@ use std::{
 
 use crate::{
     VideoSize,
-    native::{NATIVE_SLOTS, NativeFrame},
+    native::{HdrCapabilities, NATIVE_SLOTS, NativeFrame},
 };
 
 use super::{
@@ -65,6 +65,7 @@ pub(crate) enum Command {
     SetVideoEnabled(bool),
     SetRendering(bool),
     SetViewport(VideoSize),
+    SetHdrCapabilities(HdrCapabilities),
     Redraw,
     Shutdown,
 }
@@ -226,6 +227,11 @@ impl Player {
     pub fn set_native_output(&self, enabled: bool) {
         self.inner.native.request(enabled);
         self.inner.wake.signal();
+    }
+
+    /// Advertises the compositor's native HDR passthrough capabilities to the renderer.
+    pub fn set_hdr_capabilities(&self, caps: HdrCapabilities) {
+        self.send(Command::SetHdrCapabilities(caps));
     }
 
     /// Asks the worker to render the current frame again, e.g. after the

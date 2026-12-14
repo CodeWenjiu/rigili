@@ -16,6 +16,7 @@ const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 pub struct SharedVkDevice {
     _entry: ash::Entry,
     pub instance: ash::Instance,
+    pub physical_device: vk::PhysicalDevice,
     pub device: ash::Device,
     queue: Mutex<vk::Queue>,
     pub queue_family_index: u32,
@@ -112,6 +113,7 @@ impl SharedVkDevice {
         Ok(Self {
             _entry: entry,
             instance,
+            physical_device: selection.pdev,
             device,
             queue: Mutex::new(queue),
             queue_family_index: selection.queue_family,
@@ -124,6 +126,13 @@ impl SharedVkDevice {
 
     pub fn export_modifiers(&self) -> &[u64] {
         &self.export_modifiers
+    }
+
+    pub fn query_exportable_modifiers_for(&self, format: vk::Format) -> Vec<u64> {
+        if self.ext_drm_modifier.is_none() {
+            return Vec::new();
+        }
+        query_exportable_modifiers(&self.instance, self.physical_device, format)
     }
 
     pub fn pick_export_modifiers(&self, compositor_modifiers: &[u64]) -> Vec<u64> {
@@ -257,7 +266,7 @@ fn select_device(instance: &ash::Instance) -> Result<DeviceSelection, String> {
         let has_drm_modifier =
             has_ext(ext::image_drm_format_modifier::NAME) && has_ext(khr::image_format_list::NAME);
         let export_modifiers = if has_drm_modifier {
-            query_exportable_modifiers(instance, pdev)
+            query_exportable_modifiers(instance, pdev, SLOT_FORMAT)
         } else {
             Vec::new()
         };
@@ -282,12 +291,16 @@ fn select_device(instance: &ash::Instance) -> Result<DeviceSelection, String> {
         .ok_or_else(|| "no Vulkan device supporting DMA-BUF export".to_owned())
 }
 
-fn query_exportable_modifiers(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Vec<u64> {
+fn query_exportable_modifiers(
+    instance: &ash::Instance,
+    pdev: vk::PhysicalDevice,
+    format: vk::Format,
+) -> Vec<u64> {
     let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
     let mut format_props = vk::FormatProperties2::default().push_next(&mut list);
     // SAFETY: query count first.
     unsafe {
-        instance.get_physical_device_format_properties2(pdev, SLOT_FORMAT, &mut format_props);
+        instance.get_physical_device_format_properties2(pdev, format, &mut format_props);
     }
     let count = list.drm_format_modifier_count as usize;
     if count == 0 {
@@ -299,7 +312,7 @@ fn query_exportable_modifiers(instance: &ash::Instance, pdev: vk::PhysicalDevice
     let mut format_props = vk::FormatProperties2::default().push_next(&mut list);
     // SAFETY: props holds count elements.
     unsafe {
-        instance.get_physical_device_format_properties2(pdev, SLOT_FORMAT, &mut format_props);
+        instance.get_physical_device_format_properties2(pdev, format, &mut format_props);
     }
 
     let required =
@@ -317,7 +330,7 @@ fn query_exportable_modifiers(instance: &ash::Instance, pdev: vk::PhysicalDevice
         let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo::default()
             .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
         let info = vk::PhysicalDeviceImageFormatInfo2::default()
-            .format(SLOT_FORMAT)
+            .format(format)
             .ty(vk::ImageType::TYPE_2D)
             .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
             .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST)
