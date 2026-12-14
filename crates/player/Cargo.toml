@@ -7,8 +7,17 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+ash.workspace = true
+libc.workspace = true
+naga.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rigili_macro.workspace = true
 rigili_monitor.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
 glow.workspace = true
 khronos-egl.workspace = true
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"

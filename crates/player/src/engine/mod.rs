@@ -1,0 +1,1021 @@
+rigili_macro::mod_prv!(audio, ffmpeg, stream, tempo, vk_video);
+
+use std::{
+    sync::{Arc, Mutex, mpsc},
+    time::{Duration, Instant},
+};
+
+use crate::{
+    VideoSize,
+    mpv::RenderWake,
+    playback::{
+        BufferedRange, Command, NativeSlot, PlaybackPhase, RenderBackend, StatusSlot, VideoFrame,
+        WorkerSlots, lock, mutate_status,
+    },
+};
+
+use self::{
+    audio::{AUDIO_SAMPLE_RATE, AudioSink},
+    ffmpeg::{AvSession, DemuxStep, PIX_VAAPI, RawVideoFrame, ReceiveStatus, VaapiDmabuf},
+    tempo::TempoStretcher,
+    vk_video::VkVideoRenderer,
+};
+
+const MAX_VIDEO_HTTP_BUFFER: usize = 16 * 1024 * 1024;
+const MAX_AUDIO_HTTP_BUFFER: usize = 2 * 1024 * 1024;
+const MAX_PREVIEW_HTTP_BUFFER: usize = 2 * 1024 * 1024;
+const MAX_READBACK_EDGE: u32 = 1280;
+const STATUS_INTERVAL: Duration = Duration::from_millis(80);
+const AUDIO_SCRATCH_FRAMES: usize = 4096;
+
+struct WallClock {
+    anchor_media: f64,
+    anchor_at: Instant,
+    speed: f64,
+    playing: bool,
+}
+
+impl WallClock {
+    fn new() -> Self {
+        Self {
+            anchor_media: 0.0,
+            anchor_at: Instant::now(),
+            speed: 1.0,
+            playing: false,
+        }
+    }
+
+    fn time(&self) -> f64 {
+        if self.playing {
+            (self.anchor_media + self.anchor_at.elapsed().as_secs_f64() * self.speed).max(0.0)
+        } else {
+            self.anchor_media.max(0.0)
+        }
+    }
+
+    fn set(&mut self, media: f64, playing: bool, speed: f64) {
+        self.anchor_media = media.max(0.0);
+        self.anchor_at = Instant::now();
+        self.playing = playing;
+        self.speed = speed.clamp(0.25, 4.0);
+    }
+
+    fn set_playing(&mut self, playing: bool) {
+        let now = self.time();
+        self.set(now, playing, self.speed);
+    }
+
+    fn set_speed(&mut self, speed: f64) {
+        let now = self.time();
+        self.set(now, self.playing, speed);
+    }
+}
+
+struct PendingVideo {
+    frame: RawVideoFrame,
+    vaapi: Option<VaapiDmabuf>,
+}
+
+struct EngineState {
+    backend: RenderBackend,
+    video_session: Option<AvSession>,
+    audio_session: Option<AvSession>,
+    video_eof: bool,
+    audio_eof: bool,
+    pending_video: Option<PendingVideo>,
+    last_presented: Option<PendingVideo>,
+    audio_sink: Option<AudioSink>,
+    stretcher: TempoStretcher,
+    audio_scratch: Vec<f32>,
+    stretch_out: Vec<f32>,
+    vk_renderer: Option<VkVideoRenderer>,
+    vk_failed: bool,
+    native_enabled: bool,
+    viewport: VideoSize,
+    video_size: Option<VideoSize>,
+    duration: f64,
+    hwdec: Option<String>,
+    audio_codec: Option<String>,
+    paused: bool,
+    volume: f64,
+    muted: bool,
+    speed: f64,
+    video_enabled: bool,
+    rendering: bool,
+    phase: PlaybackPhase,
+    clock: WallClock,
+    last_video_pts: f64,
+    last_audio_pts: f64,
+    last_frame_rgba: Option<VideoFrame>,
+    current_video_url: Option<String>,
+    current_audio_url: Option<String>,
+}
+
+impl EngineState {
+    fn new(backend: RenderBackend) -> Self {
+        Self {
+            backend,
+            video_session: None,
+            audio_session: None,
+            video_eof: false,
+            audio_eof: false,
+            pending_video: None,
+            last_presented: None,
+            audio_sink: None,
+            stretcher: TempoStretcher::new(AUDIO_SAMPLE_RATE),
+            audio_scratch: vec![0.0; AUDIO_SCRATCH_FRAMES * 2],
+            stretch_out: vec![0.0; AUDIO_SCRATCH_FRAMES * 2],
+            vk_renderer: None,
+            vk_failed: false,
+            native_enabled: false,
+            viewport: VideoSize::default(),
+            video_size: None,
+            duration: 0.0,
+            hwdec: None,
+            audio_codec: None,
+            paused: false,
+            volume: 100.0,
+            muted: false,
+            speed: 1.0,
+            video_enabled: true,
+            rendering: true,
+            phase: PlaybackPhase::Idle,
+            clock: WallClock::new(),
+            last_video_pts: 0.0,
+            last_audio_pts: 0.0,
+            last_frame_rgba: None,
+            current_video_url: None,
+            current_audio_url: None,
+        }
+    }
+
+    fn ensure_audio_sink(&mut self) {
+        if self.backend == RenderBackend::Software || self.audio_sink.is_some() {
+            return;
+        }
+        if let Some(mut sink) = AudioSink::open() {
+            sink.set_volume(self.volume);
+            sink.set_muted(self.muted);
+            sink.set_speed(self.speed);
+            sink.set_active(!self.paused);
+            self.audio_sink = Some(sink);
+        }
+    }
+
+    fn sync_native_state(&mut self, native: &NativeSlot) {
+        let want_native = native.enabled() && self.backend == RenderBackend::GpuPreferred;
+        if want_native != self.native_enabled {
+            self.native_enabled = want_native;
+            if !want_native
+                && let Some(vk) = &mut self.vk_renderer
+            {
+                vk.release_resources();
+            }
+        }
+    }
+
+    fn ensure_vk_renderer(&mut self, native: &NativeSlot) -> bool {
+        if self.backend == RenderBackend::Software || self.vk_failed {
+            return false;
+        }
+        if self.vk_renderer.is_some() {
+            return true;
+        }
+        match VkVideoRenderer::new() {
+            Ok(vk) => {
+                self.vk_renderer = Some(vk);
+                true
+            }
+            Err(error) => {
+                rigili_monitor::monitor!(
+                    "player",
+                    "Vulkan video presenter unavailable, falling back to CPU frames: {error}"
+                );
+                self.vk_failed = true;
+                native.fail();
+                false
+            }
+        }
+    }
+
+    fn master_clock(&self) -> f64 {
+        if self.has_audio()
+            && let Some(sink) = &self.audio_sink
+            && let Some(audio_time) = sink.clock()
+        {
+            return audio_time;
+        }
+        self.clock.time()
+    }
+
+    fn has_audio(&self) -> bool {
+        self.audio_session.is_some()
+            || self
+                .video_session
+                .as_ref()
+                .is_some_and(|s| s.info.has_audio)
+    }
+
+    fn unload(&mut self, frame_slot: &Mutex<Option<VideoFrame>>, status: &StatusSlot) {
+        self.video_session = None;
+        self.audio_session = None;
+        self.pending_video = None;
+        self.last_presented = None;
+        self.video_eof = false;
+        self.audio_eof = false;
+        self.stretcher.reset();
+        if let Some(sink) = &mut self.audio_sink {
+            sink.set_active(false);
+            sink.flush();
+        }
+        if let Some(vk) = &mut self.vk_renderer {
+            vk.release_resources();
+        }
+        self.video_size = None;
+        self.duration = 0.0;
+        self.hwdec = None;
+        self.audio_codec = None;
+        self.last_video_pts = 0.0;
+        self.last_audio_pts = 0.0;
+        self.last_frame_rgba = None;
+        self.current_video_url = None;
+        self.current_audio_url = None;
+        self.phase = PlaybackPhase::Idle;
+        self.clock.set(0.0, false, self.speed);
+        *lock(frame_slot) = None;
+        self.publish_status(status, None);
+    }
+
+    fn load(
+        &mut self,
+        video: String,
+        audio: Option<String>,
+        start: Option<f64>,
+        paused: bool,
+        slots: &WorkerSlots,
+    ) {
+        let frame_slot = &slots.frame;
+        let native = &slots.native;
+        let status = &slots.status;
+        self.unload(frame_slot, status);
+        self.paused = paused;
+        self.phase = PlaybackPhase::Loading;
+        self.current_video_url = Some(video.clone());
+        self.current_audio_url = audio.clone();
+        self.publish_status(status, None);
+
+        let want_hwdec = self.backend == RenderBackend::GpuPreferred;
+        let video_threads = if self.backend == RenderBackend::Software {
+            1
+        } else {
+            2
+        };
+        let video_buf = if self.backend == RenderBackend::Software {
+            MAX_PREVIEW_HTTP_BUFFER
+        } else {
+            MAX_VIDEO_HTTP_BUFFER
+        };
+        let want_embedded_audio = audio.is_none() && self.backend != RenderBackend::Software;
+
+        let mut video_session = match AvSession::open(
+            &video,
+            true,
+            want_embedded_audio,
+            want_hwdec,
+            video_threads,
+            AUDIO_SAMPLE_RATE,
+            video_buf,
+        ) {
+            Ok(session) => session,
+            Err(error) => {
+                self.phase = PlaybackPhase::Idle;
+                self.publish_status(status, Some(format!("加载视频失败：{error}")));
+                return;
+            }
+        };
+
+        let mut audio_session = if let Some(audio_url) = &audio {
+            if self.backend == RenderBackend::Software {
+                None
+            } else {
+                match AvSession::open(
+                    audio_url,
+                    false,
+                    true,
+                    false,
+                    1,
+                    AUDIO_SAMPLE_RATE,
+                    MAX_AUDIO_HTTP_BUFFER,
+                ) {
+                    Ok(session) => Some(session),
+                    Err(error) => {
+                        rigili_monitor::monitor!("player", "audio stream open failed: {error}");
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        };
+
+        let target_start = start.unwrap_or(0.0).max(0.0);
+        if target_start > 0.05 {
+            let _ = video_session.seek(target_start);
+            if let Some(a) = &mut audio_session {
+                let _ = a.seek(target_start);
+            }
+        }
+
+        self.duration = video_session.info.duration.max(
+            audio_session
+                .as_ref()
+                .map_or(0.0, |a| a.info.duration),
+        );
+        self.video_size = (video_session.info.width > 0 && video_session.info.height > 0)
+            .then(|| VideoSize::new(video_session.info.width, video_session.info.height));
+        self.hwdec = video_session.info.hw_vaapi.then(|| "vaapi".to_owned());
+        rigili_monitor::monitor!(
+            "player",
+            "opened video={}x{} codec={} hwdec={} audio={}",
+            video_session.info.width,
+            video_session.info.height,
+            video_session.info.video_codec.as_deref().unwrap_or("none"),
+            self.hwdec.as_deref().unwrap_or("sw"),
+            audio_session
+                .as_ref()
+                .and_then(|a| a.info.audio_codec.as_deref())
+                .or(video_session.info.audio_codec.as_deref())
+                .unwrap_or("none"),
+        );
+        self.audio_codec = audio_session
+            .as_ref()
+            .and_then(|a| a.info.audio_codec.clone())
+            .or_else(|| video_session.info.audio_codec.clone());
+
+        self.video_session = Some(video_session);
+        self.audio_session = audio_session;
+        self.video_eof = false;
+        self.audio_eof = !self.has_audio();
+        self.last_video_pts = target_start;
+        self.last_audio_pts = target_start;
+        self.clock.set(target_start, !paused, self.speed);
+
+        if self.has_audio() {
+            self.ensure_audio_sink();
+            if let Some(sink) = &mut self.audio_sink {
+                sink.flush();
+                sink.set_speed(self.speed);
+                sink.set_volume(self.volume);
+                sink.set_muted(self.muted);
+                sink.set_active(!paused);
+            }
+        }
+
+        self.phase = PlaybackPhase::Playing;
+        self.sync_native_state(native);
+        self.seek_decode_preview(target_start, frame_slot, native);
+        self.publish_status(status, None);
+    }
+
+    fn seek(
+        &mut self,
+        seconds: f64,
+        frame_slot: &Mutex<Option<VideoFrame>>,
+        native: &NativeSlot,
+        status: &StatusSlot,
+    ) {
+        let clamped = if self.duration > 0.0 {
+            seconds.clamp(0.0, self.duration)
+        } else {
+            seconds.max(0.0)
+        };
+        if let Some(v) = &mut self.video_session {
+            let _ = v.seek(clamped);
+        }
+        if let Some(a) = &mut self.audio_session {
+            let _ = a.seek(clamped);
+        }
+        self.pending_video = None;
+        self.last_presented = None;
+        self.video_eof = false;
+        self.audio_eof = !self.has_audio();
+        self.stretcher.reset();
+        if let Some(sink) = &mut self.audio_sink {
+            sink.flush();
+            sink.set_active(!self.paused);
+        }
+        self.last_video_pts = clamped;
+        self.last_audio_pts = clamped;
+        self.clock.set(clamped, !self.paused, self.speed);
+        if self.phase == PlaybackPhase::Ended {
+            self.phase = PlaybackPhase::Playing;
+        }
+        self.seek_decode_preview(clamped, frame_slot, native);
+        self.publish_status(status, None);
+    }
+
+    fn seek_decode_preview(
+        &mut self,
+        target: f64,
+        frame_slot: &Mutex<Option<VideoFrame>>,
+        native: &NativeSlot,
+    ) {
+        if !self.video_enabled || self.video_session.is_none() {
+            return;
+        }
+        // Step forward from the nearest backward keyframe up to target so seek lands cleanly.
+        let mut last_good: Option<PendingVideo> = None;
+        for _ in 0..90 {
+            let Some(frame) = self.decode_next_video_frame() else {
+                break;
+            };
+            let pts = frame.frame.pts;
+            last_good = Some(frame);
+            if target <= 0.05 || (pts >= 0.0 && pts >= target - 0.04) {
+                break;
+            }
+        }
+        if let Some(frame) = last_good {
+            if frame.frame.pts >= 0.0 {
+                self.last_video_pts = frame.frame.pts;
+            }
+            self.present_frame(&frame, frame_slot, native);
+            self.last_presented = Some(frame);
+            self.pending_video = None;
+        }
+    }
+
+    fn replace_audio(&mut self, audio_url: String, status: &StatusSlot) {
+        if self.backend == RenderBackend::Software {
+            return;
+        }
+        let pos = self.master_clock();
+        match AvSession::open(
+            &audio_url,
+            false,
+            true,
+            false,
+            1,
+            AUDIO_SAMPLE_RATE,
+            MAX_AUDIO_HTTP_BUFFER,
+        ) {
+            Ok(mut session) => {
+                if pos > 0.05 {
+                    let _ = session.seek(pos);
+                }
+                self.audio_codec = session.info.audio_codec.clone();
+                self.audio_session = Some(session);
+                self.current_audio_url = Some(audio_url);
+                self.audio_eof = false;
+                self.stretcher.reset();
+                self.ensure_audio_sink();
+                if let Some(sink) = &mut self.audio_sink {
+                    sink.flush();
+                    sink.set_active(!self.paused);
+                }
+                self.publish_status(status, None);
+            }
+            Err(error) => {
+                rigili_monitor::monitor!("player", "replace_audio failed: {error}");
+            }
+        }
+    }
+
+    fn pump_audio(&mut self) {
+        if self.paused || self.audio_eof || !self.has_audio() {
+            return;
+        }
+        let Some(sink) = &self.audio_sink else {
+            return;
+        };
+        if !sink.can_accept() {
+            return;
+        }
+
+        let separate = self.audio_session.is_some();
+        for _ in 0..8 {
+            if self.audio_sink.as_ref().is_none_or(|s| !s.can_accept()) {
+                break;
+            }
+            let (status, frames, pts) = if separate {
+                match &mut self.audio_session {
+                    Some(a) => a.receive_audio_f32(&mut self.audio_scratch),
+                    None => break,
+                }
+            } else {
+                match &mut self.video_session {
+                    Some(v) => v.receive_audio_f32(&mut self.audio_scratch),
+                    None => break,
+                }
+            };
+
+            match status {
+                ReceiveStatus::Frame if frames > 0 => {
+                    let input = &self.audio_scratch[..frames * 2];
+                    let pts_opt = (pts >= 0.0).then_some(pts);
+                    if let Some(p) = pts_opt {
+                        self.last_audio_pts = p;
+                    }
+                    let pre_input_secs = self.stretcher.buffered_input_seconds();
+                    self.stretcher.push(input);
+                    let out_samples = self.stretcher.pop_into(&mut self.stretch_out);
+                    if out_samples > 0
+                        && let Some(sink) = &self.audio_sink
+                    {
+                        let adjusted_pts = pts_opt.map(|p| (p - pre_input_secs).max(0.0));
+                        sink.push_samples(&self.stretch_out[..out_samples], adjusted_pts);
+                    }
+                }
+                ReceiveStatus::Frame => {}
+                ReceiveStatus::Again => {
+                    let step = if separate {
+                        match &mut self.audio_session {
+                            Some(a) => a.step_demux(false, true),
+                            None => break,
+                        }
+                    } else {
+                        match &mut self.video_session {
+                            Some(v) => v.step_demux(self.video_enabled, true),
+                            None => break,
+                        }
+                    };
+                    match step {
+                        DemuxStep::Eof => {
+                            if separate {
+                                self.audio_eof = true;
+                            }
+                            break;
+                        }
+                        DemuxStep::Error => {
+                            self.audio_eof = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                ReceiveStatus::Eof | ReceiveStatus::Error => {
+                    self.audio_eof = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn decode_next_video_frame(&mut self) -> Option<PendingVideo> {
+        self.last_presented = None;
+        let separate_audio = self.audio_session.is_some();
+        let decode_embedded_audio = !separate_audio && self.backend != RenderBackend::Software;
+        for _ in 0..64 {
+            let session = self.video_session.as_mut()?;
+            let (status, frame) = session.receive_video();
+            match status {
+                ReceiveStatus::Frame => {
+                    let vaapi = if frame.pix_fmt == PIX_VAAPI {
+                        session.export_vaapi_dmabuf()
+                    } else {
+                        None
+                    };
+                    return Some(PendingVideo { frame, vaapi });
+                }
+                ReceiveStatus::Again => {
+                    match session.step_demux(true, decode_embedded_audio) {
+                        DemuxStep::Eof => {
+                            // One more receive pass after EOF flush packet.
+                            continue;
+                        }
+                        DemuxStep::Error => {
+                            self.video_eof = true;
+                            return None;
+                        }
+                        _ => {}
+                    }
+                }
+                ReceiveStatus::Eof | ReceiveStatus::Error => {
+                    self.video_eof = true;
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    fn pump_video(
+        &mut self,
+        frame_slot: &Mutex<Option<VideoFrame>>,
+        native: &NativeSlot,
+        status: &StatusSlot,
+    ) -> Duration {
+        if self.paused || !self.video_enabled || self.video_session.is_none() {
+            return Duration::from_millis(25);
+        }
+
+        if self.pending_video.is_none() && !self.video_eof {
+            self.pending_video = self.decode_next_video_frame();
+        }
+
+        let Some(pending) = self.pending_video.as_ref() else {
+            if self.video_eof && (self.audio_eof || self.audio_sink.as_ref().is_none_or(|s| s.buffered_frames() == 0)) {
+                self.phase = PlaybackPhase::Ended;
+                self.paused = true;
+                self.clock.set_playing(false);
+                if let Some(sink) = &mut self.audio_sink {
+                    sink.set_active(false);
+                }
+                self.publish_status(status, None);
+            }
+            return Duration::from_millis(16);
+        };
+
+        let now = self.master_clock();
+        let pts = if pending.frame.pts >= 0.0 {
+            pending.frame.pts
+        } else {
+            now
+        };
+
+        // Keep wall clock aligned with audio clock when audio is driving playback.
+        if self.has_audio()
+            && self.audio_sink.as_ref().and_then(AudioSink::clock).is_some()
+        {
+            self.clock.set(now, !self.paused, self.speed);
+        }
+
+        let delta = pts - now;
+        if delta > 0.004 {
+            let wait_secs = (delta / self.speed).clamp(0.002, 0.025);
+            return Duration::from_secs_f64(wait_secs);
+        }
+
+        let frame = self.pending_video.take().expect("pending video");
+        // Drop severely late frames (> 80ms behind) to recover A/V sync quickly without rendering.
+        if delta < -0.08 && !self.video_eof {
+            self.last_video_pts = pts;
+            return Duration::from_millis(1);
+        }
+
+        self.last_video_pts = pts;
+        if self.rendering {
+            self.present_frame(&frame, frame_slot, native);
+            self.last_presented = Some(frame);
+        }
+        Duration::from_millis(2)
+    }
+
+    fn redraw_last(
+        &mut self,
+        frame_slot: &Mutex<Option<VideoFrame>>,
+        native: &NativeSlot,
+    ) {
+        if !self.rendering {
+            return;
+        }
+        self.sync_native_state(native);
+        if self.native_enabled {
+            if let Some(frame) = self.last_presented.take() {
+                self.present_frame(&frame, frame_slot, native);
+                self.last_presented = Some(frame);
+            } else if let Some(frame) = self.pending_video.take() {
+                self.present_frame(&frame, frame_slot, native);
+                self.pending_video = Some(frame);
+            }
+        } else if let Some(vf) = self.last_frame_rgba.clone() {
+            *lock(frame_slot) = Some(vf);
+        }
+    }
+
+    fn present_frame(
+        &mut self,
+        pending: &PendingVideo,
+        frame_slot: &Mutex<Option<VideoFrame>>,
+        native: &NativeSlot,
+    ) {
+        let vid_w = pending.frame.width.max(1) as u32;
+        let vid_h = pending.frame.height.max(1) as u32;
+        if self.video_size != Some(VideoSize::new(vid_w, vid_h)) {
+            self.video_size = Some(VideoSize::new(vid_w, vid_h));
+        }
+
+        if self.native_enabled && self.ensure_vk_renderer(native) {
+            if let Some(slot) = native.acquire() {
+                let target_vp = if self.viewport.width > 0 && self.viewport.height > 0 {
+                    self.viewport
+                } else {
+                    VideoSize::new(vid_w, vid_h)
+                };
+                let rendered = if let Some(vk) = &mut self.vk_renderer {
+                    if let Some(vaapi) = &pending.vaapi {
+                        vk.render_vaapi(slot, target_vp, &pending.frame, vaapi)
+                    } else {
+                        vk.render_software(slot, target_vp, &pending.frame)
+                    }
+                } else {
+                    Err("missing Vulkan renderer".into())
+                };
+                match rendered {
+                    Ok(native_frame) => {
+                        native.publish(native_frame);
+                        return;
+                    }
+                    Err(error) => {
+                        rigili_monitor::monitor!(
+                            "player",
+                            "Vulkan video render failed, falling back to CPU frame: {error}"
+                        );
+                        self.vk_failed = true;
+                        native.fail();
+                    }
+                }
+            } else {
+                return;
+            }
+        }
+
+        // Software readback path (hover preview or non-Wayland fallback).
+        let (out_w, out_h) = readback_dimensions(VideoSize::new(vid_w, vid_h), self.viewport);
+        let mut data = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+        let ok = self
+            .video_session
+            .as_mut()
+            .is_some_and(|session| session.video_to_rgba(&mut data, out_w, out_h, true));
+        if ok {
+            let vf = VideoFrame {
+                width: out_w,
+                height: out_h,
+                data,
+            };
+            self.last_frame_rgba = Some(vf.clone());
+            *lock(frame_slot) = Some(vf);
+        }
+    }
+
+    fn publish_status(&self, status: &StatusSlot, error: Option<String>) {
+        let pos = self.master_clock();
+        let buffered = if self.duration > 0.0 && self.video_session.is_some() {
+            let extra_bytes = self
+                .video_session
+                .as_ref()
+                .map_or(0, AvSession::buffered_bytes);
+            let approx_ahead = (extra_bytes as f64 / (350.0 * 1024.0)).min(20.0);
+            let end = (pos + approx_ahead.max(0.5)).min(self.duration);
+            vec![BufferedRange { start: pos, end }]
+        } else {
+            Vec::new()
+        };
+        mutate_status(status, |s| {
+            s.phase = self.phase;
+            s.paused = self.paused;
+            s.time_pos = pos;
+            s.duration = self.duration;
+            s.volume = self.volume;
+            s.muted = self.muted;
+            s.speed = self.speed;
+            s.buffered = buffered;
+            s.hwdec = self.hwdec.clone();
+            s.audio_codec = self.audio_codec.clone();
+            s.video_size = self.video_size;
+            if let Some(err) = &error {
+                s.error = Some(err.clone());
+            } else if self.phase != PlaybackPhase::Idle {
+                s.error = None;
+            }
+        });
+    }
+}
+
+fn readback_dimensions(video: VideoSize, viewport: VideoSize) -> (u32, u32) {
+    let max_w = if viewport.width > 0 {
+        viewport.width.min(MAX_READBACK_EDGE)
+    } else {
+        video.width.min(MAX_READBACK_EDGE)
+    };
+    let max_h = if viewport.height > 0 {
+        viewport.height.min(MAX_READBACK_EDGE)
+    } else {
+        video.height.min(MAX_READBACK_EDGE)
+    };
+    let scale = (max_w as f32 / video.width.max(1) as f32)
+        .min(max_h as f32 / video.height.max(1) as f32)
+        .min(1.0);
+    let w = ((video.width as f32 * scale).round() as u32).max(2) & !1;
+    let h = ((video.height as f32 * scale).round() as u32).max(2) & !1;
+    (w, h)
+}
+
+pub(crate) fn run_engine_worker(
+    receiver: mpsc::Receiver<Command>,
+    backend: RenderBackend,
+    wake: Arc<RenderWake>,
+    slots: WorkerSlots,
+) {
+    let mut state = EngineState::new(backend);
+    let mut last_status = Instant::now();
+
+    loop {
+        loop {
+            match receiver.try_recv() {
+                Ok(cmd) => match cmd {
+                    Command::Load {
+                        video,
+                        audio,
+                        start,
+                        paused,
+                    } => {
+                        state.load(video, audio, start, paused, &slots);
+                        last_status = Instant::now();
+                    }
+                    Command::TogglePause => {
+                        state.paused = !state.paused;
+                        state.clock.set_playing(!state.paused);
+                        if let Some(sink) = &mut state.audio_sink {
+                            sink.set_active(!state.paused);
+                        }
+                        state.publish_status(&slots.status, None);
+                    }
+                    Command::ReplaceAudio { audio } => {
+                        state.replace_audio(audio, &slots.status);
+                    }
+                    Command::ClearAudio => {
+                        state.audio_session = None;
+                        state.current_audio_url = None;
+                        state.audio_eof = true;
+                        state.stretcher.reset();
+                        if let Some(sink) = &mut state.audio_sink {
+                            sink.flush();
+                        }
+                        state.publish_status(&slots.status, None);
+                    }
+                    Command::Stop => {
+                        state.unload(&slots.frame, &slots.status);
+                    }
+                    Command::Seek(seconds) => {
+                        state.seek(seconds, &slots.frame, &slots.native, &slots.status);
+                        last_status = Instant::now();
+                    }
+                    Command::Restart => {
+                        state.paused = false;
+                        state.seek(0.0, &slots.frame, &slots.native, &slots.status);
+                        last_status = Instant::now();
+                    }
+                    Command::SetVolume(volume) => {
+                        state.volume = volume;
+                        if let Some(sink) = &state.audio_sink {
+                            sink.set_volume(volume);
+                        }
+                        state.publish_status(&slots.status, None);
+                    }
+                    Command::SetMute(muted) => {
+                        state.muted = muted;
+                        if let Some(sink) = &state.audio_sink {
+                            sink.set_muted(muted);
+                        }
+                        state.publish_status(&slots.status, None);
+                    }
+                    Command::SetSpeed(speed)
+                    | Command::SetSpeedSmooth(speed)
+                    | Command::SetHoldSpeed(speed) => {
+                        state.speed = speed.clamp(0.25, 4.0);
+                        state.stretcher.set_speed(state.speed);
+                        state.clock.set_speed(state.speed);
+                        if let Some(sink) = &state.audio_sink {
+                            sink.set_speed(state.speed);
+                        }
+                        state.publish_status(&slots.status, None);
+                    }
+                    Command::SetHoldMode(_) => {}
+                    Command::SetVideoEnabled(enabled) => {
+                        if state.video_enabled != enabled {
+                            state.video_enabled = enabled;
+                            if enabled {
+                                let pos = state.master_clock();
+                                if let Some(v) = &mut state.video_session {
+                                    let _ = v.seek(pos);
+                                }
+                                state.pending_video = None;
+                                state.video_eof = false;
+                                state.seek_decode_preview(pos, &slots.frame, &slots.native);
+                            } else {
+                                state.pending_video = None;
+                                state.last_presented = None;
+                                if let Some(vk) = &mut state.vk_renderer {
+                                    vk.release_resources();
+                                }
+                            }
+                        }
+                    }
+                    Command::SetRendering(enabled) => {
+                        state.rendering = enabled;
+                        if enabled && state.paused {
+                            state.redraw_last(&slots.frame, &slots.native);
+                        }
+                    }
+                    Command::SetViewport(size) => {
+                        state.viewport = size;
+                        if state.paused && state.video_session.is_some() {
+                            state.redraw_last(&slots.frame, &slots.native);
+                        }
+                    }
+                    Command::Redraw => {
+                        if state.paused {
+                            state.redraw_last(&slots.frame, &slots.native);
+                        }
+                    }
+                    Command::Shutdown => {
+                        state.unload(&slots.frame, &slots.status);
+                        return;
+                    }
+                },
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    state.unload(&slots.frame, &slots.status);
+                    return;
+                }
+            }
+        }
+
+        state.sync_native_state(&slots.native);
+
+        if state.phase == PlaybackPhase::Idle || state.paused {
+            if last_status.elapsed() >= STATUS_INTERVAL {
+                state.publish_status(&slots.status, None);
+                last_status = Instant::now();
+            }
+            wake.wait(Some(Duration::from_millis(80)));
+            continue;
+        }
+
+        state.pump_audio();
+        let wait = state.pump_video(&slots.frame, &slots.native, &slots.status);
+
+        if last_status.elapsed() >= STATUS_INTERVAL {
+            state.publish_status(&slots.status, None);
+            last_status = Instant::now();
+        }
+        wake.wait(Some(wait));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use crate::{Player, VideoSize};
+
+    #[test]
+    #[ignore = "requires RIGILI_TEST_VIDEO, VA-API, and a Vulkan GPU with DMA-BUF"]
+    fn plays_vaapi_native_dmabuf_on_vulkan() {
+        let video = std::env::var("RIGILI_TEST_VIDEO").expect("RIGILI_TEST_VIDEO");
+        let player = Player::new(None);
+        player.set_viewport(VideoSize::new(640, 360));
+        player.set_native_output(true);
+        player.load(&video, None, None);
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut received = 0usize;
+        while Instant::now() < deadline && received < 5 {
+            assert!(
+                !player.native_output_failed(),
+                "native Vulkan output failed: {:?}",
+                player.status().error
+            );
+            for frame in player.take_native_frames() {
+                assert_eq!(frame.width, 640);
+                assert_eq!(frame.height, 360);
+                assert!(!frame.dmabuf.planes.is_empty());
+                player.native_frame_released(frame.slot);
+                received += 1;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(received >= 5, "expected >= 5 native frames, got {received}");
+        let status = player.status();
+        assert_eq!(status.hwdec.as_deref(), Some("vaapi"));
+        assert!(status.error.is_none(), "{:?}", status.error);
+
+        // Verify paused resize + redraw repaints a native Vulkan DMA-BUF frame.
+        player.toggle_pause();
+        let pause_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < pause_deadline && !player.status().paused {
+            thread::sleep(Duration::from_millis(15));
+        }
+        for frame in player.take_native_frames() {
+            player.native_frame_released(frame.slot);
+        }
+        player.set_viewport(VideoSize::new(800, 450));
+        let redraw_deadline = Instant::now() + Duration::from_secs(2);
+        let mut resized = false;
+        while Instant::now() < redraw_deadline && !resized {
+            for frame in player.take_native_frames() {
+                if frame.width == 800 && frame.height == 450 {
+                    resized = true;
+                }
+                player.native_frame_released(frame.slot);
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(resized, "expected resized 800x450 frame while paused");
+        assert!(!player.native_output_failed());
+    }
+}

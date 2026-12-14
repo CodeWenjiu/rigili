@@ -1,0 +1,458 @@
+use std::{
+    ffi::{CStr, CString, c_char, c_int, c_void},
+    os::fd::{FromRawFd, OwnedFd},
+    sync::Once,
+};
+
+use super::stream::{REFERER_URL, StreamSource, USER_AGENT, is_hls_url, is_http_url};
+
+pub(super) const PIX_VAAPI: i32 = 1;
+pub(super) const PIX_YUV420P: i32 = 2;
+pub(super) const PIX_NV12: i32 = 3;
+pub(super) const PIX_P010: i32 = 4;
+pub(super) const PIX_YUV420P10: i32 = 5;
+
+#[repr(C)]
+struct RigiliAv {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct RawStreamInfo {
+    duration: f64,
+    has_video: i32,
+    has_audio: i32,
+    width: i32,
+    height: i32,
+    hw_vaapi: i32,
+    video_codec: [c_char; 32],
+    audio_codec: [c_char; 32],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct RawVideoFrame {
+    pub(super) pts: f64,
+    pub(super) duration: f64,
+    pub(super) width: i32,
+    pub(super) height: i32,
+    pub(super) pix_fmt: i32,
+    pub(super) color_space: i32,
+    pub(super) color_trc: i32,
+    pub(super) full_range: i32,
+    pub(super) planes: [*const u8; 3],
+    pub(super) linesize: [i32; 3],
+}
+
+impl Default for RawVideoFrame {
+    fn default() -> Self {
+        Self {
+            pts: -1.0,
+            duration: 0.0,
+            width: 0,
+            height: 0,
+            pix_fmt: 0,
+            color_space: 0,
+            color_trc: 0,
+            full_range: 0,
+            planes: [std::ptr::null(); 3],
+            linesize: [0; 3],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct RawVaapiDmabuf {
+    fourcc: u32,
+    width: u32,
+    height: u32,
+    num_objects: u32,
+    object_fds: [i32; 4],
+    object_sizes: [u32; 4],
+    object_modifiers: [u64; 4],
+    num_layers: u32,
+    layer_drm_format: [u32; 4],
+    layer_object_index: [u32; 4],
+    layer_offset: [u32; 4],
+    layer_pitch: [u32; 4],
+}
+
+type AvioReadFn = unsafe extern "C" fn(*mut c_void, *mut u8, c_int) -> c_int;
+type AvioSeekFn = unsafe extern "C" fn(*mut c_void, i64, c_int) -> i64;
+
+unsafe extern "C" {
+    fn rigili_av_init_logging();
+    fn rigili_av_open_custom(
+        opaque: *mut c_void,
+        read_fn: AvioReadFn,
+        seek_fn: AvioSeekFn,
+        want_video: c_int,
+        want_audio: c_int,
+        want_hwdec: c_int,
+        video_threads: c_int,
+        audio_out_rate: c_int,
+        out_info: *mut RawStreamInfo,
+        err_buf: *mut c_char,
+        err_len: usize,
+    ) -> *mut RigiliAv;
+    fn rigili_av_open_url(
+        url: *const c_char,
+        user_agent: *const c_char,
+        referer: *const c_char,
+        want_video: c_int,
+        want_audio: c_int,
+        want_hwdec: c_int,
+        video_threads: c_int,
+        audio_out_rate: c_int,
+        out_info: *mut RawStreamInfo,
+        err_buf: *mut c_char,
+        err_len: usize,
+    ) -> *mut RigiliAv;
+    fn rigili_av_close(ctx: *mut RigiliAv);
+    fn rigili_av_step_demux(ctx: *mut RigiliAv, decode_video: c_int, decode_audio: c_int) -> c_int;
+    fn rigili_av_receive_video(ctx: *mut RigiliAv, out: *mut RawVideoFrame) -> c_int;
+    fn rigili_av_export_vaapi_dmabuf(ctx: *mut RigiliAv, out: *mut RawVaapiDmabuf) -> c_int;
+    fn rigili_av_video_to_rgba(
+        ctx: *mut RigiliAv,
+        dst: *mut u8,
+        dst_w: c_int,
+        dst_h: c_int,
+        dst_stride: c_int,
+        bgra: c_int,
+    ) -> c_int;
+    fn rigili_av_receive_audio_f32(
+        ctx: *mut RigiliAv,
+        out_samples: *mut f32,
+        max_frames: c_int,
+        out_pts: *mut f64,
+    ) -> c_int;
+    fn rigili_av_seek(ctx: *mut RigiliAv, seconds: f64) -> c_int;
+}
+
+pub(super) struct StreamInfo {
+    pub(super) duration: f64,
+    pub(super) has_audio: bool,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) hw_vaapi: bool,
+    pub(super) video_codec: Option<String>,
+    pub(super) audio_codec: Option<String>,
+}
+
+pub(super) struct VaapiObject {
+    pub(super) fd: OwnedFd,
+    pub(super) size: u32,
+    pub(super) modifier: u64,
+}
+
+pub(super) struct VaapiLayer {
+    pub(super) drm_format: u32,
+    pub(super) object_index: usize,
+    pub(super) offset: u32,
+    pub(super) pitch: u32,
+}
+
+pub(super) struct VaapiDmabuf {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) objects: Vec<VaapiObject>,
+    pub(super) layers: Vec<VaapiLayer>,
+}
+
+pub(super) enum DemuxStep {
+    VideoPacket,
+    AudioPacket,
+    Skipped,
+    Eof,
+    Error,
+}
+
+pub(super) enum ReceiveStatus {
+    Frame,
+    Again,
+    Eof,
+    Error,
+}
+
+pub(super) struct AvSession {
+    raw: *mut RigiliAv,
+    source: Option<Box<StreamSource>>,
+    pub(super) info: StreamInfo,
+}
+
+// SAFETY: AvSession is exclusively owned by a single worker thread at a time.
+unsafe impl Send for AvSession {}
+
+impl AvSession {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open(
+        url: &str,
+        want_video: bool,
+        want_audio: bool,
+        want_hwdec: bool,
+        video_threads: i32,
+        audio_out_rate: u32,
+        max_http_buffer: usize,
+    ) -> Result<Self, String> {
+        static LOG_ONCE: Once = Once::new();
+        LOG_ONCE.call_once(|| {
+            // SAFETY: one-time FFmpeg log level setup.
+            unsafe { rigili_av_init_logging() };
+        });
+
+        let mut raw_info = RawStreamInfo::default();
+        let mut err_buf = [0 as c_char; 256];
+
+        if is_http_url(url) && !is_hls_url(url) {
+            let mut source = Box::new(StreamSource::open(url, max_http_buffer)?);
+            let opaque = (&mut *source as *mut StreamSource).cast::<c_void>();
+            // SAFETY: opaque stays valid until rigili_av_close in Drop.
+            let raw = unsafe {
+                rigili_av_open_custom(
+                    opaque,
+                    avio_read,
+                    avio_seek,
+                    c_int::from(want_video),
+                    c_int::from(want_audio),
+                    c_int::from(want_hwdec),
+                    video_threads,
+                    audio_out_rate as c_int,
+                    &mut raw_info,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if raw.is_null() {
+                return Err(read_c_error(&err_buf));
+            }
+            return Ok(Self {
+                raw,
+                source: Some(source),
+                info: convert_info(&raw_info),
+            });
+        }
+
+        let c_url = CString::new(url).map_err(|_| "invalid URL with interior NUL".to_owned())?;
+        let c_ua = CString::new(USER_AGENT).expect("static UA");
+        let c_ref = CString::new(REFERER_URL).expect("static referer");
+        // SAFETY: all CStrings live across rigili_av_open_url.
+        let raw = unsafe {
+            rigili_av_open_url(
+                c_url.as_ptr(),
+                c_ua.as_ptr(),
+                c_ref.as_ptr(),
+                c_int::from(want_video),
+                c_int::from(want_audio),
+                c_int::from(want_hwdec),
+                video_threads,
+                audio_out_rate as c_int,
+                &mut raw_info,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if raw.is_null() {
+            return Err(read_c_error(&err_buf));
+        }
+        Ok(Self {
+            raw,
+            source: None,
+            info: convert_info(&raw_info),
+        })
+    }
+
+    pub(super) fn abort_io(&self) {
+        if let Some(source) = &self.source {
+            source.abort();
+        }
+    }
+
+    pub(super) fn buffered_bytes(&self) -> usize {
+        self.source.as_ref().map_or(0, |s| s.buffered_bytes())
+    }
+
+    pub(super) fn step_demux(&mut self, decode_video: bool, decode_audio: bool) -> DemuxStep {
+        // SAFETY: self.raw is open and exclusively owned.
+        match unsafe {
+            rigili_av_step_demux(
+                self.raw,
+                c_int::from(decode_video),
+                c_int::from(decode_audio),
+            )
+        } {
+            1 => DemuxStep::VideoPacket,
+            2 => DemuxStep::AudioPacket,
+            0 => DemuxStep::Skipped,
+            -1 => DemuxStep::Eof,
+            _ => DemuxStep::Error,
+        }
+    }
+
+    pub(super) fn receive_video(&mut self) -> (ReceiveStatus, RawVideoFrame) {
+        let mut frame = RawVideoFrame::default();
+        // SAFETY: self.raw is open and frame is valid writable stack memory.
+        let status = match unsafe { rigili_av_receive_video(self.raw, &mut frame) } {
+            1 => ReceiveStatus::Frame,
+            0 => ReceiveStatus::Again,
+            -1 => ReceiveStatus::Eof,
+            _ => ReceiveStatus::Error,
+        };
+        (status, frame)
+    }
+
+    pub(super) fn export_vaapi_dmabuf(&mut self) -> Option<VaapiDmabuf> {
+        let mut raw = RawVaapiDmabuf::default();
+        // SAFETY: self.raw holds a decoded AV_PIX_FMT_VAAPI frame.
+        if unsafe { rigili_av_export_vaapi_dmabuf(self.raw, &mut raw) } != 0 {
+            return None;
+        }
+        let num_objects = (raw.num_objects as usize).min(4);
+        let num_layers = (raw.num_layers as usize).min(4);
+        let mut objects = Vec::with_capacity(num_objects);
+        for i in 0..num_objects {
+            let fd = raw.object_fds[i];
+            if fd < 0 {
+                return None;
+            }
+            // SAFETY: vaExportSurfaceHandle returned a fresh owned fd.
+            objects.push(VaapiObject {
+                fd: unsafe { OwnedFd::from_raw_fd(fd) },
+                size: raw.object_sizes[i],
+                modifier: raw.object_modifiers[i],
+            });
+        }
+        let mut layers = Vec::with_capacity(num_layers);
+        for i in 0..num_layers {
+            layers.push(VaapiLayer {
+                drm_format: raw.layer_drm_format[i],
+                object_index: raw.layer_object_index[i] as usize,
+                offset: raw.layer_offset[i],
+                pitch: raw.layer_pitch[i],
+            });
+        }
+        Some(VaapiDmabuf {
+            width: raw.width,
+            height: raw.height,
+            objects,
+            layers,
+        })
+    }
+
+    pub(super) fn video_to_rgba(
+        &mut self,
+        dst: &mut [u8],
+        width: u32,
+        height: u32,
+        bgra: bool,
+    ) -> bool {
+        let stride = (width as usize) * 4;
+        if dst.len() < stride * (height as usize) {
+            return false;
+        }
+        // SAFETY: dst has at least stride * height bytes.
+        unsafe {
+            rigili_av_video_to_rgba(
+                self.raw,
+                dst.as_mut_ptr(),
+                width as c_int,
+                height as c_int,
+                stride as c_int,
+                c_int::from(bgra),
+            ) == 0
+        }
+    }
+
+    pub(super) fn receive_audio_f32(&mut self, out: &mut [f32]) -> (ReceiveStatus, usize, f64) {
+        let max_frames = (out.len() / 2) as c_int;
+        let mut pts = -1.0f64;
+        // SAFETY: out has space for max_frames stereo f32 samples.
+        let ret = unsafe {
+            rigili_av_receive_audio_f32(self.raw, out.as_mut_ptr(), max_frames, &mut pts)
+        };
+        if ret >= 0 {
+            (ReceiveStatus::Frame, ret as usize, pts)
+        } else if ret == -1 {
+            (ReceiveStatus::Again, 0, pts)
+        } else if ret == -2 {
+            (ReceiveStatus::Eof, 0, pts)
+        } else {
+            (ReceiveStatus::Error, 0, pts)
+        }
+    }
+
+    pub(super) fn seek(&mut self, seconds: f64) -> bool {
+        // SAFETY: self.raw is valid.
+        unsafe { rigili_av_seek(self.raw, seconds) >= 0 }
+    }
+}
+
+impl Drop for AvSession {
+    fn drop(&mut self) {
+        self.abort_io();
+        if !self.raw.is_null() {
+            // SAFETY: close FFmpeg before dropping self.source so AVIO callbacks never dangle.
+            unsafe { rigili_av_close(self.raw) };
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+unsafe extern "C" fn avio_read(opaque: *mut c_void, buf: *mut u8, buf_size: c_int) -> c_int {
+    if opaque.is_null() || buf.is_null() || buf_size <= 0 {
+        return -libc::EINVAL;
+    }
+    // SAFETY: opaque points to the live boxed StreamSource owned by AvSession.
+    let source = unsafe { &mut *opaque.cast::<StreamSource>() };
+    // SAFETY: FFmpeg guarantees buf is valid for buf_size bytes.
+    let slice = unsafe { std::slice::from_raw_parts_mut(buf, buf_size as usize) };
+    match source.read(slice) {
+        Ok(0) => AVERROR_EOF,
+        Ok(n) => n as c_int,
+        Err(_) => -libc::EIO,
+    }
+}
+
+unsafe extern "C" fn avio_seek(opaque: *mut c_void, offset: i64, whence: c_int) -> i64 {
+    if opaque.is_null() {
+        return -1;
+    }
+    // SAFETY: opaque points to the live boxed StreamSource owned by AvSession.
+    let source = unsafe { &mut *opaque.cast::<StreamSource>() };
+    source.seek(offset, whence).unwrap_or(-1)
+}
+
+const AVERROR_EOF: c_int = -((b'E' as c_int)
+    | ((b'O' as c_int) << 8)
+    | ((b'F' as c_int) << 16)
+    | ((b' ' as c_int) << 24));
+
+fn read_c_error(buf: &[c_char]) -> String {
+    // SAFETY: C shim writes a NUL-terminated ASCII/UTF-8 error string.
+    let cstr = unsafe { CStr::from_ptr(buf.as_ptr()) };
+    cstr.to_string_lossy().into_owned()
+}
+
+fn read_codec_name(buf: &[c_char; 32]) -> Option<String> {
+    if buf[0] == 0 {
+        return None;
+    }
+    // SAFETY: copy_codec_name always NUL-terminates buf.
+    let s = unsafe { CStr::from_ptr(buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    (!s.is_empty()).then_some(s)
+}
+
+fn convert_info(raw: &RawStreamInfo) -> StreamInfo {
+    StreamInfo {
+        duration: raw.duration.max(0.0),
+        has_audio: raw.has_audio != 0,
+        width: raw.width.max(0) as u32,
+        height: raw.height.max(0) as u32,
+        hw_vaapi: raw.hw_vaapi != 0,
+        video_codec: read_codec_name(&raw.video_codec),
+        audio_codec: read_codec_name(&raw.audio_codec),
+    }
+}

@@ -53,7 +53,7 @@ impl Default for PlayerStatus {
     }
 }
 
-pub(super) type StatusSlot = Mutex<Arc<PlayerStatus>>;
+pub(crate) type StatusSlot = Mutex<Arc<PlayerStatus>>;
 
 #[derive(Clone, Debug)]
 pub struct VideoFrame {

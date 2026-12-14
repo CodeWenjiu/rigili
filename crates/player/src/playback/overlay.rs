@@ -12,7 +12,7 @@ pub struct OsdOverlay {
 /// Keeps only the newest overlay: the UI produces them faster than mpv parses
 /// ASS, so a command queue would grow with every pump tick.
 #[derive(Default)]
-pub(super) struct OsdSlot {
+pub(crate) struct OsdSlot {
     pending: Mutex<Option<Option<OsdOverlay>>>,
 }
 

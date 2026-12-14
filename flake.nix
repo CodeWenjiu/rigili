@@ -59,7 +59,10 @@
             freetype
             harfbuzz
 
-            # Video playback (planned: libmpv) and audio
+            # Video playback and audio
+            ffmpeg-headless
+            libva
+            pipewire
             mpv-unwrapped
             alsa-lib
 
@@ -98,6 +101,9 @@
             fontconfig
             freetype
             harfbuzz
+            ffmpeg-headless
+            libva
+            pipewire
             mpv-unwrapped
             alsa-lib
           ];

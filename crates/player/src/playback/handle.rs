@@ -38,12 +38,12 @@ struct PlayerInner {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum RenderBackend {
+pub(crate) enum RenderBackend {
     GpuPreferred,
     Software,
 }
 
-pub(super) enum Command {
+pub(crate) enum Command {
     Load {
         video: String,
         audio: Option<String>,
@@ -95,21 +95,21 @@ impl Player {
         let worker_wake = Arc::clone(&wake);
         let worker_native = Arc::clone(&native);
         let worker_osd = Arc::clone(&osd);
+        let use_mpv = std::env::var("RIGILI_ENGINE").is_ok_and(|value| value == "mpv");
         let worker = thread::Builder::new()
-            .name("rigili-mpv".into())
+            .name(if use_mpv { "rigili-mpv" } else { "rigili-player" }.into())
             .spawn(move || {
-                run_worker(
-                    receiver,
-                    backend,
-                    worker_wake,
-                    WorkerSlots {
-                        frame: worker_frame,
-                        status: worker_status,
-                        native: worker_native,
-                        osd: worker_osd,
-                    },
-                    fonts,
-                )
+                let slots = WorkerSlots {
+                    frame: worker_frame,
+                    status: worker_status,
+                    native: worker_native,
+                    osd: worker_osd,
+                };
+                if use_mpv {
+                    run_worker(receiver, backend, worker_wake, slots, fonts);
+                } else {
+                    crate::engine::run_engine_worker(receiver, backend, worker_wake, slots);
+                }
             });
 
         let worker = match worker {

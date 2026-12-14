@@ -67,11 +67,11 @@ const PREVIEW_CACHE: &[(&str, &str)] = &[
     ("ao", "null"),
 ];
 
-pub(super) struct WorkerSlots {
-    pub(super) frame: Arc<Mutex<Option<VideoFrame>>>,
-    pub(super) status: Arc<StatusSlot>,
-    pub(super) native: Arc<NativeSlot>,
-    pub(super) osd: Arc<OsdSlot>,
+pub(crate) struct WorkerSlots {
+    pub(crate) frame: Arc<Mutex<Option<VideoFrame>>>,
+    pub(crate) status: Arc<StatusSlot>,
+    pub(crate) native: Arc<NativeSlot>,
+    pub(crate) osd: Arc<OsdSlot>,
 }
 
 pub(super) fn run_worker(
