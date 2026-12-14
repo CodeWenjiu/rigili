@@ -187,6 +187,7 @@
                 ./README.md
                 ./LICENSE
                 ./crates
+                ./patches
                 ./packaging
                 ./.cargo
               ];

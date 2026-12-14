@@ -43,3 +43,6 @@ rigili_core = { path = "crates/core" }
 rigili_monitor = { path = "crates/monitor" }
 rigili_playback = { path = "crates/playback" }
 rigili_player = { path = "crates/player" }
+
+[patch.crates-io]
+gpui-fast-wgpu = { path = "patches/gpui-fast-wgpu" }
