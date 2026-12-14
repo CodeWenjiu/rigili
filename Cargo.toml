@@ -15,8 +15,10 @@ readme = "README.md"
 debug = "line-tables-only"
 
 [profile.release]
+opt-level = "s"
 lto = "thin"
 codegen-units = 1
+panic = "abort"
 
 [workspace.dependencies]
 gpui-kit = { version = "0.10.0", features = ["gpui-fast"] }
