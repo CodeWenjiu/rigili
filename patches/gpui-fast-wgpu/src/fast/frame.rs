@@ -213,6 +213,15 @@ pub(crate) struct DrawGraph<'a> {
     uploads: &'a [SceneUpload],
 }
 
+fn scene_has_paths(scenes: &[PlannedScene<'_>], index: usize) -> bool {
+    let plan = &scenes[index];
+    !plan.path_batches.is_empty()
+        || plan
+            .groups
+            .iter()
+            .any(|group| scene_has_paths(scenes, group.content))
+}
+
 fn plan_scene<'a>(
     scene: &'a Scene,
     scenes: &mut Vec<PlannedScene<'a>>,
@@ -327,6 +336,12 @@ fn record_with(
         .and_then(|(uploads, paths)| {
             let target = host.target()?;
             state.layers.prepare(&target, &scene.layers, &planned);
+            for (raster, &scene_index) in rasters.iter().zip(&raster_indices) {
+                if scene_has_paths(&scenes, scene_index) {
+                    let tile_size = scene.layers.frames[raster.layer].tile_size;
+                    state.layers.ensure_paths(&target, tile_size);
+                }
+            }
             Ok(record(
                 &target, state, scene, frame_view, clear, &rasters, &raster_indices, &scenes, &uploads, &paths,
             ))

@@ -46,3 +46,4 @@ rigili_player = { path = "crates/player" }
 
 [patch.crates-io]
 gpui-fast-wgpu = { path = "patches/gpui-fast-wgpu" }
+wgpu-hal = { path = "patches/wgpu-hal" }

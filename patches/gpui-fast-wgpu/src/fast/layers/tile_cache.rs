@@ -18,14 +18,14 @@ use crate::fast::frame::FrameTarget;
 use crate::wgpu_renderer::{GlobalParams, WgpuRendererCore};
 
 /// How much tile texture memory a window keeps, by default (spec §5.6).
-pub(crate) const DEFAULT_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const DEFAULT_BUDGET_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Frames a layer that no frame composites keeps its tiles for; the core
 /// drops such a layer after as many.
-const LAYER_KEEP_FRAMES: u64 = 120;
+const LAYER_KEEP_FRAMES: u64 = 20;
 
 /// Textures of released tiles kept for new tiles to reuse.
-const POOL_LIMIT: usize = 8;
+const POOL_LIMIT: usize = 1;
 
 /// A window's scroll layer tiles, and what rasterizing them takes.
 pub(crate) struct TileCache {
@@ -341,7 +341,6 @@ impl TileCache {
         for &(index, _) in planned {
             let tile_size = layers.frames[index].tile_size;
             self.ensure_globals(target, tile_size);
-            self.ensure_paths(target, tile_size);
         }
     }
 
@@ -420,7 +419,7 @@ impl TileCache {
         self.globals.insert(tile_size, tile_globals);
     }
 
-    fn ensure_paths(&mut self, target: &FrameTarget, tile_size: u32) {
+    pub(crate) fn ensure_paths(&mut self, target: &FrameTarget, tile_size: u32) {
         if self.paths.get(&tile_size).is_some_and(|paths| {
             paths.format == target.format && paths.sample_count == target.path_sample_count
         }) {

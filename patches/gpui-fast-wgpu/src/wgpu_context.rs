@@ -18,6 +18,7 @@ pub struct WgpuContext {
     pub adapter: wgpu::Adapter,
     pub device: Arc<wgpu::Device>,
     pub queue: Arc<wgpu::Queue>,
+    atlas: Arc<crate::WgpuAtlas>,
     backend: WgpuBackend,
     dual_source_blending: bool,
     color_texture_format: wgpu::TextureFormat,
@@ -313,17 +314,30 @@ impl WgpuContext {
         );
         let backend = WgpuBackend::Native(adapter.get_info().backend);
 
+        let device = Arc::new(device);
+        let queue = Arc::new(queue);
+        let atlas = Arc::new(crate::WgpuAtlas::new(
+            Arc::clone(&device),
+            Arc::clone(&queue),
+            color_texture_format,
+        ));
+
         Self {
             instance,
             adapter,
-            device: Arc::new(device),
-            queue: Arc::new(queue),
+            device,
+            queue,
+            atlas,
             backend,
             dual_source_blending,
             color_texture_format,
             errors,
             fast_dynamic_textures: crate::fast::dynamic_textures::TextureStore::default(),
         }
+    }
+
+    pub(crate) fn shared_atlas(&self) -> Arc<crate::WgpuAtlas> {
+        Arc::clone(&self.atlas)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -413,11 +427,19 @@ impl WgpuContext {
             device.limits(),
         );
 
+        let device = Arc::new(device);
+        let queue = Arc::new(queue);
+        let atlas = Arc::new(crate::WgpuAtlas::new(
+            Arc::clone(&device),
+            Arc::clone(&queue),
+            color_texture_format,
+        ));
         let context = Self {
             instance,
             adapter,
-            device: Arc::new(device),
-            queue: Arc::new(queue),
+            device,
+            queue,
+            atlas,
             backend,
             dual_source_blending,
             color_texture_format,
@@ -430,6 +452,11 @@ impl WgpuContext {
     pub(crate) async fn create_device(
         adapter: &wgpu::Adapter,
     ) -> anyhow::Result<(wgpu::Device, wgpu::Queue, bool, TextureFormat)> {
+        // Use 1-BPP R8Unorm monochrome glyphs on Linux instead of 4-BPP Bgra8Unorm
+        // subpixel atlases to cut CJK glyph VRAM by 4x.
+        #[cfg(target_os = "linux")]
+        let dual_source_blending = false;
+        #[cfg(not(target_os = "linux"))]
         let dual_source_blending = adapter
             .features()
             .contains(wgpu::Features::DUAL_SOURCE_BLENDING);
