@@ -37,6 +37,7 @@ const FALLBACK_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 const OCCLUDED_POLL_INTERVAL: Duration = Duration::from_millis(40);
 const OCCLUDED_AFTER_FRAMES: u32 = 4;
 const SLOT_WAIT_INTERVAL: Duration = Duration::from_millis(4);
+const BOTTOM_EXPAND_HOLD: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 struct NativeItem {
@@ -131,8 +132,12 @@ pub(super) struct NativeDanmaku {
     composition: WindowCompositionSurface,
     visible: bool,
     surface_mapped: bool,
+    video_area: Option<Bounds<Pixels>>,
     bounds: Option<Bounds<DevicePixels>>,
     scale: f32,
+    area_ratio: f32,
+    lane_height: f32,
+    last_bottom_at: Option<Instant>,
     synced_revision: Option<u64>,
     synced_opacity: f32,
     synced_enabled: bool,
@@ -238,8 +243,12 @@ impl NativeDanmaku {
                 composition: surface,
                 visible: false,
                 surface_mapped: false,
+                video_area: None,
                 bounds: None,
                 scale,
+                area_ratio: 1.0,
+                lane_height: 0.0,
+                last_bottom_at: None,
                 synced_revision: None,
                 synced_opacity: 1.0,
                 synced_enabled: false,
@@ -286,11 +295,32 @@ impl NativeDanmaku {
         &mut self,
         area: Option<Bounds<Pixels>>,
         scale: f32,
+        area_ratio: f32,
+        lane_height: f32,
     ) -> bool {
         let Some(area) = area else {
+            self.video_area = None;
             return self.set_visible(false);
         };
-        let bounds = area.to_device_pixels(scale);
+        if f32::from(area.size.width) <= 0.0 || f32::from(area.size.height) <= 0.0 {
+            self.video_area = None;
+            return self.set_visible(false);
+        }
+        self.video_area = Some(area);
+        self.area_ratio = area_ratio;
+        self.lane_height = lane_height;
+        self.apply_effective_bounds(scale)
+    }
+
+    fn apply_effective_bounds(&mut self, scale: f32) -> bool {
+        let Some(area) = self.video_area else {
+            return false;
+        };
+        let need_full = self
+            .last_bottom_at
+            .is_some_and(|at| at.elapsed() < BOTTOM_EXPAND_HOLD);
+        let (bounds, logical_size) =
+            effective_danmaku_bounds(area, scale, self.area_ratio, self.lane_height, need_full);
         if bounds.size.width.0 <= 0 || bounds.size.height.0 <= 0 {
             return self.set_visible(false);
         }
@@ -312,7 +342,7 @@ impl NativeDanmaku {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.surface_size = (bounds.size.width.0 as u32, bounds.size.height.0 as u32);
-            state.logical_size = (f32::from(area.size.width), f32::from(area.size.height));
+            state.logical_size = logical_size;
             state.scale = scale;
             state.dirty = true;
             state.immediate = true;
@@ -332,7 +362,22 @@ impl NativeDanmaku {
         self.surface_mapped = true;
         if let Ok(surface) = self.composition.platform_surface() {
             let _ = surface.set_visible(true);
+            // gpui-fast-linux replays stale creation-time bounds inside set_visible(true).
+            if let Some(bounds) = self.bounds {
+                let _ = surface.set_bounds(bounds);
+            }
         }
+        {
+            let mut state = self
+                .worker
+                .signal
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.dirty = true;
+            state.immediate = true;
+        }
+        self.worker.signal.wake.notify_one();
         true
     }
 
@@ -398,6 +443,17 @@ impl NativeDanmaku {
         let badge = (hsla_to_rgba8(badge_bg), hsla_to_rgba8(badge_fg));
         let revision = danmaku.revision();
         let has_drawable = enabled && danmaku.active().iter().any(|item| item.frozen.is_none());
+        if enabled
+            && danmaku
+                .active()
+                .iter()
+                .any(|item| item.frozen.is_none() && item.bottom)
+        {
+            self.last_bottom_at = Some(Instant::now());
+        }
+        self.area_ratio = settings.area_ratio;
+        self.lane_height = danmaku.lane_height();
+        let bounds_changed = self.apply_effective_bounds(self.scale);
         // Keep the subsurface warm across brief empty gaps during playback, but
         // stay hidden after a clear/disable until new danmaku are ready to draw.
         let want_visible =
@@ -413,7 +469,7 @@ impl NativeDanmaku {
 
         if !visibility_changed && !items_changed && !meta_changed {
             if !self.visible {
-                return false;
+                return bounds_changed;
             }
             let (should_map, should_wake) = {
                 let mut state = self
@@ -435,12 +491,12 @@ impl NativeDanmaku {
             if should_wake {
                 self.worker.signal.wake.notify_one();
             }
-            return should_map && self.map_surface();
+            return bounds_changed || (should_map && self.map_surface());
         }
 
         let showing = visibility_changed && want_visible;
         let hiding = visibility_changed && !want_visible;
-        let mut map_changed = false;
+        let mut map_changed = bounds_changed;
 
         if hiding {
             map_changed |= self.unmap_surface();
@@ -557,6 +613,7 @@ impl NativeDanmaku {
 
     pub(super) fn clear(&mut self) -> bool {
         self.synced_revision = None;
+        self.last_bottom_at = None;
         self.visible = false;
         let map_changed = self.unmap_surface();
         {
@@ -1324,11 +1381,57 @@ fn wait_interruptible(signal: &WorkerSignal, duration: Duration) {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 }
 
+fn effective_danmaku_bounds(
+    area: Bounds<Pixels>,
+    scale: f32,
+    area_ratio: f32,
+    lane_height: f32,
+    need_full_height: bool,
+) -> (Bounds<DevicePixels>, (f32, f32)) {
+    let full_w = f32::from(area.size.width);
+    let full_h = f32::from(area.size.height);
+    let ratio = area_ratio.clamp(0.1, 1.0);
+    let cropped_h = if need_full_height || ratio >= 0.99 {
+        full_h
+    } else {
+        let pad = lane_height.max(48.0);
+        (full_h * ratio + pad).clamp(pad.min(full_h), full_h)
+    };
+    let cropped = Bounds {
+        origin: area.origin,
+        size: size(area.size.width, px(cropped_h)),
+    };
+    (cropped.to_device_pixels(scale), (full_w, cropped_h))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use super::{FALLBACK_FRAME_INTERVAL, paced_frame_interval};
+    use gpui_kit::{Bounds, point, px, size};
+
+    use super::{FALLBACK_FRAME_INTERVAL, effective_danmaku_bounds, paced_frame_interval};
+
+    #[test]
+    fn crops_danmaku_surface_height_to_coverage_unless_bottom_danmaku_active() {
+        let area = Bounds {
+            origin: point(px(10.0), px(20.0)),
+            size: size(px(1280.0), px(720.0)),
+        };
+        let (cropped, logical) = effective_danmaku_bounds(area, 2.0, 0.25, 36.0, false);
+        assert_eq!(cropped.origin.x.0, 20);
+        assert_eq!(cropped.origin.y.0, 40);
+        assert_eq!(cropped.size.width.0, 2560);
+        assert!(cropped.size.height.0 < 720 * 2);
+        assert!((logical.1 - (720.0 * 0.25 + 48.0)).abs() < 1e-3);
+
+        let (full_bottom, logical_bottom) = effective_danmaku_bounds(area, 2.0, 0.25, 36.0, true);
+        assert_eq!(full_bottom.size.height.0, 1440);
+        assert!((logical_bottom.1 - 720.0).abs() < 1e-3);
+
+        let (full_ratio, _) = effective_danmaku_bounds(area, 2.0, 1.0, 36.0, false);
+        assert_eq!(full_ratio.size.height.0, 1440);
+    }
 
     #[test]
     fn paces_high_refresh_displays_to_an_exact_integer_divisor() {

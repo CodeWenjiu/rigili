@@ -1,5 +1,5 @@
 pub(super) const ATLAS_WIDTH: u32 = 2048;
-pub(super) const INITIAL_ATLAS_HEIGHT: u32 = 1024;
+pub(super) const INITIAL_ATLAS_HEIGHT: u32 = 512;
 pub(super) const MAX_ATLAS_HEIGHT: u32 = 2048;
 const MAX_SHELF_SLACK: u32 = 8;
 

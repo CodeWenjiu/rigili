@@ -7,7 +7,7 @@ use std::{
 use ash::vk;
 use rigili_player::vk_shared::{SharedVkDevice, shared_vk_device};
 
-pub(super) const SLOTS: usize = 3;
+pub(super) const SLOTS: usize = 2;
 pub(super) const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 const SLOT_FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;

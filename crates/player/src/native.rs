@@ -4,7 +4,7 @@ use std::{
 };
 
 /// Number of textures shared with the compositor at once.
-pub const NATIVE_SLOTS: usize = 3;
+pub const NATIVE_SLOTS: usize = 2;
 
 /// One plane of an exported DMA-BUF.
 #[derive(Debug)]

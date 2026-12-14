@@ -230,7 +230,12 @@ impl DanmakuLayer {
             return false;
         };
         native.set_frame_interval(refresh_interval);
-        native.sync_bounds(area, scale)
+        native.sync_bounds(
+            area,
+            scale,
+            self.state.settings().area_ratio,
+            self.state.lane_height(),
+        )
     }
 
     pub(super) fn update(&mut self, time: f64, width: f32, height: f32) -> bool {

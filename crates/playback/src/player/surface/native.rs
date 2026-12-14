@@ -43,17 +43,17 @@ impl PlayerView {
                     match native.output.present(frame) {
                         Ok(()) => {
                             if !native.visible {
-                                if let Some(area) = self.video_bounds.get() {
-                                    let bounds = area.to_device_pixels(window.scale_factor());
-                                    if let Ok(surface) = native.composition.platform_surface() {
+                                let bounds = self
+                                    .video_bounds
+                                    .get()
+                                    .map(|area| area.to_device_pixels(window.scale_factor()));
+                                if let Ok(surface) = native.composition.platform_surface() {
+                                    let _ = surface.set_visible(true);
+                                    if let Some(bounds) = bounds {
                                         let _ = surface.set_bounds(bounds);
+                                        self.native_bounds = Some(bounds);
                                     }
-                                    self.native_bounds = Some(bounds);
                                 }
-                                let _ = native
-                                    .composition
-                                    .platform_surface()
-                                    .map(|surface| surface.set_visible(true));
                                 native.output.commit();
                                 native.visible = true;
                                 changed = true;

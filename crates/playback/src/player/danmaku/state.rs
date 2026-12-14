@@ -267,6 +267,10 @@ impl DanmakuState {
         }
     }
 
+    pub(super) fn lane_height(&self) -> f32 {
+        self.lane_height
+    }
+
     fn apply_metrics(&mut self) {
         let Some((_, height)) = self.area else {
             return;
