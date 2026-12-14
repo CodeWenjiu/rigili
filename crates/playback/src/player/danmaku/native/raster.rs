@@ -178,8 +178,22 @@ impl StripRasterizer {
         let pad_y = (stroke_r as u32 + 2).max(PAD_Y);
 
         let line = self.layout_lines.first()?;
-        let logical_width = line.w / scale;
-        let width = ((line.w.ceil() as u32) + pad_x * 2).clamp(1, ATLAS_WIDTH);
+        // cosmic-text's `LayoutLine::w` stays unhinted even when `Hinting::Enabled`
+        // rounds per-glyph advances upward, so measure the actual laid-out ink right edge.
+        let mut max_right = line.w;
+        for glyph in &line.glyphs {
+            max_right = max_right.max(glyph.x + glyph.w);
+            let physical = glyph.physical((0.0, 0.0), 1.0);
+            if let Some(image) = self.swash.get_image(&mut self.font_system, physical.cache_key)
+                && image.placement.width > 0
+            {
+                let ink_right =
+                    (physical.x + image.placement.left + image.placement.width as i32) as f32;
+                max_right = max_right.max(ink_right);
+            }
+        }
+        let logical_width = max_right / scale;
+        let width = ((max_right.ceil() as u32) + pad_x * 2).clamp(1, ATLAS_WIDTH);
         let height = (physical_line_height as u32) + pad_y * 2;
         if height == 0 {
             return None;
@@ -604,5 +618,23 @@ mod tests {
             red_has_black_outline,
             "Bilibili red danmaku must keep a black outline"
         );
+    }
+
+    #[test]
+    fn long_cjk_danmaku_is_never_clipped_at_the_right_edge_under_hidpi_hinting() {
+        let mut raster = StripRasterizer::new("LXGW Neo XiHei");
+        let text = "即使是苏联当年的核武器也就只能移平小国，最后还是比生产力";
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            let strip = raster
+                .rasterize(text, 17.5, scale, 0x00ff_ffff, false, [0; 4], [255; 4])
+                .expect("strip");
+            let w = strip.width as usize;
+            let h = strip.height as usize;
+            let right_edge_opaque = (0..h).any(|y| strip.pixels[(y * w + (w - 1)) * 4 + 3] > 0);
+            assert!(
+                !right_edge_opaque,
+                "rightmost pixel column was clipped at scale {scale} (width {w})"
+            );
+        }
     }
 }
