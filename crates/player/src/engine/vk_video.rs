@@ -1,12 +1,15 @@
 use std::{
-    ffi::CStr,
     os::fd::{AsFd, FromRawFd, IntoRawFd, OwnedFd},
     ptr,
+    sync::Arc,
 };
 
-use ash::{ext, khr, vk};
+use ash::vk;
 
-use crate::{Dmabuf, DmabufPlane, NATIVE_SLOTS, NativeFrame, VideoSize};
+use crate::{
+    Dmabuf, DmabufPlane, NATIVE_SLOTS, NativeFrame, VideoSize,
+    vk_shared::{SharedVkDevice, shared_vk_device},
+};
 
 use super::ffmpeg::{PIX_NV12, PIX_P010, PIX_YUV420P, PIX_YUV420P10, RawVideoFrame, VaapiDmabuf};
 
@@ -206,14 +209,7 @@ impl OutputSlot {
 }
 
 pub(super) struct VkVideoRenderer {
-    _entry: ash::Entry,
-    instance: ash::Instance,
-    device: ash::Device,
-    ext_memory_fd: khr::external_memory_fd::Device,
-    ext_drm_modifier: Option<ext::image_drm_format_modifier::Device>,
-    memory_properties: vk::PhysicalDeviceMemoryProperties,
-    export_modifiers: Vec<u64>,
-    queue: vk::Queue,
+    vk: Arc<SharedVkDevice>,
     cmd_pool: vk::CommandPool,
     cmd_buf: vk::CommandBuffer,
     fence: vk::Fence,
@@ -230,6 +226,7 @@ pub(super) struct VkVideoRenderer {
     sw_planes: [Option<VkImageAlloc>; 3],
     slots: [OutputSlot; NATIVE_SLOTS],
     slot_size: VideoSize,
+    slot_generation: u64,
     next_generation: u64,
 }
 
@@ -239,189 +236,86 @@ unsafe impl Send for VkVideoRenderer {}
 impl VkVideoRenderer {
     pub(super) fn new() -> Result<Self, String> {
         let spv = compile_video_wgsl()?;
+        let vk = shared_vk_device()?;
+        let device = &vk.device;
 
-        // SAFETY: dynamically loads system libvulkan.so.1.
-        let entry = unsafe { ash::Entry::load() }
-            .map_err(|error| format!("load Vulkan loader: {error}"))?;
-        let app_info = vk::ApplicationInfo::default()
-            .application_name(c"rigili-video")
-            .api_version(vk::API_VERSION_1_1);
-        let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
-        // SAFETY: create_info points to valid stack structs.
-        let instance = unsafe { entry.create_instance(&create_info, None) }
-            .map_err(|error| format!("create Vulkan instance: {error}"))?;
+        let cmd_pool_info = vk::CommandPoolCreateInfo::default()
+            .queue_family_index(vk.queue_family_index)
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+        // SAFETY: valid device.
+        let cmd_pool = unsafe { device.create_command_pool(&cmd_pool_info, None) }
+            .map_err(|error| format!("create video command pool: {error}"))?;
+        let cmd_alloc = vk::CommandBufferAllocateInfo::default()
+            .command_pool(cmd_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: cmd_pool belongs to device.
+        let cmd_buf = unsafe { device.allocate_command_buffers(&cmd_alloc) }
+            .map_err(|error| format!("allocate video command buffer: {error}"))?[0];
+        // SAFETY: valid device.
+        let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
+            .map_err(|error| format!("create video fence: {error}"))?;
 
-        let selection = match select_device(&instance) {
-            Ok(sel) => sel,
-            Err(error) => {
-                // SAFETY: instance has no child objects yet.
-                unsafe { instance.destroy_instance(None) };
-                return Err(error);
-            }
-        };
+        let render_pass = create_render_pass(device)?;
+        let descriptor_set_layout = create_descriptor_set_layout(device)?;
+        let (descriptor_pool, descriptor_set) =
+            create_descriptor_set(device, descriptor_set_layout)?;
+        let (pipeline_layout, pipeline) =
+            create_pipeline(device, render_pass, descriptor_set_layout, &spv)?;
 
-        let mut enabled_exts = vec![
-            khr::external_memory_fd::NAME.as_ptr(),
-            ext::external_memory_dma_buf::NAME.as_ptr(),
-        ];
-        if selection.has_drm_modifier {
-            enabled_exts.push(khr::image_format_list::NAME.as_ptr());
-            enabled_exts.push(ext::image_drm_format_modifier::NAME.as_ptr());
-        }
+        let sampler_info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::LINEAR)
+            .min_filter(vk::Filter::LINEAR)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
+        // SAFETY: valid device.
+        let sampler = unsafe { device.create_sampler(&sampler_info, None) }
+            .map_err(|error| format!("create video sampler: {error}"))?;
 
-        let queue_priority = [1.0f32];
-        let queue_info = [vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(selection.queue_family)
-            .queue_priorities(&queue_priority)];
-        let device_info = vk::DeviceCreateInfo::default()
-            .queue_create_infos(&queue_info)
-            .enabled_extension_names(&enabled_exts);
+        let params_buf = create_host_buffer(
+            device,
+            &vk.memory_properties,
+            std::mem::size_of::<VideoParams>(),
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+        )?;
+        let dummy_tex = create_sampled_image(
+            device,
+            &vk.memory_properties,
+            1,
+            1,
+            vk::Format::R8_UNORM,
+        )?;
+        transition_image(
+            &vk,
+            cmd_buf,
+            fence,
+            dummy_tex.image,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        )?;
 
-        // SAFETY: physical device and extension names were verified in select_device.
-        let device = match unsafe { instance.create_device(selection.pdev, &device_info, None) } {
-            Ok(device) => device,
-            Err(error) => {
-                // SAFETY: instance has no child objects yet.
-                unsafe { instance.destroy_instance(None) };
-                return Err(format!("create Vulkan device: {error}"));
-            }
-        };
-
-        let ext_memory_fd = khr::external_memory_fd::Device::new(&instance, &device);
-        let ext_drm_modifier = selection
-            .has_drm_modifier
-            .then(|| ext::image_drm_format_modifier::Device::new(&instance, &device));
-        // SAFETY: queue family 0 was requested.
-        let queue = unsafe { device.get_device_queue(selection.queue_family, 0) };
-        // SAFETY: physical device belongs to instance.
-        let memory_properties =
-            unsafe { instance.get_physical_device_memory_properties(selection.pdev) };
-
-        let init = (|| -> Result<_, String> {
-            let cmd_pool_info = vk::CommandPoolCreateInfo::default()
-                .queue_family_index(selection.queue_family)
-                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
-            // SAFETY: valid device.
-            let cmd_pool = unsafe { device.create_command_pool(&cmd_pool_info, None) }
-                .map_err(|error| format!("create video command pool: {error}"))?;
-            let cmd_alloc = vk::CommandBufferAllocateInfo::default()
-                .command_pool(cmd_pool)
-                .level(vk::CommandBufferLevel::PRIMARY)
-                .command_buffer_count(1);
-            // SAFETY: cmd_pool belongs to device.
-            let cmd_buf = unsafe { device.allocate_command_buffers(&cmd_alloc) }
-                .map_err(|error| format!("allocate video command buffer: {error}"))?[0];
-            // SAFETY: valid device.
-            let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
-                .map_err(|error| format!("create video fence: {error}"))?;
-
-            let render_pass = create_render_pass(&device)?;
-            let descriptor_set_layout = create_descriptor_set_layout(&device)?;
-            let (descriptor_pool, descriptor_set) =
-                create_descriptor_set(&device, descriptor_set_layout)?;
-            let (pipeline_layout, pipeline) =
-                create_pipeline(&device, render_pass, descriptor_set_layout, &spv)?;
-
-            let sampler_info = vk::SamplerCreateInfo::default()
-                .mag_filter(vk::Filter::LINEAR)
-                .min_filter(vk::Filter::LINEAR)
-                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
-            // SAFETY: valid device.
-            let sampler = unsafe { device.create_sampler(&sampler_info, None) }
-                .map_err(|error| format!("create video sampler: {error}"))?;
-
-            let params_buf = create_host_buffer(
-                &device,
-                &memory_properties,
-                std::mem::size_of::<VideoParams>(),
-                vk::BufferUsageFlags::UNIFORM_BUFFER,
-            )?;
-            let dummy_tex = create_sampled_image(
-                &device,
-                &memory_properties,
-                1,
-                1,
-                vk::Format::R8_UNORM,
-            )?;
-            transition_image(
-                &device,
-                queue,
-                cmd_buf,
-                fence,
-                dummy_tex.image,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            )?;
-
-            Ok((
-                cmd_pool,
-                cmd_buf,
-                fence,
-                render_pass,
-                descriptor_set_layout,
-                descriptor_pool,
-                descriptor_set,
-                pipeline_layout,
-                pipeline,
-                sampler,
-                params_buf,
-                dummy_tex,
-            ))
-        })();
-
-        match init {
-            Ok((
-                cmd_pool,
-                cmd_buf,
-                fence,
-                render_pass,
-                descriptor_set_layout,
-                descriptor_pool,
-                descriptor_set,
-                pipeline_layout,
-                pipeline,
-                sampler,
-                params_buf,
-                dummy_tex,
-            )) => Ok(Self {
-                _entry: entry,
-                instance,
-                device,
-                ext_memory_fd,
-                ext_drm_modifier,
-                memory_properties,
-                export_modifiers: selection.export_modifiers,
-                queue,
-                cmd_pool,
-                cmd_buf,
-                fence,
-                render_pass,
-                descriptor_set_layout,
-                descriptor_pool,
-                descriptor_set,
-                pipeline_layout,
-                pipeline,
-                sampler,
-                params_buf,
-                staging: None,
-                dummy_tex,
-                sw_planes: [None, None, None],
-                slots: std::array::from_fn(|_| OutputSlot::empty()),
-                slot_size: VideoSize::default(),
-                next_generation: 1,
-            }),
-            Err(error) => {
-                // SAFETY: clean up device and instance on init failure.
-                unsafe {
-                    let _ = device.device_wait_idle();
-                    device.destroy_device(None);
-                    instance.destroy_instance(None);
-                }
-                Err(error)
-            }
-        }
+        Ok(Self {
+            vk,
+            cmd_pool,
+            cmd_buf,
+            fence,
+            render_pass,
+            descriptor_set_layout,
+            descriptor_pool,
+            descriptor_set,
+            pipeline_layout,
+            pipeline,
+            sampler,
+            params_buf,
+            staging: None,
+            dummy_tex,
+            sw_planes: [None, None, None],
+            slots: std::array::from_fn(|_| OutputSlot::empty()),
+            slot_size: VideoSize::default(),
+            slot_generation: 0,
+            next_generation: 1,
+        })
     }
 
     pub(super) fn render_vaapi(
@@ -434,7 +328,7 @@ impl VkVideoRenderer {
         if vaapi.layers.len() < 2 {
             return Err("VA-API export returned fewer than 2 layers".into());
         }
-        self.ensure_slots(viewport)?;
+        self.ensure_slot(slot_index, viewport)?;
 
         let imported_y = self.import_vaapi_layer(vaapi, 0, vaapi.width, vaapi.height)?;
         let imported_uv = match self.import_vaapi_layer(
@@ -445,7 +339,7 @@ impl VkVideoRenderer {
         ) {
             Ok(img) => img,
             Err(error) => {
-                destroy_image_alloc(&self.device, imported_y);
+                destroy_image_alloc(&self.vk.device, imported_y);
                 return Err(error);
             }
         };
@@ -467,8 +361,8 @@ impl VkVideoRenderer {
         );
 
         // SAFETY: draw_to_slot waited on the fence, so imported images are no longer in use.
-        destroy_image_alloc(&self.device, imported_uv);
-        destroy_image_alloc(&self.device, imported_y);
+        destroy_image_alloc(&self.vk.device, imported_uv);
+        destroy_image_alloc(&self.vk.device, imported_y);
         result
     }
 
@@ -482,7 +376,7 @@ impl VkVideoRenderer {
         let h = frame.height.max(1) as u32;
         let cw = w.div_ceil(2);
         let ch = h.div_ceil(2);
-        self.ensure_slots(viewport)?;
+        self.ensure_slot(slot_index, viewport)?;
 
         let (mode, shift_scale) = match frame.pix_fmt {
             PIX_YUV420P => {
@@ -534,18 +428,15 @@ impl VkVideoRenderer {
     }
 
     pub(super) fn release_resources(&mut self) {
-        // SAFETY: wait for GPU idle before releasing slot and plane textures.
-        unsafe {
-            let _ = self.device.device_wait_idle();
-        }
+        self.vk.wait_queue_idle();
         self.destroy_slots();
         for plane in &mut self.sw_planes {
             if let Some(img) = plane.take() {
-                destroy_image_alloc(&self.device, img);
+                destroy_image_alloc(&self.vk.device, img);
             }
         }
         if let Some(staging) = self.staging.take() {
-            destroy_buffer_alloc(&self.device, staging);
+            destroy_buffer_alloc(&self.vk.device, staging);
         }
         self.slot_size = VideoSize::default();
     }
@@ -593,7 +484,7 @@ impl VkVideoRenderer {
         }
 
         update_video_descriptors(
-            &self.device,
+            &self.vk.device,
             self.descriptor_set,
             self.sampler,
             y_view,
@@ -607,9 +498,7 @@ impl VkVideoRenderer {
         let pipeline_layout = self.pipeline_layout;
         let descriptor_set = self.descriptor_set;
 
-        run_one_shot(
-            &self.device,
-            self.queue,
+        self.vk.run_one_shot(
             self.cmd_buf,
             self.fence,
             |device, cmd| {
@@ -720,12 +609,17 @@ impl VkVideoRenderer {
         });
         if needs_new {
             if let Some(old) = self.sw_planes[index].take() {
-                destroy_image_alloc(&self.device, old);
+                destroy_image_alloc(&self.vk.device, old);
             }
-            let img = create_sampled_image(&self.device, &self.memory_properties, width, height, format)?;
+            let img = create_sampled_image(
+                &self.vk.device,
+                &self.vk.memory_properties,
+                width,
+                height,
+                format,
+            )?;
             transition_image(
-                &self.device,
-                self.queue,
+                &self.vk,
                 self.cmd_buf,
                 self.fence,
                 img.image,
@@ -739,12 +633,12 @@ impl VkVideoRenderer {
         let needed = row_bytes * (height as usize);
         if self.staging.as_ref().is_none_or(|buf| buf.size < needed) {
             if let Some(old) = self.staging.take() {
-                destroy_buffer_alloc(&self.device, old);
+                destroy_buffer_alloc(&self.vk.device, old);
             }
             let alloc_size = needed.next_power_of_two().max(256 * 1024);
             self.staging = Some(create_host_buffer(
-                &self.device,
-                &self.memory_properties,
+                &self.vk.device,
+                &self.vk.memory_properties,
                 alloc_size,
                 vk::BufferUsageFlags::TRANSFER_SRC,
             )?);
@@ -764,9 +658,7 @@ impl VkVideoRenderer {
 
         let target_image = self.sw_planes[index].as_ref().ok_or("missing plane")?.image;
         let staging_buf = staging.buffer;
-        run_one_shot(
-            &self.device,
-            self.queue,
+        self.vk.run_one_shot(
             self.cmd_buf,
             self.fence,
             |device, cmd| {
@@ -831,7 +723,7 @@ impl VkVideoRenderer {
             .get(layer.object_index)
             .ok_or("invalid VA-API object index")?;
         let format = drm_plane_to_vk_format(layer.drm_format)?;
-        let use_modifier = self.ext_drm_modifier.is_some();
+        let use_modifier = self.vk.ext_drm_modifier.is_some();
 
         let mut ext_info = vk::ExternalMemoryImageCreateInfo::default()
             .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
@@ -871,7 +763,7 @@ impl VkVideoRenderer {
         }
 
         // SAFETY: img_info and chained structs live across create_image.
-        let image = unsafe { self.device.create_image(&img_info, None) }
+        let image = unsafe { self.vk.device.create_image(&img_info, None) }
             .map_err(|error| format!("create imported VA-API image: {error}"))?;
 
         let dup_fd = object
@@ -880,42 +772,42 @@ impl VkVideoRenderer {
             .try_clone_to_owned()
             .map_err(|error| {
                 // SAFETY: clean up image on fd clone error.
-                unsafe { self.device.destroy_image(image, None) };
+                unsafe { self.vk.device.destroy_image(image, None) };
                 format!("dup VA-API dmabuf fd: {error}")
             })?;
 
         let mut fd_props = vk::MemoryFdPropertiesKHR::default();
         // SAFETY: dup_fd is a valid DMA-BUF fd.
         if let Err(error) = unsafe {
-            self.ext_memory_fd.get_memory_fd_properties(
+            self.vk.ext_memory_fd.get_memory_fd_properties(
                 vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
                 dup_fd.as_fd().into_raw_fd_ref(),
                 &mut fd_props,
             )
         } {
             // SAFETY: clean up image on query error.
-            unsafe { self.device.destroy_image(image, None) };
+            unsafe { self.vk.device.destroy_image(image, None) };
             return Err(format!("query VA-API dmabuf fd properties: {error}"));
         }
 
         // SAFETY: image belongs to device.
-        let mem_req = unsafe { self.device.get_image_memory_requirements(image) };
+        let mem_req = unsafe { self.vk.device.get_image_memory_requirements(image) };
         let type_bits = mem_req.memory_type_bits & fd_props.memory_type_bits;
         let memory_type_index = find_memory_type(
-            &self.memory_properties,
+            &self.vk.memory_properties,
             type_bits,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )
         .or_else(|| {
             find_memory_type(
-                &self.memory_properties,
+                &self.vk.memory_properties,
                 type_bits,
                 vk::MemoryPropertyFlags::empty(),
             )
         })
         .ok_or_else(|| {
             // SAFETY: clean up image on error.
-            unsafe { self.device.destroy_image(image, None) };
+            unsafe { self.vk.device.destroy_image(image, None) };
             "no compatible Vulkan memory type for VA-API DMA-BUF".to_owned()
         })?;
 
@@ -932,22 +824,22 @@ impl VkVideoRenderer {
             .push_next(&mut dedicated);
 
         // SAFETY: raw_fd ownership transfers to Vulkan if allocate_memory succeeds.
-        let memory = match unsafe { self.device.allocate_memory(&alloc_info, None) } {
+        let memory = match unsafe { self.vk.device.allocate_memory(&alloc_info, None) } {
             Ok(mem) => mem,
             Err(error) => {
                 // SAFETY: allocate_memory failed so raw_fd is still owned by us.
                 drop(unsafe { OwnedFd::from_raw_fd(raw_fd) });
-                unsafe { self.device.destroy_image(image, None) };
+                unsafe { self.vk.device.destroy_image(image, None) };
                 return Err(format!("import VA-API DMA-BUF memory: {error}"));
             }
         };
 
         // SAFETY: memory matches image requirements.
-        if let Err(error) = unsafe { self.device.bind_image_memory(image, memory, 0) } {
+        if let Err(error) = unsafe { self.vk.device.bind_image_memory(image, memory, 0) } {
             // SAFETY: clean up on bind error.
             unsafe {
-                self.device.destroy_image(image, None);
-                self.device.free_memory(memory, None);
+                self.vk.device.destroy_image(image, None);
+                self.vk.device.free_memory(memory, None);
             }
             return Err(format!("bind VA-API image memory: {error}"));
         }
@@ -964,13 +856,13 @@ impl VkVideoRenderer {
                 layer_count: 1,
             });
         // SAFETY: image is bound to memory.
-        let view = match unsafe { self.device.create_image_view(&view_info, None) } {
+        let view = match unsafe { self.vk.device.create_image_view(&view_info, None) } {
             Ok(view) => view,
             Err(error) => {
                 // SAFETY: clean up on error.
                 unsafe {
-                    self.device.destroy_image(image, None);
-                    self.device.free_memory(memory, None);
+                    self.vk.device.destroy_image(image, None);
+                    self.vk.device.free_memory(memory, None);
                 }
                 return Err(format!("create VA-API image view: {error}"));
             }
@@ -986,69 +878,69 @@ impl VkVideoRenderer {
         })
     }
 
-    fn ensure_slots(&mut self, size: VideoSize) -> Result<(), String> {
+    fn ensure_slot(&mut self, slot_index: usize, size: VideoSize) -> Result<(), String> {
         if size.width == 0 || size.height == 0 {
             return Err("empty video viewport".into());
         }
-        if self.slot_size == size && self.slots[0].image.is_some() {
+        if slot_index >= NATIVE_SLOTS {
+            return Err(format!("invalid video slot index {slot_index}"));
+        }
+        if self.slot_size != size {
+            self.vk.wait_queue_idle();
+            self.destroy_slots();
+            self.slot_generation = self.next_generation;
+            self.next_generation = self.next_generation.wrapping_add(1);
+            self.slot_size = size;
+        }
+        if self.slots[slot_index].image.is_some() {
             return Ok(());
         }
 
-        // SAFETY: wait for GPU idle before replacing slot images.
-        unsafe {
-            let _ = self.device.device_wait_idle();
+        let (img, dmabuf) =
+            self.create_exportable_slot(size.width, size.height, self.slot_generation)?;
+        if let Err(error) = transition_image(
+            &self.vk,
+            self.cmd_buf,
+            self.fence,
+            img.image,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::GENERAL,
+        ) {
+            destroy_image_alloc(&self.vk.device, img);
+            return Err(error);
         }
-        self.destroy_slots();
 
-        let generation = self.next_generation;
-        self.next_generation = self.next_generation.wrapping_add(1);
-
-        for idx in 0..NATIVE_SLOTS {
-            let (img, dmabuf) = self.create_exportable_slot(size.width, size.height, generation)?;
-            transition_image(
-                &self.device,
-                self.queue,
-                self.cmd_buf,
-                self.fence,
-                img.image,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::GENERAL,
-            )?;
-
-            let attachments = [img.view];
-            let fb_info = vk::FramebufferCreateInfo::default()
-                .render_pass(self.render_pass)
-                .attachments(&attachments)
-                .width(size.width)
-                .height(size.height)
-                .layers(1);
-            // SAFETY: render_pass and img.view belong to device and match dimensions.
-            let fb = match unsafe { self.device.create_framebuffer(&fb_info, None) } {
-                Ok(fb) => fb,
-                Err(error) => {
-                    destroy_image_alloc(&self.device, img);
-                    self.destroy_slots();
-                    return Err(format!("create video slot framebuffer: {error}"));
-                }
-            };
-            self.slots[idx] = OutputSlot {
-                image: Some(img),
-                framebuffer: Some(fb),
-                dmabuf: Some(dmabuf),
-            };
-        }
-        self.slot_size = size;
+        let attachments = [img.view];
+        let fb_info = vk::FramebufferCreateInfo::default()
+            .render_pass(self.render_pass)
+            .attachments(&attachments)
+            .width(size.width)
+            .height(size.height)
+            .layers(1);
+        // SAFETY: render_pass and img.view belong to device and match dimensions.
+        let fb = match unsafe { self.vk.device.create_framebuffer(&fb_info, None) } {
+            Ok(fb) => fb,
+            Err(error) => {
+                destroy_image_alloc(&self.vk.device, img);
+                return Err(format!("create video slot framebuffer: {error}"));
+            }
+        };
+        self.slots[slot_index] = OutputSlot {
+            image: Some(img),
+            framebuffer: Some(fb),
+            dmabuf: Some(dmabuf),
+        };
         Ok(())
     }
 
     fn destroy_slots(&mut self) {
         for slot in &mut self.slots {
             if let Some(fb) = slot.framebuffer.take() {
-                // SAFETY: caller ensures device is idle.
-                unsafe { self.device.destroy_framebuffer(fb, None) };
+                // SAFETY: caller ensures queue is idle.
+                unsafe { self.vk.device.destroy_framebuffer(fb, None) };
             }
             if let Some(img) = slot.image.take() {
-                destroy_image_alloc(&self.device, img);
+                destroy_image_alloc(&self.vk.device, img);
             }
             slot.dmabuf = None;
         }
@@ -1060,13 +952,14 @@ impl VkVideoRenderer {
         height: u32,
         generation: u64,
     ) -> Result<(VkImageAlloc, Dmabuf), String> {
+        let export_modifiers = self.vk.export_modifiers();
         let mut ext_info = vk::ExternalMemoryImageCreateInfo::default()
             .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
         let mut mod_list_info = vk::ImageDrmFormatModifierListCreateInfoEXT::default()
-            .drm_format_modifiers(&self.export_modifiers);
+            .drm_format_modifiers(export_modifiers);
 
         let use_drm_modifier =
-            self.ext_drm_modifier.is_some() && !self.export_modifiers.is_empty();
+            self.vk.ext_drm_modifier.is_some() && !export_modifiers.is_empty();
         let mut img_info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(SLOT_FORMAT)
@@ -1092,26 +985,26 @@ impl VkVideoRenderer {
         }
 
         // SAFETY: img_info and pNext chain stay alive for create_image.
-        let image = unsafe { self.device.create_image(&img_info, None) }
+        let image = unsafe { self.vk.device.create_image(&img_info, None) }
             .map_err(|error| format!("create video output image: {error}"))?;
 
         // SAFETY: image belongs to device.
-        let mem_req = unsafe { self.device.get_image_memory_requirements(image) };
+        let mem_req = unsafe { self.vk.device.get_image_memory_requirements(image) };
         let memory_type_index = find_memory_type(
-            &self.memory_properties,
+            &self.vk.memory_properties,
             mem_req.memory_type_bits,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )
         .or_else(|| {
             find_memory_type(
-                &self.memory_properties,
+                &self.vk.memory_properties,
                 mem_req.memory_type_bits,
                 vk::MemoryPropertyFlags::empty(),
             )
         })
         .ok_or_else(|| {
             // SAFETY: clean up image on error.
-            unsafe { self.device.destroy_image(image, None) };
+            unsafe { self.vk.device.destroy_image(image, None) };
             "no Vulkan memory type for video slot".to_owned()
         })?;
 
@@ -1124,20 +1017,20 @@ impl VkVideoRenderer {
             .push_next(&mut export_alloc)
             .push_next(&mut dedicated);
         // SAFETY: alloc_info and pNext chain stay alive for allocate_memory.
-        let memory = match unsafe { self.device.allocate_memory(&alloc_info, None) } {
+        let memory = match unsafe { self.vk.device.allocate_memory(&alloc_info, None) } {
             Ok(mem) => mem,
             Err(error) => {
                 // SAFETY: clean up image on error.
-                unsafe { self.device.destroy_image(image, None) };
+                unsafe { self.vk.device.destroy_image(image, None) };
                 return Err(format!("allocate video slot memory: {error}"));
             }
         };
         // SAFETY: memory matches image requirements.
-        if let Err(error) = unsafe { self.device.bind_image_memory(image, memory, 0) } {
+        if let Err(error) = unsafe { self.vk.device.bind_image_memory(image, memory, 0) } {
             // SAFETY: clean up on bind error.
             unsafe {
-                self.device.destroy_image(image, None);
-                self.device.free_memory(memory, None);
+                self.vk.device.destroy_image(image, None);
+                self.vk.device.free_memory(memory, None);
             }
             return Err(format!("bind video slot memory: {error}"));
         }
@@ -1154,19 +1047,19 @@ impl VkVideoRenderer {
                 layer_count: 1,
             });
         // SAFETY: image is bound to memory.
-        let view = match unsafe { self.device.create_image_view(&view_info, None) } {
+        let view = match unsafe { self.vk.device.create_image_view(&view_info, None) } {
             Ok(view) => view,
             Err(error) => {
                 // SAFETY: clean up on error.
                 unsafe {
-                    self.device.destroy_image(image, None);
-                    self.device.free_memory(memory, None);
+                    self.vk.device.destroy_image(image, None);
+                    self.vk.device.free_memory(memory, None);
                 }
                 return Err(format!("create video slot view: {error}"));
             }
         };
 
-        let modifier = if let Some(ext_drm) = &self.ext_drm_modifier
+        let modifier = if let Some(ext_drm) = &self.vk.ext_drm_modifier
             && use_drm_modifier
         {
             let mut props = vk::ImageDrmFormatModifierPropertiesEXT::default();
@@ -1175,7 +1068,7 @@ impl VkVideoRenderer {
                 unsafe { ext_drm.get_image_drm_format_modifier_properties(image, &mut props) }
             {
                 destroy_image_alloc(
-                    &self.device,
+                    &self.vk.device,
                     VkImageAlloc {
                         image,
                         memory,
@@ -1202,17 +1095,17 @@ impl VkVideoRenderer {
             array_layer: 0,
         };
         // SAFETY: image has 1 plane.
-        let layout = unsafe { self.device.get_image_subresource_layout(image, subresource) };
+        let layout = unsafe { self.vk.device.get_image_subresource_layout(image, subresource) };
 
         let fd_info = vk::MemoryGetFdInfoKHR::default()
             .memory(memory)
             .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
         // SAFETY: memory is exportable as DMA_BUF_EXT.
-        let raw_fd = match unsafe { self.ext_memory_fd.get_memory_fd(&fd_info) } {
+        let raw_fd = match unsafe { self.vk.ext_memory_fd.get_memory_fd(&fd_info) } {
             Ok(fd) if fd >= 0 => fd,
             Ok(_) => {
                 destroy_image_alloc(
-                    &self.device,
+                    &self.vk.device,
                     VkImageAlloc {
                         image,
                         memory,
@@ -1226,7 +1119,7 @@ impl VkVideoRenderer {
             }
             Err(error) => {
                 destroy_image_alloc(
-                    &self.device,
+                    &self.vk.device,
                     VkImageAlloc {
                         image,
                         memory,
@@ -1270,8 +1163,9 @@ impl VkVideoRenderer {
 impl Drop for VkVideoRenderer {
     fn drop(&mut self) {
         self.release_resources();
+        let device = &self.vk.device;
         destroy_image_alloc(
-            &self.device,
+            device,
             VkImageAlloc {
                 image: self.dummy_tex.image,
                 memory: self.dummy_tex.memory,
@@ -1282,7 +1176,7 @@ impl Drop for VkVideoRenderer {
             },
         );
         destroy_buffer_alloc(
-            &self.device,
+            device,
             VkBufferAlloc {
                 buffer: self.params_buf.buffer,
                 memory: self.params_buf.memory,
@@ -1290,21 +1184,17 @@ impl Drop for VkVideoRenderer {
                 size: self.params_buf.size,
             },
         );
-        // SAFETY: all dependent resources have already been destroyed.
+        // SAFETY: all dependent resources have already been destroyed; shared
+        // VkDevice/VkInstance live in `self.vk` and drop after this body.
         unsafe {
-            self.device.destroy_sampler(self.sampler, None);
-            self.device.destroy_pipeline(self.pipeline, None);
-            self.device
-                .destroy_pipeline_layout(self.pipeline_layout, None);
-            self.device
-                .destroy_descriptor_pool(self.descriptor_pool, None);
-            self.device
-                .destroy_descriptor_set_layout(self.descriptor_set_layout, None);
-            self.device.destroy_render_pass(self.render_pass, None);
-            self.device.destroy_fence(self.fence, None);
-            self.device.destroy_command_pool(self.cmd_pool, None);
-            self.device.destroy_device(None);
-            self.instance.destroy_instance(None);
+            device.destroy_sampler(self.sampler, None);
+            device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline_layout(self.pipeline_layout, None);
+            device.destroy_descriptor_pool(self.descriptor_pool, None);
+            device.destroy_descriptor_set_layout(self.descriptor_set_layout, None);
+            device.destroy_render_pass(self.render_pass, None);
+            device.destroy_fence(self.fence, None);
+            device.destroy_command_pool(self.cmd_pool, None);
         }
     }
 }
@@ -1341,136 +1231,6 @@ fn letterbox_rect(viewport: VideoSize, video: VideoSize) -> [f32; 4] {
     let x0 = (1.0 - draw_w) * 0.5;
     let y0 = (1.0 - draw_h) * 0.5;
     [x0, y0, x0 + draw_w, y0 + draw_h]
-}
-
-struct DeviceSelection {
-    pdev: vk::PhysicalDevice,
-    queue_family: u32,
-    has_drm_modifier: bool,
-    export_modifiers: Vec<u64>,
-}
-
-fn select_device(instance: &ash::Instance) -> Result<DeviceSelection, String> {
-    // SAFETY: instance is valid.
-    let devices = unsafe { instance.enumerate_physical_devices() }
-        .map_err(|error| format!("enumerate Vulkan devices: {error}"))?;
-    let mut best: Option<(u8, DeviceSelection)> = None;
-
-    for pdev in devices {
-        // SAFETY: pdev belongs to instance.
-        let props = unsafe { instance.get_physical_device_properties(pdev) };
-        if props.api_version < vk::API_VERSION_1_1 {
-            continue;
-        }
-        // SAFETY: pdev belongs to instance.
-        let queues = unsafe { instance.get_physical_device_queue_family_properties(pdev) };
-        let Some(queue_family) = queues
-            .iter()
-            .position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
-            .map(|idx| idx as u32)
-        else {
-            continue;
-        };
-        // SAFETY: pdev belongs to instance.
-        let Ok(exts) = (unsafe { instance.enumerate_device_extension_properties(pdev) }) else {
-            continue;
-        };
-        let has_ext = |target: &CStr| {
-            exts.iter().any(|ext| {
-                // SAFETY: Vulkan guarantees NUL-terminated ASCII extension names.
-                unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) == target }
-            })
-        };
-        if !has_ext(khr::external_memory_fd::NAME) || !has_ext(ext::external_memory_dma_buf::NAME) {
-            continue;
-        }
-        let has_drm_modifier = has_ext(ext::image_drm_format_modifier::NAME)
-            && has_ext(khr::image_format_list::NAME);
-        let export_modifiers = if has_drm_modifier {
-            query_exportable_modifiers(instance, pdev)
-        } else {
-            Vec::new()
-        };
-        let priority = match props.device_type {
-            vk::PhysicalDeviceType::INTEGRATED_GPU => 3,
-            vk::PhysicalDeviceType::DISCRETE_GPU => 2,
-            vk::PhysicalDeviceType::VIRTUAL_GPU => 1,
-            _ => 0,
-        };
-        let candidate = DeviceSelection {
-            pdev,
-            queue_family,
-            has_drm_modifier,
-            export_modifiers,
-        };
-        if best.as_ref().is_none_or(|(score, _)| priority > *score) {
-            best = Some((priority, candidate));
-        }
-    }
-
-    best.map(|(_, sel)| sel)
-        .ok_or_else(|| "no Vulkan device supporting DMA-BUF export".to_owned())
-}
-
-fn query_exportable_modifiers(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Vec<u64> {
-    let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
-    let mut format_props = vk::FormatProperties2::default().push_next(&mut list);
-    // SAFETY: query count first.
-    unsafe {
-        instance.get_physical_device_format_properties2(pdev, SLOT_FORMAT, &mut format_props);
-    }
-    let count = list.drm_format_modifier_count as usize;
-    if count == 0 {
-        return Vec::new();
-    }
-    let mut props = vec![vk::DrmFormatModifierPropertiesEXT::default(); count];
-    let mut list = vk::DrmFormatModifierPropertiesListEXT::default()
-        .drm_format_modifier_properties(&mut props);
-    let mut format_props = vk::FormatProperties2::default().push_next(&mut list);
-    // SAFETY: props holds count elements.
-    unsafe {
-        instance.get_physical_device_format_properties2(pdev, SLOT_FORMAT, &mut format_props);
-    }
-
-    let required =
-        vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::TRANSFER_DST;
-    let mut out = Vec::new();
-    for entry in &props {
-        if entry.drm_format_modifier_plane_count != 1
-            || !entry.drm_format_modifier_tiling_features.contains(required)
-        {
-            continue;
-        }
-        let mut drm_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
-            .drm_format_modifier(entry.drm_format_modifier)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo::default()
-            .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-        let info = vk::PhysicalDeviceImageFormatInfo2::default()
-            .format(SLOT_FORMAT)
-            .ty(vk::ImageType::TYPE_2D)
-            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST)
-            .push_next(&mut drm_info)
-            .push_next(&mut ext_info);
-        let mut ext_props = vk::ExternalImageFormatProperties::default();
-        let mut img_props = vk::ImageFormatProperties2::default().push_next(&mut ext_props);
-        // SAFETY: chained structs remain alive across the query.
-        let ok = unsafe {
-            instance
-                .get_physical_device_image_format_properties2(pdev, &info, &mut img_props)
-                .is_ok()
-        };
-        if ok
-            && ext_props
-                .external_memory_properties
-                .external_memory_features
-                .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
-        {
-            out.push(entry.drm_format_modifier);
-        }
-    }
-    out
 }
 
 fn compile_video_wgsl() -> Result<Vec<u32>, String> {
@@ -1928,42 +1688,6 @@ fn find_memory_type(
     })
 }
 
-fn run_one_shot(
-    device: &ash::Device,
-    queue: vk::Queue,
-    cmd_buf: vk::CommandBuffer,
-    fence: vk::Fence,
-    record: impl FnOnce(&ash::Device, vk::CommandBuffer),
-) -> Result<(), String> {
-    // SAFETY: command buffer and fence are exclusively owned by the worker thread.
-    unsafe {
-        device
-            .reset_fences(&[fence])
-            .map_err(|error| format!("reset video fence: {error}"))?;
-        device
-            .reset_command_buffer(cmd_buf, vk::CommandBufferResetFlags::empty())
-            .map_err(|error| format!("reset video command buffer: {error}"))?;
-        let begin = vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        device
-            .begin_command_buffer(cmd_buf, &begin)
-            .map_err(|error| format!("begin video command buffer: {error}"))?;
-        record(device, cmd_buf);
-        device
-            .end_command_buffer(cmd_buf)
-            .map_err(|error| format!("end video command buffer: {error}"))?;
-        let bufs = [cmd_buf];
-        let submit = [vk::SubmitInfo::default().command_buffers(&bufs)];
-        device
-            .queue_submit(queue, &submit, fence)
-            .map_err(|error| format!("submit video command buffer: {error}"))?;
-        device
-            .wait_for_fences(&[fence], true, u64::MAX)
-            .map_err(|error| format!("wait video fence: {error}"))?;
-    }
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 unsafe fn cmd_image_barrier(
     device: &ash::Device,
@@ -2006,15 +1730,14 @@ unsafe fn cmd_image_barrier(
 }
 
 fn transition_image(
-    device: &ash::Device,
-    queue: vk::Queue,
+    vk: &SharedVkDevice,
     cmd_buf: vk::CommandBuffer,
     fence: vk::Fence,
     image: vk::Image,
     old_layout: vk::ImageLayout,
     new_layout: vk::ImageLayout,
 ) -> Result<(), String> {
-    run_one_shot(device, queue, cmd_buf, fence, |device, cmd| {
+    vk.run_one_shot(cmd_buf, fence, |device, cmd| {
         // SAFETY: transitions newly allocated image layout.
         unsafe {
             cmd_image_barrier(

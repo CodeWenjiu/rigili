@@ -759,42 +759,41 @@ struct CachedBuffer {
     params: ZwpLinuxBufferParamsV1,
 }
 
-fn build_wayland_buffers(
+fn build_wayland_buffer(
     dmabuf: &ZwpLinuxDmabufV1,
     qh: &QueueHandle<WaylandState>,
-    exported: &[ExportedDmabuf; SLOTS],
-    previous: &mut [Option<CachedBuffer>; SLOTS],
+    slot: usize,
+    entry: &ExportedDmabuf,
+    slot_buf: &mut Option<CachedBuffer>,
 ) {
-    for (slot, (entry, slot_buf)) in exported.iter().zip(previous.iter_mut()).enumerate() {
-        if let Some(old) = slot_buf.take() {
-            old.buffer.destroy();
-            old.params.destroy();
-        }
-        let params = dmabuf.create_params(qh, ());
-        for (index, plane) in entry.planes.iter().enumerate() {
-            params.add(
-                plane.fd.as_fd(),
-                index as u32,
-                plane.offset,
-                plane.stride,
-                (entry.modifier >> 32) as u32,
-                (entry.modifier & 0xffff_ffff) as u32,
-            );
-        }
-        let buffer = params.create_immed(
-            entry.width as i32,
-            entry.height as i32,
-            entry.fourcc,
-            zwp_linux_buffer_params_v1::Flags::empty(),
-            qh,
-            slot,
-        );
-        *slot_buf = Some(CachedBuffer {
-            generation: entry.generation,
-            buffer,
-            params,
-        });
+    if let Some(old) = slot_buf.take() {
+        old.buffer.destroy();
+        old.params.destroy();
     }
+    let params = dmabuf.create_params(qh, ());
+    for (index, plane) in entry.planes.iter().enumerate() {
+        params.add(
+            plane.fd.as_fd(),
+            index as u32,
+            plane.offset,
+            plane.stride,
+            (entry.modifier >> 32) as u32,
+            (entry.modifier & 0xffff_ffff) as u32,
+        );
+    }
+    let buffer = params.create_immed(
+        entry.width as i32,
+        entry.height as i32,
+        entry.fourcc,
+        zwp_linux_buffer_params_v1::Flags::empty(),
+        qh,
+        slot,
+    );
+    *slot_buf = Some(CachedBuffer {
+        generation: entry.generation,
+        buffer,
+        params,
+    });
 }
 
 fn destroy_wayland_buffers(buffers: &mut [Option<CachedBuffer>; SLOTS]) {
@@ -896,7 +895,6 @@ fn run_worker(
     let mut local_items: Vec<NativeItem> = Vec::new();
     let mut local_revision = u64::MAX;
     let mut instances: Vec<QuadInstance> = Vec::with_capacity(128);
-    let mut slot_cursor = 0usize;
     let mut next_frame_at = Instant::now();
     let mut last_commit_at = Instant::now();
     let mut full_damage_pending = true;
@@ -1029,24 +1027,14 @@ fn run_worker(
             continue;
         }
 
-        match gpu.ensure_surface(surface_size.0, surface_size.1) {
-            Ok(Some(exported)) => {
-                build_wayland_buffers(&dmabuf, &qh, &exported, &mut buffers);
-                wl_state.released = [true; SLOTS];
-                wl_state.frame_pending = false;
-                full_damage_pending = true;
-            }
-            Ok(None) => {}
-            Err(_) => {
-                mark_failed(&signal);
-                break;
-            }
+        if gpu.prepare_surface(surface_size.0, surface_size.1) {
+            destroy_wayland_buffers(&mut buffers);
+            wl_state.released = [true; SLOTS];
+            wl_state.frame_pending = false;
+            full_damage_pending = true;
         }
 
-        let Some(slot) = (0..SLOTS)
-            .map(|offset| (slot_cursor + offset) % SLOTS)
-            .find(|&candidate| wl_state.released[candidate])
-        else {
+        let Some(slot) = (0..SLOTS).find(|&candidate| wl_state.released[candidate]) else {
             let wait = if wl_state.frame_pending
                 && last_commit_at.elapsed() > frame_interval * OCCLUDED_AFTER_FRAMES
             {
@@ -1057,6 +1045,17 @@ fn run_worker(
             wait_interruptible(&signal, wait);
             continue;
         };
+
+        match gpu.ensure_slot(slot) {
+            Ok(Some(exported)) => {
+                build_wayland_buffer(&dmabuf, &qh, slot, &exported, &mut buffers[slot]);
+            }
+            Ok(None) => {}
+            Err(_) => {
+                mark_failed(&signal);
+                break;
+            }
+        }
 
         let next_style = StyleKey {
             scale_bits: scale.to_bits(),
@@ -1286,7 +1285,6 @@ fn run_worker(
                 }
             }
             last_commit_at = Instant::now();
-            slot_cursor = (slot + 1) % SLOTS;
         }
 
         let now_inst = Instant::now();

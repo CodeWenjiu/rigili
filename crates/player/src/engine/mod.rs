@@ -696,11 +696,8 @@ impl EngineState {
 
         if self.native_enabled && self.ensure_vk_renderer(native) {
             if let Some(slot) = native.acquire() {
-                let target_vp = if self.viewport.width > 0 && self.viewport.height > 0 {
-                    self.viewport
-                } else {
-                    VideoSize::new(vid_w, vid_h)
-                };
+                let target_vp =
+                    capped_video_output_size(self.viewport, VideoSize::new(vid_w, vid_h));
                 let rendered = if let Some(vk) = &mut self.vk_renderer {
                     if let Some(vaapi) = &pending.vaapi {
                         vk.render_vaapi(slot, target_vp, &pending.frame, vaapi)
@@ -779,6 +776,25 @@ impl EngineState {
             }
         });
     }
+}
+
+fn capped_video_output_size(viewport: VideoSize, video: VideoSize) -> VideoSize {
+    if viewport.width == 0 || viewport.height == 0 {
+        return video;
+    }
+    if video.width == 0 || video.height == 0 {
+        return viewport;
+    }
+    // Keep the viewport aspect ratio (so Wayland wp_viewport scales uniformly)
+    // without allocating DMA-BUF pixels beyond the source video resolution.
+    let scale = (viewport.width as f64 / video.width as f64)
+        .min(viewport.height as f64 / video.height as f64);
+    if scale <= 1.0 {
+        return viewport;
+    }
+    let w = ((viewport.width as f64 / scale).round() as u32).max(2) & !1;
+    let h = ((viewport.height as f64 / scale).round() as u32).max(2) & !1;
+    VideoSize::new(w, h)
 }
 
 fn readback_dimensions(video: VideoSize, viewport: VideoSize) -> (u32, u32) {
@@ -957,7 +973,27 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    use super::capped_video_output_size;
     use crate::{Player, VideoSize};
+
+    #[test]
+    fn caps_video_dmabuf_to_source_resolution_while_preserving_viewport_aspect() {
+        // 1080p video inside a 2200x1400 HiDPI viewport -> 1920x1222 (no upscale).
+        assert_eq!(
+            capped_video_output_size(VideoSize::new(2200, 1400), VideoSize::new(1920, 1080)),
+            VideoSize::new(1920, 1222)
+        );
+        // 720p video inside 2200x1400 -> 1280x814 (saves ~66% VRAM).
+        assert_eq!(
+            capped_video_output_size(VideoSize::new(2200, 1400), VideoSize::new(1280, 720)),
+            VideoSize::new(1280, 814)
+        );
+        // 4K video inside 2200x1400 -> stays at full 2200x1400 HiDPI viewport.
+        assert_eq!(
+            capped_video_output_size(VideoSize::new(2200, 1400), VideoSize::new(3840, 2160)),
+            VideoSize::new(2200, 1400)
+        );
+    }
 
     #[test]
     #[ignore = "requires RIGILI_TEST_VIDEO, VA-API, and a Vulkan GPU with DMA-BUF"]
@@ -977,8 +1013,8 @@ mod tests {
                 player.status().error
             );
             for frame in player.take_native_frames() {
-                assert_eq!(frame.width, 640);
-                assert_eq!(frame.height, 360);
+                assert!(frame.width > 0 && frame.width <= 640);
+                assert!(frame.height > 0 && frame.height <= 360);
                 assert!(!frame.dmabuf.planes.is_empty());
                 player.native_frame_released(frame.slot);
                 received += 1;
@@ -999,19 +1035,19 @@ mod tests {
         for frame in player.take_native_frames() {
             player.native_frame_released(frame.slot);
         }
-        player.set_viewport(VideoSize::new(800, 450));
+        player.set_viewport(VideoSize::new(240, 180));
         let redraw_deadline = Instant::now() + Duration::from_secs(2);
         let mut resized = false;
         while Instant::now() < redraw_deadline && !resized {
             for frame in player.take_native_frames() {
-                if frame.width == 800 && frame.height == 450 {
+                if frame.width == 240 && frame.height == 180 {
                     resized = true;
                 }
                 player.native_frame_released(frame.slot);
             }
             thread::sleep(Duration::from_millis(15));
         }
-        assert!(resized, "expected resized 800x450 frame while paused");
+        assert!(resized, "expected resized 240x180 frame while paused");
         assert!(!player.native_output_failed());
     }
 }

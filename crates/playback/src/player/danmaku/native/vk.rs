@@ -1,10 +1,11 @@
 use std::{
-    ffi::CStr,
     os::fd::{FromRawFd, OwnedFd},
     ptr,
+    sync::Arc,
 };
 
-use ash::{ext, khr, vk};
+use ash::vk;
+use rigili_player::vk_shared::{SharedVkDevice, shared_vk_device};
 
 pub(super) const SLOTS: usize = 3;
 pub(super) const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
@@ -121,14 +122,8 @@ impl VkSlot {
 }
 
 pub(super) struct DanmakuVk {
-    _entry: ash::Entry,
-    instance: ash::Instance,
-    device: ash::Device,
-    ext_memory_fd: khr::external_memory_fd::Device,
-    ext_drm_modifier: Option<ext::image_drm_format_modifier::Device>,
-    memory_properties: vk::PhysicalDeviceMemoryProperties,
+    vk: Arc<SharedVkDevice>,
     export_modifiers: Vec<u64>,
-    queue: vk::Queue,
     cmd_pool: vk::CommandPool,
     cmd_buf: vk::CommandBuffer,
     fence: vk::Fence,
@@ -147,6 +142,7 @@ pub(super) struct DanmakuVk {
     fallback_atlas: VkImageAlloc,
     slots: [VkSlot; SLOTS],
     surface_size: (u32, u32),
+    surface_generation: u64,
     last_committed_dirty_y: Option<(i32, i32)>,
     next_generation: u64,
 }
@@ -154,210 +150,103 @@ pub(super) struct DanmakuVk {
 impl DanmakuVk {
     pub(super) fn new(compositor_modifiers: &[u64]) -> Result<Self, String> {
         let spv = compile_wgsl_to_spv()?;
+        let vk = shared_vk_device()?;
+        let export_modifiers = vk.pick_export_modifiers(compositor_modifiers);
+        let device = &vk.device;
 
-        // SAFETY: dynamically loads system libvulkan.so.1.
-        let entry = unsafe { ash::Entry::load() }
-            .map_err(|error| format!("load Vulkan loader: {error}"))?;
+        let cmd_pool_info = vk::CommandPoolCreateInfo::default()
+            .queue_family_index(vk.queue_family_index)
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+        // SAFETY: valid device and pool info.
+        let cmd_pool = unsafe { device.create_command_pool(&cmd_pool_info, None) }
+            .map_err(|error| format!("create command pool: {error}"))?;
 
-        let app_info = vk::ApplicationInfo::default()
-            .application_name(c"rigili-danmaku")
-            .api_version(vk::API_VERSION_1_1);
-        let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
-        // SAFETY: create_info points to valid stack structs for the duration of the call.
-        let instance = unsafe { entry.create_instance(&create_info, None) }
-            .map_err(|error| format!("create Vulkan instance: {error}"))?;
+        let cmd_alloc = vk::CommandBufferAllocateInfo::default()
+            .command_pool(cmd_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: cmd_pool belongs to device.
+        let cmd_buf = unsafe { device.allocate_command_buffers(&cmd_alloc) }
+            .map_err(|error| format!("allocate command buffer: {error}"))?[0];
 
-        let selection = match select_physical_device(&instance, compositor_modifiers) {
-            Ok(selection) => selection,
-            Err(error) => {
-                // SAFETY: instance has no child objects yet.
-                unsafe { instance.destroy_instance(None) };
-                return Err(error);
-            }
-        };
+        // SAFETY: valid device and fence info.
+        let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
+            .map_err(|error| format!("create fence: {error}"))?;
 
-        let mut enabled_exts = vec![
-            khr::external_memory_fd::NAME.as_ptr(),
-            ext::external_memory_dma_buf::NAME.as_ptr(),
-        ];
-        if selection.has_drm_modifier {
-            enabled_exts.push(khr::image_format_list::NAME.as_ptr());
-            enabled_exts.push(ext::image_drm_format_modifier::NAME.as_ptr());
-        }
+        let render_pass = create_render_pass(device)?;
+        let descriptor_set_layout = create_descriptor_set_layout(device)?;
+        let (descriptor_pool, descriptor_set) =
+            create_descriptor_set(device, descriptor_set_layout)?;
+        let (pipeline_layout, pipeline) =
+            create_pipeline(device, render_pass, descriptor_set_layout, &spv)?;
 
-        let queue_priority = [1.0f32];
-        let queue_info = [vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(selection.queue_family)
-            .queue_priorities(&queue_priority)];
-        let device_info = vk::DeviceCreateInfo::default()
-            .queue_create_infos(&queue_info)
-            .enabled_extension_names(&enabled_exts);
+        let sampler_info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::NEAREST)
+            .min_filter(vk::Filter::NEAREST)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
+        // SAFETY: valid device and sampler info.
+        let sampler = unsafe { device.create_sampler(&sampler_info, None) }
+            .map_err(|error| format!("create atlas sampler: {error}"))?;
 
-        // SAFETY: physical device and extension names were verified in select_physical_device.
-        let device = match unsafe { instance.create_device(selection.pdev, &device_info, None) } {
-            Ok(device) => device,
-            Err(error) => {
-                // SAFETY: instance has no child objects yet.
-                unsafe { instance.destroy_instance(None) };
-                return Err(format!("create Vulkan device: {error}"));
-            }
-        };
+        let params_buf = create_host_buffer(
+            device,
+            &vk.memory_properties,
+            std::mem::size_of::<DrawParams>(),
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+        )?;
+        let vbo_capacity = 160usize;
+        let vbo = create_host_buffer(
+            device,
+            &vk.memory_properties,
+            vbo_capacity * std::mem::size_of::<QuadInstance>(),
+            vk::BufferUsageFlags::VERTEX_BUFFER,
+        )?;
 
-        let ext_memory_fd = khr::external_memory_fd::Device::new(&instance, &device);
-        let ext_drm_modifier = selection
-            .has_drm_modifier
-            .then(|| ext::image_drm_format_modifier::Device::new(&instance, &device));
+        let fallback_atlas = create_atlas_image(device, &vk.memory_properties, 1, 1)?;
+        transition_image_layout(
+            &vk,
+            cmd_buf,
+            fence,
+            fallback_atlas.image,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        )?;
 
-        // SAFETY: queue_family and index 0 were requested in device_info.
-        let queue = unsafe { device.get_device_queue(selection.queue_family, 0) };
-        // SAFETY: physical device belongs to instance.
-        let memory_properties =
-            unsafe { instance.get_physical_device_memory_properties(selection.pdev) };
+        update_descriptors(
+            device,
+            descriptor_set,
+            sampler,
+            fallback_atlas.view,
+            params_buf.buffer,
+        );
 
-        let init = (|| -> Result<_, String> {
-            let cmd_pool_info = vk::CommandPoolCreateInfo::default()
-                .queue_family_index(selection.queue_family)
-                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
-            // SAFETY: valid device and pool info.
-            let cmd_pool = unsafe { device.create_command_pool(&cmd_pool_info, None) }
-                .map_err(|error| format!("create command pool: {error}"))?;
-
-            let cmd_alloc = vk::CommandBufferAllocateInfo::default()
-                .command_pool(cmd_pool)
-                .level(vk::CommandBufferLevel::PRIMARY)
-                .command_buffer_count(1);
-            // SAFETY: cmd_pool belongs to device.
-            let cmd_buf = unsafe { device.allocate_command_buffers(&cmd_alloc) }
-                .map_err(|error| format!("allocate command buffer: {error}"))?[0];
-
-            // SAFETY: valid device and fence info.
-            let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
-                .map_err(|error| format!("create fence: {error}"))?;
-
-            let render_pass = create_render_pass(&device)?;
-            let descriptor_set_layout = create_descriptor_set_layout(&device)?;
-            let (descriptor_pool, descriptor_set) =
-                create_descriptor_set(&device, descriptor_set_layout)?;
-            let (pipeline_layout, pipeline) =
-                create_pipeline(&device, render_pass, descriptor_set_layout, &spv)?;
-
-            let sampler_info = vk::SamplerCreateInfo::default()
-                .mag_filter(vk::Filter::NEAREST)
-                .min_filter(vk::Filter::NEAREST)
-                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
-            // SAFETY: valid device and sampler info.
-            let sampler = unsafe { device.create_sampler(&sampler_info, None) }
-                .map_err(|error| format!("create atlas sampler: {error}"))?;
-
-            let params_buf = create_host_buffer(
-                &device,
-                &memory_properties,
-                std::mem::size_of::<DrawParams>(),
-                vk::BufferUsageFlags::UNIFORM_BUFFER,
-            )?;
-            let vbo_capacity = 160usize;
-            let vbo = create_host_buffer(
-                &device,
-                &memory_properties,
-                vbo_capacity * std::mem::size_of::<QuadInstance>(),
-                vk::BufferUsageFlags::VERTEX_BUFFER,
-            )?;
-
-            let fallback_atlas = create_atlas_image(&device, &memory_properties, 1, 1)?;
-            transition_image_layout(
-                &device,
-                queue,
-                cmd_buf,
-                fence,
-                fallback_atlas.image,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            )?;
-
-            update_descriptors(
-                &device,
-                descriptor_set,
-                sampler,
-                fallback_atlas.view,
-                params_buf.buffer,
-            );
-
-            Ok((
-                cmd_pool,
-                cmd_buf,
-                fence,
-                render_pass,
-                descriptor_set_layout,
-                descriptor_pool,
-                descriptor_set,
-                pipeline_layout,
-                pipeline,
-                sampler,
-                params_buf,
-                vbo,
-                vbo_capacity,
-                fallback_atlas,
-            ))
-        })();
-
-        match init {
-            Ok((
-                cmd_pool,
-                cmd_buf,
-                fence,
-                render_pass,
-                descriptor_set_layout,
-                descriptor_pool,
-                descriptor_set,
-                pipeline_layout,
-                pipeline,
-                sampler,
-                params_buf,
-                vbo,
-                vbo_capacity,
-                fallback_atlas,
-            )) => Ok(Self {
-                _entry: entry,
-                instance,
-                device,
-                ext_memory_fd,
-                ext_drm_modifier,
-                memory_properties,
-                export_modifiers: selection.export_modifiers,
-                queue,
-                cmd_pool,
-                cmd_buf,
-                fence,
-                render_pass,
-                descriptor_set_layout,
-                descriptor_pool,
-                descriptor_set,
-                pipeline_layout,
-                pipeline,
-                sampler,
-                params_buf,
-                vbo,
-                vbo_capacity,
-                staging: None,
-                atlas: None,
-                fallback_atlas,
-                slots: std::array::from_fn(|_| VkSlot::empty()),
-                surface_size: (0, 0),
-                last_committed_dirty_y: None,
-                next_generation: 1,
-            }),
-            Err(error) => {
-                // SAFETY: initialization failed; wait idle and destroy partial device/instance.
-                unsafe {
-                    let _ = device.device_wait_idle();
-                    device.destroy_device(None);
-                    instance.destroy_instance(None);
-                }
-                Err(error)
-            }
-        }
+        Ok(Self {
+            vk,
+            export_modifiers,
+            cmd_pool,
+            cmd_buf,
+            fence,
+            render_pass,
+            descriptor_set_layout,
+            descriptor_pool,
+            descriptor_set,
+            pipeline_layout,
+            pipeline,
+            sampler,
+            params_buf,
+            vbo,
+            vbo_capacity,
+            staging: None,
+            atlas: None,
+            fallback_atlas,
+            slots: std::array::from_fn(|_| VkSlot::empty()),
+            surface_size: (0, 0),
+            surface_generation: 0,
+            last_committed_dirty_y: None,
+            next_generation: 1,
+        })
     }
 
     pub(super) fn has_surface(&self) -> bool {
@@ -372,12 +261,12 @@ impl DanmakuVk {
             return Ok(());
         }
 
-        let new_atlas = create_atlas_image(&self.device, &self.memory_properties, width, height)?;
+        let new_atlas =
+            create_atlas_image(&self.vk.device, &self.vk.memory_properties, width, height)?;
         if let Some(old) = self.atlas.take() {
             if old.width == width && old.height > 0 && height > old.height {
                 copy_atlas_contents(
-                    &self.device,
-                    self.queue,
+                    &self.vk,
                     self.cmd_buf,
                     self.fence,
                     old.image,
@@ -387,8 +276,7 @@ impl DanmakuVk {
                 )?;
             } else {
                 transition_image_layout(
-                    &self.device,
-                    self.queue,
+                    &self.vk,
                     self.cmd_buf,
                     self.fence,
                     new_atlas.image,
@@ -397,17 +285,16 @@ impl DanmakuVk {
                 )?;
             }
             update_descriptors(
-                &self.device,
+                &self.vk.device,
                 self.descriptor_set,
                 self.sampler,
                 new_atlas.view,
                 self.params_buf.buffer,
             );
-            destroy_image_alloc(&self.device, old);
+            destroy_image_alloc(&self.vk.device, old);
         } else {
             transition_image_layout(
-                &self.device,
-                self.queue,
+                &self.vk,
                 self.cmd_buf,
                 self.fence,
                 new_atlas.image,
@@ -415,7 +302,7 @@ impl DanmakuVk {
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             )?;
             update_descriptors(
-                &self.device,
+                &self.vk.device,
                 self.descriptor_set,
                 self.sampler,
                 new_atlas.view,
@@ -448,12 +335,12 @@ impl DanmakuVk {
             .is_none_or(|buf| buf.size < needed);
         if needs_alloc {
             if let Some(old) = self.staging.take() {
-                destroy_buffer_alloc(&self.device, old);
+                destroy_buffer_alloc(&self.vk.device, old);
             }
             let alloc_size = needed.next_power_of_two().max(64 * 1024);
             let Ok(buf) = create_host_buffer(
-                &self.device,
-                &self.memory_properties,
+                &self.vk.device,
+                &self.vk.memory_properties,
                 alloc_size,
                 vk::BufferUsageFlags::TRANSFER_SRC,
             ) else {
@@ -469,9 +356,8 @@ impl DanmakuVk {
             ptr::copy_nonoverlapping(pixels.as_ptr(), staging.mapped, pixels.len());
         }
 
-        let _ = run_one_shot(
-            &self.device,
-            self.queue,
+        let staging_buf = staging.buffer;
+        let _ = self.vk.run_one_shot(
             self.cmd_buf,
             self.fence,
             |device, cmd| {
@@ -510,7 +396,7 @@ impl DanmakuVk {
                         })];
                     device.cmd_copy_buffer_to_image(
                         cmd,
-                        staging.buffer,
+                        staging_buf,
                         atlas_image,
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                         &region,
@@ -531,74 +417,57 @@ impl DanmakuVk {
         );
     }
 
-    pub(super) fn ensure_surface(
-        &mut self,
-        width: u32,
-        height: u32,
-    ) -> Result<Option<[ExportedDmabuf; SLOTS]>, String> {
-        if width == 0 || height == 0 {
-            return Ok(None);
+    pub(super) fn prepare_surface(&mut self, width: u32, height: u32) -> bool {
+        if width == 0 || height == 0 || self.surface_size == (width, height) {
+            return false;
         }
-        if self.surface_size == (width, height) {
-            return Ok(None);
-        }
-
-        // SAFETY: wait for any in-flight command buffer before destroying slot images.
-        unsafe {
-            let _ = self.device.device_wait_idle();
-        }
+        self.vk.wait_queue_idle();
         self.destroy_slots();
-
-        let generation = self.next_generation;
+        self.surface_generation = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1);
-
-        let mut exported = Vec::with_capacity(SLOTS);
-        for idx in 0..SLOTS {
-            let (img_alloc, dmabuf) = self.create_exportable_slot(width, height, generation)?;
-            let clear_result = clear_new_slot(
-                &self.device,
-                self.queue,
-                self.cmd_buf,
-                self.fence,
-                img_alloc.image,
-            );
-            if let Err(error) = clear_result {
-                destroy_image_alloc(&self.device, img_alloc);
-                self.destroy_slots();
-                return Err(error);
-            }
-
-            let attachments = [img_alloc.view];
-            let fb_info = vk::FramebufferCreateInfo::default()
-                .render_pass(self.render_pass)
-                .attachments(&attachments)
-                .width(width)
-                .height(height)
-                .layers(1);
-            // SAFETY: render_pass and img_alloc.view belong to device and match dimensions.
-            let fb = match unsafe { self.device.create_framebuffer(&fb_info, None) } {
-                Ok(fb) => fb,
-                Err(error) => {
-                    destroy_image_alloc(&self.device, img_alloc);
-                    self.destroy_slots();
-                    return Err(format!("create danmaku framebuffer: {error}"));
-                }
-            };
-
-            let slot = &mut self.slots[idx];
-            slot.image = Some(img_alloc);
-            slot.framebuffer = Some(fb);
-            slot.generation = generation;
-            slot.dirty_y = None;
-            exported.push(dmabuf);
-        }
-
         self.surface_size = (width, height);
         self.last_committed_dirty_y = None;
-        let exported: [ExportedDmabuf; SLOTS] = exported
-            .try_into()
-            .map_err(|_| "dmabuf slot count mismatch".to_owned())?;
-        Ok(Some(exported))
+        true
+    }
+
+    pub(super) fn ensure_slot(&mut self, slot_index: usize) -> Result<Option<ExportedDmabuf>, String> {
+        let (width, height) = self.surface_size;
+        if width == 0 || height == 0 || slot_index >= SLOTS {
+            return Ok(None);
+        }
+        if self.slots[slot_index].image.is_some() {
+            return Ok(None);
+        }
+
+        let (img_alloc, dmabuf) =
+            self.create_exportable_slot(width, height, self.surface_generation)?;
+        if let Err(error) = clear_new_slot(&self.vk, self.cmd_buf, self.fence, img_alloc.image) {
+            destroy_image_alloc(&self.vk.device, img_alloc);
+            return Err(error);
+        }
+
+        let attachments = [img_alloc.view];
+        let fb_info = vk::FramebufferCreateInfo::default()
+            .render_pass(self.render_pass)
+            .attachments(&attachments)
+            .width(width)
+            .height(height)
+            .layers(1);
+        // SAFETY: render_pass and img_alloc.view belong to device and match dimensions.
+        let fb = match unsafe { self.vk.device.create_framebuffer(&fb_info, None) } {
+            Ok(fb) => fb,
+            Err(error) => {
+                destroy_image_alloc(&self.vk.device, img_alloc);
+                return Err(format!("create danmaku framebuffer: {error}"));
+            }
+        };
+
+        let slot = &mut self.slots[slot_index];
+        slot.image = Some(img_alloc);
+        slot.framebuffer = Some(fb);
+        slot.generation = self.surface_generation;
+        slot.dirty_y = None;
+        Ok(Some(dmabuf))
     }
 
     pub(super) fn draw_slot(
@@ -637,13 +506,13 @@ impl DanmakuVk {
             if instances.len() > self.vbo_capacity {
                 let new_cap = instances.len().next_power_of_two();
                 if let Ok(new_vbo) = create_host_buffer(
-                    &self.device,
-                    &self.memory_properties,
+                    &self.vk.device,
+                    &self.vk.memory_properties,
                     new_cap * std::mem::size_of::<QuadInstance>(),
                     vk::BufferUsageFlags::VERTEX_BUFFER,
                 ) {
                     let old = std::mem::replace(&mut self.vbo, new_vbo);
-                    destroy_buffer_alloc(&self.device, old);
+                    destroy_buffer_alloc(&self.vk.device, old);
                     self.vbo_capacity = new_cap;
                 }
             }
@@ -678,9 +547,7 @@ impl DanmakuVk {
         let descriptor_set = self.descriptor_set;
         let vbo = self.vbo.buffer;
 
-        let _ = run_one_shot(
-            &self.device,
-            self.queue,
+        let _ = self.vk.run_one_shot(
             self.cmd_buf,
             self.fence,
             |device, cmd| {
@@ -781,23 +648,20 @@ impl DanmakuVk {
     }
 
     pub(super) fn release_textures(&mut self) {
-        // SAFETY: wait for GPU idle before destroying slot/atlas/staging resources.
-        unsafe {
-            let _ = self.device.device_wait_idle();
-        }
+        self.vk.wait_queue_idle();
         self.destroy_slots();
         update_descriptors(
-            &self.device,
+            &self.vk.device,
             self.descriptor_set,
             self.sampler,
             self.fallback_atlas.view,
             self.params_buf.buffer,
         );
         if let Some(atlas) = self.atlas.take() {
-            destroy_image_alloc(&self.device, atlas);
+            destroy_image_alloc(&self.vk.device, atlas);
         }
         if let Some(staging) = self.staging.take() {
-            destroy_buffer_alloc(&self.device, staging);
+            destroy_buffer_alloc(&self.vk.device, staging);
         }
         self.surface_size = (0, 0);
         self.last_committed_dirty_y = None;
@@ -806,11 +670,11 @@ impl DanmakuVk {
     fn destroy_slots(&mut self) {
         for slot in &mut self.slots {
             if let Some(fb) = slot.framebuffer.take() {
-                // SAFETY: caller ensured device is idle before destroying framebuffers.
-                unsafe { self.device.destroy_framebuffer(fb, None) };
+                // SAFETY: caller ensured queue is idle before destroying framebuffers.
+                unsafe { self.vk.device.destroy_framebuffer(fb, None) };
             }
             if let Some(img) = slot.image.take() {
-                destroy_image_alloc(&self.device, img);
+                destroy_image_alloc(&self.vk.device, img);
             }
             slot.dirty_y = None;
         }
@@ -828,7 +692,7 @@ impl DanmakuVk {
             .drm_format_modifiers(&self.export_modifiers);
 
         let use_drm_modifier =
-            self.ext_drm_modifier.is_some() && !self.export_modifiers.is_empty();
+            self.vk.ext_drm_modifier.is_some() && !self.export_modifiers.is_empty();
         let mut img_info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(SLOT_FORMAT)
@@ -854,26 +718,26 @@ impl DanmakuVk {
         }
 
         // SAFETY: img_info and pNext chain stay alive for create_image.
-        let image = unsafe { self.device.create_image(&img_info, None) }
+        let image = unsafe { self.vk.device.create_image(&img_info, None) }
             .map_err(|error| format!("create exportable Vulkan image: {error}"))?;
 
         // SAFETY: image belongs to device.
-        let mem_req = unsafe { self.device.get_image_memory_requirements(image) };
+        let mem_req = unsafe { self.vk.device.get_image_memory_requirements(image) };
         let memory_type_index = find_memory_type(
-            &self.memory_properties,
+            &self.vk.memory_properties,
             mem_req.memory_type_bits,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )
         .or_else(|| {
             find_memory_type(
-                &self.memory_properties,
+                &self.vk.memory_properties,
                 mem_req.memory_type_bits,
                 vk::MemoryPropertyFlags::empty(),
             )
         })
         .ok_or_else(|| {
             // SAFETY: destroy image on error path.
-            unsafe { self.device.destroy_image(image, None) };
+            unsafe { self.vk.device.destroy_image(image, None) };
             "no suitable Vulkan memory type for danmaku slot".to_owned()
         })?;
 
@@ -887,21 +751,21 @@ impl DanmakuVk {
             .push_next(&mut dedicated_alloc);
 
         // SAFETY: alloc_info and pNext chain stay alive for allocate_memory.
-        let memory = match unsafe { self.device.allocate_memory(&alloc_info, None) } {
+        let memory = match unsafe { self.vk.device.allocate_memory(&alloc_info, None) } {
             Ok(memory) => memory,
             Err(error) => {
                 // SAFETY: destroy image on error path.
-                unsafe { self.device.destroy_image(image, None) };
+                unsafe { self.vk.device.destroy_image(image, None) };
                 return Err(format!("allocate exportable Vulkan memory: {error}"));
             }
         };
 
         // SAFETY: memory matches mem_req and is dedicated to image.
-        if let Err(error) = unsafe { self.device.bind_image_memory(image, memory, 0) } {
+        if let Err(error) = unsafe { self.vk.device.bind_image_memory(image, memory, 0) } {
             // SAFETY: clean up image and memory on error path.
             unsafe {
-                self.device.destroy_image(image, None);
-                self.device.free_memory(memory, None);
+                self.vk.device.destroy_image(image, None);
+                self.vk.device.free_memory(memory, None);
             }
             return Err(format!("bind exportable Vulkan image memory: {error}"));
         }
@@ -918,19 +782,19 @@ impl DanmakuVk {
                 layer_count: 1,
             });
         // SAFETY: image is bound to memory.
-        let view = match unsafe { self.device.create_image_view(&view_info, None) } {
+        let view = match unsafe { self.vk.device.create_image_view(&view_info, None) } {
             Ok(view) => view,
             Err(error) => {
                 // SAFETY: clean up image and memory on error path.
                 unsafe {
-                    self.device.destroy_image(image, None);
-                    self.device.free_memory(memory, None);
+                    self.vk.device.destroy_image(image, None);
+                    self.vk.device.free_memory(memory, None);
                 }
                 return Err(format!("create slot image view: {error}"));
             }
         };
 
-        let modifier = if let Some(ext_drm) = &self.ext_drm_modifier
+        let modifier = if let Some(ext_drm) = &self.vk.ext_drm_modifier
             && use_drm_modifier
         {
             let mut props = vk::ImageDrmFormatModifierPropertiesEXT::default();
@@ -939,7 +803,7 @@ impl DanmakuVk {
                 unsafe { ext_drm.get_image_drm_format_modifier_properties(image, &mut props) }
             {
                 destroy_image_alloc(
-                    &self.device,
+                    &self.vk.device,
                     VkImageAlloc {
                         image,
                         memory,
@@ -965,17 +829,17 @@ impl DanmakuVk {
             array_layer: 0,
         };
         // SAFETY: image is linear or DRM-modifier tiled with 1 memory plane.
-        let layout = unsafe { self.device.get_image_subresource_layout(image, subresource) };
+        let layout = unsafe { self.vk.device.get_image_subresource_layout(image, subresource) };
 
         let fd_info = vk::MemoryGetFdInfoKHR::default()
             .memory(memory)
             .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
         // SAFETY: memory was allocated with DMA_BUF_EXT export flag.
-        let raw_fd = match unsafe { self.ext_memory_fd.get_memory_fd(&fd_info) } {
+        let raw_fd = match unsafe { self.vk.ext_memory_fd.get_memory_fd(&fd_info) } {
             Ok(fd) if fd >= 0 => fd,
             Ok(_) => {
                 destroy_image_alloc(
-                    &self.device,
+                    &self.vk.device,
                     VkImageAlloc {
                         image,
                         memory,
@@ -988,7 +852,7 @@ impl DanmakuVk {
             }
             Err(error) => {
                 destroy_image_alloc(
-                    &self.device,
+                    &self.vk.device,
                     VkImageAlloc {
                         image,
                         memory,
@@ -1031,16 +895,14 @@ impl DanmakuVk {
 
 impl Drop for DanmakuVk {
     fn drop(&mut self) {
-        // SAFETY: wait idle, then destroy every Vulkan resource in reverse dependency order.
-        unsafe {
-            let _ = self.device.device_wait_idle();
-        }
+        self.vk.wait_queue_idle();
         self.destroy_slots();
+        let device = &self.vk.device;
         if let Some(atlas) = self.atlas.take() {
-            destroy_image_alloc(&self.device, atlas);
+            destroy_image_alloc(device, atlas);
         }
         destroy_image_alloc(
-            &self.device,
+            device,
             VkImageAlloc {
                 image: self.fallback_atlas.image,
                 memory: self.fallback_atlas.memory,
@@ -1050,10 +912,10 @@ impl Drop for DanmakuVk {
             },
         );
         if let Some(staging) = self.staging.take() {
-            destroy_buffer_alloc(&self.device, staging);
+            destroy_buffer_alloc(device, staging);
         }
         destroy_buffer_alloc(
-            &self.device,
+            device,
             VkBufferAlloc {
                 buffer: self.vbo.buffer,
                 memory: self.vbo.memory,
@@ -1062,7 +924,7 @@ impl Drop for DanmakuVk {
             },
         );
         destroy_buffer_alloc(
-            &self.device,
+            device,
             VkBufferAlloc {
                 buffer: self.params_buf.buffer,
                 memory: self.params_buf.memory,
@@ -1070,210 +932,19 @@ impl Drop for DanmakuVk {
                 size: self.params_buf.size,
             },
         );
-        // SAFETY: all dependent resources have already been destroyed.
+        // SAFETY: all dependent resources have already been destroyed; shared
+        // VkDevice/VkInstance live in `self.vk` and drop after this body.
         unsafe {
-            self.device.destroy_sampler(self.sampler, None);
-            self.device.destroy_pipeline(self.pipeline, None);
-            self.device
-                .destroy_pipeline_layout(self.pipeline_layout, None);
-            self.device
-                .destroy_descriptor_pool(self.descriptor_pool, None);
-            self.device
-                .destroy_descriptor_set_layout(self.descriptor_set_layout, None);
-            self.device.destroy_render_pass(self.render_pass, None);
-            self.device.destroy_fence(self.fence, None);
-            self.device.destroy_command_pool(self.cmd_pool, None);
-            self.device.destroy_device(None);
-            self.instance.destroy_instance(None);
+            device.destroy_sampler(self.sampler, None);
+            device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline_layout(self.pipeline_layout, None);
+            device.destroy_descriptor_pool(self.descriptor_pool, None);
+            device.destroy_descriptor_set_layout(self.descriptor_set_layout, None);
+            device.destroy_render_pass(self.render_pass, None);
+            device.destroy_fence(self.fence, None);
+            device.destroy_command_pool(self.cmd_pool, None);
         }
     }
-}
-
-struct DeviceSelection {
-    pdev: vk::PhysicalDevice,
-    queue_family: u32,
-    has_drm_modifier: bool,
-    export_modifiers: Vec<u64>,
-}
-
-fn select_physical_device(
-    instance: &ash::Instance,
-    compositor_modifiers: &[u64],
-) -> Result<DeviceSelection, String> {
-    // SAFETY: instance is valid.
-    let devices = unsafe { instance.enumerate_physical_devices() }
-        .map_err(|error| format!("enumerate Vulkan devices: {error}"))?;
-    let mut best: Option<(u8, DeviceSelection)> = None;
-
-    for pdev in devices {
-        // SAFETY: pdev belongs to instance.
-        let props = unsafe { instance.get_physical_device_properties(pdev) };
-        if props.api_version < vk::API_VERSION_1_1 {
-            continue;
-        }
-        // SAFETY: pdev belongs to instance.
-        let queues = unsafe { instance.get_physical_device_queue_family_properties(pdev) };
-        let Some(queue_family) = queues
-            .iter()
-            .position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
-            .map(|idx| idx as u32)
-        else {
-            continue;
-        };
-
-        // SAFETY: pdev belongs to instance.
-        let Ok(exts) = (unsafe { instance.enumerate_device_extension_properties(pdev) }) else {
-            continue;
-        };
-        let has_ext = |target: &CStr| {
-            exts.iter().any(|ext| {
-                // SAFETY: Vulkan guarantees null-terminated UTF-8 extension names.
-                unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) == target }
-            })
-        };
-        if !has_ext(khr::external_memory_fd::NAME) || !has_ext(ext::external_memory_dma_buf::NAME) {
-            continue;
-        }
-        let has_drm_modifier = has_ext(ext::image_drm_format_modifier::NAME)
-            && has_ext(khr::image_format_list::NAME);
-
-        let export_modifiers = if has_drm_modifier {
-            query_exportable_modifiers(instance, pdev, compositor_modifiers)
-        } else if linear_slot_exportable(instance, pdev) {
-            Vec::new()
-        } else {
-            continue;
-        };
-        if has_drm_modifier && export_modifiers.is_empty() && !linear_slot_exportable(instance, pdev)
-        {
-            continue;
-        }
-
-        let priority = match props.device_type {
-            vk::PhysicalDeviceType::INTEGRATED_GPU => 3,
-            vk::PhysicalDeviceType::DISCRETE_GPU => 2,
-            vk::PhysicalDeviceType::VIRTUAL_GPU => 1,
-            _ => 0,
-        };
-        let candidate = DeviceSelection {
-            pdev,
-            queue_family,
-            has_drm_modifier: has_drm_modifier && !export_modifiers.is_empty(),
-            export_modifiers,
-        };
-        if best.as_ref().is_none_or(|(score, _)| priority > *score) {
-            best = Some((priority, candidate));
-        }
-    }
-
-    best.map(|(_, selection)| selection)
-        .ok_or_else(|| "no Vulkan device supporting DMA-BUF export".to_owned())
-}
-
-fn query_exportable_modifiers(
-    instance: &ash::Instance,
-    pdev: vk::PhysicalDevice,
-    compositor_modifiers: &[u64],
-) -> Vec<u64> {
-    let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
-    let mut format_props = vk::FormatProperties2::default().push_next(&mut list);
-    // SAFETY: querying count with null pointer is defined by VK_EXT_image_drm_format_modifier.
-    unsafe {
-        instance.get_physical_device_format_properties2(pdev, SLOT_FORMAT, &mut format_props);
-    }
-    let count = list.drm_format_modifier_count as usize;
-    if count == 0 {
-        return Vec::new();
-    }
-
-    let mut props = vec![vk::DrmFormatModifierPropertiesEXT::default(); count];
-    let mut list = vk::DrmFormatModifierPropertiesListEXT::default()
-        .drm_format_modifier_properties(&mut props);
-    let mut format_props = vk::FormatProperties2::default().push_next(&mut list);
-    // SAFETY: props has capacity for count entries.
-    unsafe {
-        instance.get_physical_device_format_properties2(pdev, SLOT_FORMAT, &mut format_props);
-    }
-
-    let required =
-        vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::TRANSFER_DST;
-    let mut valid = Vec::new();
-    for entry in &props {
-        if entry.drm_format_modifier_plane_count != 1
-            || !entry.drm_format_modifier_tiling_features.contains(required)
-        {
-            continue;
-        }
-        if !compositor_modifiers.is_empty()
-            && !compositor_modifiers.contains(&entry.drm_format_modifier)
-        {
-            continue;
-        }
-        if modifier_slot_exportable(instance, pdev, entry.drm_format_modifier) {
-            valid.push(entry.drm_format_modifier);
-        }
-    }
-
-    if valid.is_empty() && modifier_slot_exportable(instance, pdev, DRM_FORMAT_MOD_LINEAR) {
-        valid.push(DRM_FORMAT_MOD_LINEAR);
-    }
-    valid
-}
-
-fn modifier_slot_exportable(
-    instance: &ash::Instance,
-    pdev: vk::PhysicalDevice,
-    modifier: u64,
-) -> bool {
-    let mut drm_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
-        .drm_format_modifier(modifier)
-        .sharing_mode(vk::SharingMode::EXCLUSIVE);
-    let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo::default()
-        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-    let info = vk::PhysicalDeviceImageFormatInfo2::default()
-        .format(SLOT_FORMAT)
-        .ty(vk::ImageType::TYPE_2D)
-        .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-        .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST)
-        .push_next(&mut drm_info)
-        .push_next(&mut ext_info);
-    let mut ext_props = vk::ExternalImageFormatProperties::default();
-    let mut props = vk::ImageFormatProperties2::default().push_next(&mut ext_props);
-    // SAFETY: all chained structs stay alive across the query.
-    let supported = unsafe {
-        instance
-            .get_physical_device_image_format_properties2(pdev, &info, &mut props)
-            .is_ok()
-    };
-    supported
-        && ext_props
-            .external_memory_properties
-            .external_memory_features
-            .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
-}
-
-fn linear_slot_exportable(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> bool {
-    let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo::default()
-        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-    let info = vk::PhysicalDeviceImageFormatInfo2::default()
-        .format(SLOT_FORMAT)
-        .ty(vk::ImageType::TYPE_2D)
-        .tiling(vk::ImageTiling::LINEAR)
-        .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST)
-        .push_next(&mut ext_info);
-    let mut ext_props = vk::ExternalImageFormatProperties::default();
-    let mut props = vk::ImageFormatProperties2::default().push_next(&mut ext_props);
-    // SAFETY: all chained structs stay alive across the query.
-    let supported = unsafe {
-        instance
-            .get_physical_device_image_format_properties2(pdev, &info, &mut props)
-            .is_ok()
-    };
-    supported
-        && ext_props
-            .external_memory_properties
-            .external_memory_features
-            .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
 }
 
 fn compile_wgsl_to_spv() -> Result<Vec<u32>, String> {
@@ -1741,42 +1412,6 @@ fn find_memory_type(
     })
 }
 
-fn run_one_shot(
-    device: &ash::Device,
-    queue: vk::Queue,
-    cmd_buf: vk::CommandBuffer,
-    fence: vk::Fence,
-    record: impl FnOnce(&ash::Device, vk::CommandBuffer),
-) -> Result<(), String> {
-    // SAFETY: fence and cmd_buf are exclusively owned by the danmaku worker thread.
-    unsafe {
-        device
-            .reset_fences(&[fence])
-            .map_err(|error| format!("reset Vulkan fence: {error}"))?;
-        device
-            .reset_command_buffer(cmd_buf, vk::CommandBufferResetFlags::empty())
-            .map_err(|error| format!("reset command buffer: {error}"))?;
-        let begin = vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        device
-            .begin_command_buffer(cmd_buf, &begin)
-            .map_err(|error| format!("begin command buffer: {error}"))?;
-        record(device, cmd_buf);
-        device
-            .end_command_buffer(cmd_buf)
-            .map_err(|error| format!("end command buffer: {error}"))?;
-        let bufs = [cmd_buf];
-        let submit = [vk::SubmitInfo::default().command_buffers(&bufs)];
-        device
-            .queue_submit(queue, &submit, fence)
-            .map_err(|error| format!("submit command buffer: {error}"))?;
-        device
-            .wait_for_fences(&[fence], true, u64::MAX)
-            .map_err(|error| format!("wait for Vulkan fence: {error}"))?;
-    }
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 unsafe fn cmd_image_barrier(
     device: &ash::Device,
@@ -1819,15 +1454,14 @@ unsafe fn cmd_image_barrier(
 }
 
 fn transition_image_layout(
-    device: &ash::Device,
-    queue: vk::Queue,
+    vk: &SharedVkDevice,
     cmd_buf: vk::CommandBuffer,
     fence: vk::Fence,
     image: vk::Image,
     old_layout: vk::ImageLayout,
     new_layout: vk::ImageLayout,
 ) -> Result<(), String> {
-    run_one_shot(device, queue, cmd_buf, fence, |device, cmd| {
+    vk.run_one_shot(cmd_buf, fence, |device, cmd| {
         // SAFETY: transitions newly created image into shader-readable layout.
         unsafe {
             cmd_image_barrier(
@@ -1847,8 +1481,7 @@ fn transition_image_layout(
 
 #[allow(clippy::too_many_arguments)]
 fn copy_atlas_contents(
-    device: &ash::Device,
-    queue: vk::Queue,
+    vk: &SharedVkDevice,
     cmd_buf: vk::CommandBuffer,
     fence: vk::Fence,
     src: vk::Image,
@@ -1856,7 +1489,7 @@ fn copy_atlas_contents(
     width: u32,
     height: u32,
 ) -> Result<(), String> {
-    run_one_shot(device, queue, cmd_buf, fence, |device, cmd| {
+    vk.run_one_shot(cmd_buf, fence, |device, cmd| {
         // SAFETY: src is in SHADER_READ_ONLY_OPTIMAL, dst is in UNDEFINED, dimensions match.
         unsafe {
             cmd_image_barrier(
@@ -1926,13 +1559,12 @@ fn copy_atlas_contents(
 }
 
 fn clear_new_slot(
-    device: &ash::Device,
-    queue: vk::Queue,
+    vk: &SharedVkDevice,
     cmd_buf: vk::CommandBuffer,
     fence: vk::Fence,
     image: vk::Image,
 ) -> Result<(), String> {
-    run_one_shot(device, queue, cmd_buf, fence, |device, cmd| {
+    vk.run_one_shot(cmd_buf, fence, |device, cmd| {
         // SAFETY: newly allocated slot image is cleared to transparent black in GENERAL layout.
         unsafe {
             cmd_image_barrier(
@@ -1996,16 +1628,14 @@ mod tests {
         vk.ensure_atlas(256, 128).expect("ensure atlas");
         let strip = vec![255u8; 16 * 8 * 4];
         vk.upload_strip(0, 0, 16, 8, &strip);
-        let exported = vk
-            .ensure_surface(320, 180)
-            .expect("ensure surface")
-            .expect("exported slots");
-        assert_eq!(exported.len(), super::SLOTS);
-        for slot in &exported {
-            assert_eq!((slot.width, slot.height), (320, 180));
-            assert_eq!(slot.planes.len(), 1);
-            assert!(slot.planes[0].stride >= 320 * 4);
-        }
+        assert!(vk.prepare_surface(320, 180));
+        let slot = vk
+            .ensure_slot(0)
+            .expect("ensure slot 0")
+            .expect("exported slot 0");
+        assert_eq!((slot.width, slot.height), (320, 180));
+        assert_eq!(slot.planes.len(), 1);
+        assert!(slot.planes[0].stride >= 320 * 4);
         let quad = QuadInstance {
             rect: [10.0, 20.0, 16.0, 8.0],
             uv: [0.0, 0.0, 16.0 / 256.0, 8.0 / 128.0],
