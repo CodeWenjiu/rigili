@@ -50,6 +50,7 @@ pub(super) struct ActiveDanmaku {
     pub(super) position: (f32, f32),
     pub(super) width: f32,
     pub(super) start: f64,
+    pub(super) scroll_seconds: f64,
     pub(super) expires: f64,
     pub(super) scroll: bool,
     pub(super) lane: usize,
@@ -215,7 +216,6 @@ impl DanmakuState {
     }
 
     pub(super) fn unpin(&mut self, time: f64) -> bool {
-        let speed = self.settings.scroll_seconds;
         let width = self.area.map_or(0., |(width, _)| width);
         let Some(item) = self.active.iter_mut().find(|item| item.frozen.is_some()) else {
             return false;
@@ -231,9 +231,11 @@ impl DanmakuState {
         );
         item.start += shift;
         item.expires += shift;
-        let free_at = lane_free_at(item, speed, width);
-        if let Some(slot) = self.lanes.get_mut(item.lane) {
-            *slot = free_at;
+        let free_at = lane_free_at(item, width);
+        for slot in &mut self.lanes {
+            if slot.is_infinite() {
+                *slot = free_at;
+            }
         }
         self.dirty = true;
         self.bump_revision();
@@ -244,25 +246,25 @@ impl DanmakuState {
         if self.settings == settings {
             return;
         }
-        let enabled_only = DanmakuSettings {
-            enabled: self.settings.enabled,
-            ..settings
-        } == self.settings;
+        let previous = self.settings;
         self.settings = settings;
-        if enabled_only {
-            self.last_time = Some(time);
-            if settings.enabled {
-                self.cursor = self.items.partition_point(|item| item.time < time);
-            }
-            self.dirty = true;
-            self.bump_revision();
-            return;
+
+        let re_enabled = !previous.enabled && settings.enabled;
+        if self.last_time.is_none() || re_enabled {
+            self.cursor = self.items.partition_point(|item| item.time < time);
         }
-        self.active.clear();
-        self.apply_metrics();
-        self.reset_at(time);
+        self.last_time = Some(time);
+
+        let font_changed = (previous.font_scale - settings.font_scale).abs() > 1e-4;
+        let area_changed = (previous.area_ratio - settings.area_ratio).abs() > 1e-4;
+        if font_changed || area_changed {
+            self.rebuild_lanes(!font_changed);
+        }
+
         self.dirty = true;
-        self.bump_revision();
+        if previous.enabled != settings.enabled {
+            self.bump_revision();
+        }
     }
 
     fn apply_metrics(&mut self) {
@@ -272,6 +274,40 @@ impl DanmakuState {
         self.lane_height = (FONT_SIZE_FACTOR * self.settings.font_scale * 25. * 1.5).max(1.);
         let lanes = (height * self.settings.area_ratio / self.lane_height).floor() as usize;
         self.lanes = vec![0.; lanes.max(1)];
+    }
+
+    fn rebuild_lanes(&mut self, preserve_existing: bool) {
+        let Some((width, height)) = self.area else {
+            return;
+        };
+        let lane_height = (FONT_SIZE_FACTOR * self.settings.font_scale * 25. * 1.5).max(1.);
+        self.lane_height = lane_height;
+        let count = ((height * self.settings.area_ratio / lane_height).floor() as usize).max(1);
+        if preserve_existing {
+            self.lanes.resize(count, 0.);
+            return;
+        }
+        self.lanes = vec![0.; count];
+        for item in &self.active {
+            let item_top = item.position.1;
+            let item_bottom = item_top + item.font_size * 1.2;
+            let free_at = if item.frozen.is_some() {
+                f64::INFINITY
+            } else {
+                lane_free_at(item, width)
+            };
+            for (lane, slot) in self.lanes.iter_mut().enumerate() {
+                let top = if item.bottom {
+                    height - (lane as f32 + 1.) * lane_height
+                } else {
+                    lane as f32 * lane_height
+                };
+                let bottom = top + lane_height;
+                if item_top < bottom && item_bottom > top {
+                    *slot = slot.max(free_at);
+                }
+            }
+        }
     }
 
     fn lane_y(&self, lane: usize, bottom: bool) -> f32 {
@@ -290,7 +326,6 @@ impl DanmakuState {
     fn layout_active(&mut self, active: &mut Vec<ActiveDanmaku>, time: f64, width: f32) {
         let count = self.lanes.len();
         active.retain(|item| item.lane < count);
-        let speed = self.settings.scroll_seconds;
 
         for item in active.iter_mut() {
             if item.frozen.is_some() {
@@ -299,22 +334,17 @@ impl DanmakuState {
             let y = self.lane_y(item.lane, item.bottom);
             let x = if item.scroll {
                 let elapsed = (time - item.start).max(0.) as f32;
-                width - elapsed / speed as f32 * (width + item.width)
+                width - elapsed / item.scroll_seconds as f32 * (width + item.width)
             } else {
                 (width - item.width) / 2.
             };
             item.position = (x, y);
 
-            let free_at = self.lane_free_at(item);
+            let free_at = lane_free_at(item, width);
             if let Some(slot) = self.lanes.get_mut(item.lane) {
                 *slot = slot.max(free_at);
             }
         }
-    }
-
-    fn lane_free_at(&self, item: &ActiveDanmaku) -> f64 {
-        let width = self.area.map_or(0., |(width, _)| width);
-        lane_free_at(item, self.settings.scroll_seconds, width)
     }
 
     pub(super) fn update(&mut self, time: f64, width: f32, height: f32) -> bool {
@@ -363,8 +393,7 @@ impl DanmakuState {
         for item in active.iter_mut() {
             if item.scroll && item.frozen.is_none() {
                 let elapsed = (time - item.start).max(0.) as f32;
-                let speed = self.settings.scroll_seconds as f32;
-                item.position.0 = width - elapsed / speed * (width + item.width);
+                item.position.0 = width - elapsed / item.scroll_seconds as f32 * (width + item.width);
             }
         }
         let before = active.len();
@@ -436,10 +465,10 @@ impl DanmakuState {
         let text_width =
             estimate_width(&item.text, font_size) + if is_up { font_size * 2. } else { 0. };
         let scrolling = !matches!(item.mode, DanmakuMode::Top | DanmakuMode::Bottom);
+        let scroll_seconds = self.settings.scroll_seconds.max(0.1);
 
         let free_for = if scrolling {
-            f64::from(text_width) * self.settings.scroll_seconds / f64::from(width + text_width)
-                + 0.15
+            f64::from(text_width) * scroll_seconds / f64::from(width + text_width) + 0.15
         } else {
             FIXED_SECONDS + 0.15
         };
@@ -453,7 +482,7 @@ impl DanmakuState {
             DanmakuMode::Top | DanmakuMode::Bottom => (width - text_width) / 2.,
             _ => {
                 let elapsed = (now - item.time).max(0.) as f32;
-                width - elapsed / self.settings.scroll_seconds as f32 * (width + text_width)
+                width - elapsed / scroll_seconds as f32 * (width + text_width)
             }
         };
 
@@ -470,9 +499,10 @@ impl DanmakuState {
             position: (x, y),
             width: text_width,
             start: item.time,
+            scroll_seconds,
             expires: item.time
                 + if scrolling {
-                    self.settings.scroll_seconds
+                    scroll_seconds
                 } else {
                     FIXED_SECONDS
                 },
@@ -504,9 +534,10 @@ fn is_discontinuity(last: f64, time: f64) -> bool {
     time < last - SEEK_BACK || time > last + SEEK_FORWARD
 }
 
-fn lane_free_at(item: &ActiveDanmaku, speed: f64, width: f32) -> f64 {
+fn lane_free_at(item: &ActiveDanmaku, width: f32) -> f64 {
     if item.scroll {
-        item.start + f64::from(item.width) * speed / f64::from(width + item.width) + 0.15
+        item.start + f64::from(item.width) * item.scroll_seconds / f64::from(width + item.width)
+            + 0.15
     } else {
         item.expires
     }
@@ -970,5 +1001,156 @@ mod tests {
         let (x, y) = state.active()[0].position;
         assert!(state.pin_at(x + 2., y + 2., 1.0, false));
         assert_ne!(state.revision(), rev);
+    }
+
+    #[test]
+    fn opacity_change_keeps_active_without_bumping_revision() {
+        let mut state = state_with_one_danmaku();
+        let uid = state.active[0].uid;
+        let rev = state.revision();
+
+        let settings = DanmakuSettings {
+            opacity: 0.4,
+            ..state.settings()
+        };
+        state.update_settings(settings, 0.5);
+
+        assert_eq!(state.active_count(), 1);
+        assert_eq!(state.active[0].uid, uid);
+        assert_eq!(state.revision(), rev);
+        assert!((state.settings().opacity - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn area_ratio_change_keeps_active_and_limits_future_spawns() {
+        let item = |id, time| Danmaku {
+            id,
+            time,
+            mode: DanmakuMode::Scroll,
+            font_size: 25,
+            color: 0x00ff_ffff,
+            likes: 0,
+            mid_hash: None,
+            text: format!("line {id}"),
+        };
+        let mut state = DanmakuState::with_settings(
+            DanmakuSettings {
+                area_ratio: 1.0,
+                ..DanmakuSettings::default()
+            },
+            "sans".into(),
+        );
+        state.set_sorted(Arc::new(vec![
+            item(1, 0.0),
+            item(2, 0.0),
+            item(3, 0.0),
+            item(4, 0.0),
+            item(5, 1.0),
+            item(6, 1.0),
+        ]));
+        state.update(0.1, 640., 360.);
+        assert_eq!(state.active_count(), 4);
+        let original_lanes = state.lanes.len();
+        let lane0_free = state.lanes[0];
+
+        let shrunk = DanmakuSettings {
+            area_ratio: 0.25,
+            ..state.settings()
+        };
+        state.update_settings(shrunk, 0.5);
+
+        assert_eq!(state.active_count(), 4, "in-flight danmaku stay visible");
+        assert!(state.lanes.len() < original_lanes);
+        assert_eq!(
+            state.lanes[0], lane0_free,
+            "surviving lane keeps its occupancy"
+        );
+
+        let new_limit = state.lanes.len();
+        state.update(1.0, 640., 360.);
+        for spawned in state.active.iter().filter(|d| d.id >= 5) {
+            assert!(spawned.lane < new_limit);
+        }
+    }
+
+    #[test]
+    fn font_scale_change_keeps_active_and_avoids_vertical_overlap() {
+        let item = |id, time| Danmaku {
+            id,
+            time,
+            mode: DanmakuMode::Scroll,
+            font_size: 25,
+            color: 0x00ff_ffff,
+            likes: 0,
+            mid_hash: None,
+            text: "long danmaku text".into(),
+        };
+        let mut state = DanmakuState::with_settings(DanmakuSettings::default(), "sans".into());
+        state.set_sorted(Arc::new(vec![item(1, 0.0), item(2, 0.2)]));
+        state.update(0.1, 640., 360.);
+        assert_eq!(state.active_count(), 1);
+        let first_size = state.active[0].font_size;
+        let first_top = state.active[0].position.1;
+
+        let larger = DanmakuSettings {
+            font_scale: 1.5,
+            ..state.settings()
+        };
+        state.update_settings(larger, 0.15);
+
+        assert_eq!(state.active_count(), 1);
+        assert!((state.active[0].font_size - first_size).abs() < 1e-4);
+        assert!((state.active[0].position.1 - first_top).abs() < 1e-4);
+        assert!(
+            state.lanes[0] > 0.2,
+            "overlapping new lane must be seeded from in-flight danmaku"
+        );
+
+        state.update(0.2, 640., 360.);
+        assert_eq!(state.active_count(), 2);
+        let second = state.active.iter().find(|d| d.id == 2).expect("spawned");
+        assert!(second.font_size > first_size);
+        assert!(second.lane > 0, "must not collide with active lane 0");
+    }
+
+    #[test]
+    fn scroll_seconds_change_keeps_existing_speed_for_in_flight_danmaku() {
+        let item = |id, time| Danmaku {
+            id,
+            time,
+            mode: DanmakuMode::Scroll,
+            font_size: 25,
+            color: 0x00ff_ffff,
+            likes: 0,
+            mid_hash: None,
+            text: "hello".into(),
+        };
+        let mut state = DanmakuState::with_settings(
+            DanmakuSettings {
+                scroll_seconds: 8.0,
+                ..DanmakuSettings::default()
+            },
+            "sans".into(),
+        );
+        state.set_sorted(Arc::new(vec![item(1, 0.0), item(2, 1.0)]));
+        state.update(0.5, 640., 360.);
+        assert_eq!(state.active_count(), 1);
+        let first_width = state.active[0].width;
+
+        let faster = DanmakuSettings {
+            scroll_seconds: 4.0,
+            ..state.settings()
+        };
+        state.update_settings(faster, 0.5);
+
+        state.update(1.0, 640., 360.);
+        assert_eq!(state.active_count(), 2);
+        let first = state.active.iter().find(|d| d.id == 1).expect("first");
+        let second = state.active.iter().find(|d| d.id == 2).expect("second");
+
+        assert!((first.scroll_seconds - 8.0).abs() < 1e-6);
+        assert!((second.scroll_seconds - 4.0).abs() < 1e-6);
+        let expected_first_x = 640. - (1.0 / 8.0) * (640. + first_width);
+        assert!((first.position.0 - expected_first_x).abs() < 1e-3);
     }
 }

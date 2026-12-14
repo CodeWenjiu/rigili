@@ -20,7 +20,6 @@ pub(super) struct DanmakuFrame {
     items: Vec<DanmakuItem>,
     clock: DanmakuClock,
     font_family: SharedString,
-    scroll_seconds: f64,
     opacity: f32,
     enabled: bool,
     synced_revision: Option<u64>,
@@ -37,6 +36,7 @@ struct DanmakuItem {
     is_up: bool,
     top: f32,
     start: f64,
+    scroll_seconds: f64,
     scroll: bool,
 }
 
@@ -127,7 +127,6 @@ impl DanmakuFrame {
             items: Vec::new(),
             clock: DanmakuClock::paused_at(0.),
             font_family,
-            scroll_seconds: 8.,
             opacity: 1.,
             enabled: true,
             synced_revision: None,
@@ -145,7 +144,6 @@ impl DanmakuFrame {
     ) {
         let settings = state.settings();
         self.enabled = settings.enabled;
-        self.scroll_seconds = settings.scroll_seconds.max(0.1);
         self.opacity = settings.opacity.clamp(0.05, 1.);
         self.clock.follow(
             time,
@@ -173,6 +171,7 @@ impl DanmakuFrame {
                         is_up: item.is_up,
                         top: item.position.1,
                         start: item.start,
+                        scroll_seconds: item.scroll_seconds,
                         scroll: item.scroll,
                     },
                 ));
@@ -240,7 +239,6 @@ fn paint(
         items,
         clock,
         font_family,
-        scroll_seconds,
         opacity,
         shaped,
         rendered,
@@ -275,7 +273,7 @@ fn paint(
             }
 
             let raw_x = if item.scroll {
-                scroll_x(width, shaped.width, item.start, now, *scroll_seconds)
+                scroll_x(width, shaped.width, item.start, now, item.scroll_seconds)
             } else {
                 (width - shaped.width) / 2.
             };

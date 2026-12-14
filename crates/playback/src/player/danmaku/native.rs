@@ -47,6 +47,7 @@ struct NativeItem {
     is_up: bool,
     top: f32,
     start: f64,
+    scroll_seconds: f64,
     scroll: bool,
 }
 
@@ -80,7 +81,6 @@ struct SharedState {
     logical_size: (f32, f32),
     scale: f32,
     frame_interval: Duration,
-    scroll_seconds: f64,
     opacity: f32,
     badge_bg: [u8; 4],
     badge_fg: [u8; 4],
@@ -135,7 +135,6 @@ pub(super) struct NativeDanmaku {
     scale: f32,
     synced_revision: Option<u64>,
     synced_opacity: f32,
-    synced_scroll_seconds: f64,
     synced_enabled: bool,
     synced_playing: bool,
     synced_speed: f64,
@@ -200,7 +199,6 @@ impl NativeDanmaku {
                 logical_size: (0.0, 0.0),
                 scale,
                 frame_interval,
-                scroll_seconds: 8.0,
                 opacity: 1.0,
                 badge_bg,
                 badge_fg,
@@ -244,7 +242,6 @@ impl NativeDanmaku {
                 scale,
                 synced_revision: None,
                 synced_opacity: 1.0,
-                synced_scroll_seconds: 8.0,
                 synced_enabled: false,
                 synced_playing: false,
                 synced_speed: 1.0,
@@ -396,7 +393,6 @@ impl NativeDanmaku {
         let settings = danmaku.settings();
         let enabled = settings.enabled;
         let opacity = settings.opacity.clamp(0.05, 1.0);
-        let scroll_seconds = settings.scroll_seconds.max(0.1);
         let active_playing = playing && enabled;
         let speed = speed.max(0.01);
         let badge = (hsla_to_rgba8(badge_bg), hsla_to_rgba8(badge_fg));
@@ -410,7 +406,6 @@ impl NativeDanmaku {
         let visibility_changed = self.visible != want_visible;
         let items_changed = self.synced_revision != Some(revision);
         let meta_changed = (self.synced_opacity - opacity).abs() > 1e-4
-            || (self.synced_scroll_seconds - scroll_seconds).abs() > 1e-4
             || self.synced_enabled != enabled
             || self.synced_playing != active_playing
             || (self.synced_speed - speed).abs() > 1e-3
@@ -454,7 +449,6 @@ impl NativeDanmaku {
         self.visible = want_visible;
         self.synced_revision = Some(revision);
         self.synced_opacity = opacity;
-        self.synced_scroll_seconds = scroll_seconds;
         self.synced_enabled = enabled;
         self.synced_playing = active_playing;
         self.synced_speed = speed;
@@ -474,6 +468,7 @@ impl NativeDanmaku {
                         is_up: item.is_up,
                         top: item.position.1,
                         start: item.start,
+                        scroll_seconds: item.scroll_seconds,
                         scroll: item.scroll,
                     })
                     .collect::<Vec<_>>()
@@ -493,7 +488,6 @@ impl NativeDanmaku {
                 state.visible && state.clock.playing() && state.items.iter().any(|item| item.scroll);
             state.visible = want_visible;
             state.opacity = opacity;
-            state.scroll_seconds = scroll_seconds;
             state.badge_bg = badge.0;
             state.badge_fg = badge.1;
             if !want_visible {
@@ -601,20 +595,20 @@ impl NativeDanmaku {
             .get(&uid)
             .copied()
             .unwrap_or(item.width);
-        let (logical_width, now, scroll_seconds) = {
+        let (logical_width, now) = {
             let state = self
                 .worker
                 .signal
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (state.logical_size.0, state.clock.time(), state.scroll_seconds)
+            (state.logical_size.0, state.clock.time())
         };
         if logical_width <= 0.0 {
             return None;
         }
         let x = if item.scroll {
-            scroll_x(logical_width, width, item.start, now, scroll_seconds)
+            scroll_x(logical_width, width, item.start, now, item.scroll_seconds)
         } else {
             (logical_width - width) * 0.5
         };
@@ -898,7 +892,6 @@ fn run_worker(
             logical_size,
             scale,
             frame_interval,
-            scroll_seconds,
             opacity,
             badge_bg,
             badge_fg,
@@ -985,7 +978,6 @@ fn run_worker(
                 state.logical_size,
                 state.scale,
                 state.frame_interval,
-                state.scroll_seconds,
                 state.opacity,
                 state.badge_bg,
                 state.badge_fg,
@@ -1197,7 +1189,13 @@ fn run_worker(
                     continue;
                 };
                 let x = if item.scroll {
-                    scroll_x(logical_w, entry.logical_width, item.start, now, scroll_seconds)
+                    scroll_x(
+                        logical_w,
+                        entry.logical_width,
+                        item.start,
+                        now,
+                        item.scroll_seconds,
+                    )
                 } else {
                     (logical_w - entry.logical_width) * 0.5
                 };
