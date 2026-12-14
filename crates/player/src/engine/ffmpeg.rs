@@ -280,8 +280,10 @@ impl AvSession {
         }
     }
 
-    pub(super) fn buffered_bytes(&self) -> usize {
-        self.source.as_ref().map_or(0, |s| s.buffered_bytes())
+    pub(super) fn buffer_progress(&self) -> super::stream::BufferProgress {
+        self.source
+            .as_deref()
+            .map_or_default(StreamSource::buffer_progress)
     }
 
     pub(super) fn step_demux(&mut self, decode_video: bool, decode_audio: bool) -> DemuxStep {

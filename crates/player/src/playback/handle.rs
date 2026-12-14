@@ -390,6 +390,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+    use crate::PlaybackPhase;
 
     #[test]
     #[ignore = "requires RIGILI_TEST_VIDEO"]
@@ -471,6 +472,20 @@ mod tests {
         let status = player.status();
         println!("{status:?}");
         assert!(status.error.is_none(), "{:?}", status.error);
+    }
+
+    #[test]
+    #[ignore = "requires RIGILI_TEST_VIDEO and RIGILI_TEST_AUDIO"]
+    fn reaches_ended_when_audio_finishes_before_video() {
+        let video = std::env::var("RIGILI_TEST_VIDEO").expect("RIGILI_TEST_VIDEO");
+        let audio = std::env::var("RIGILI_TEST_AUDIO").expect("RIGILI_TEST_AUDIO");
+        let player = Player::new();
+        player.set_viewport(VideoSize::new(320, 180));
+        player.load(&video, Some(&audio), None);
+
+        wait_until(&player, Duration::from_secs(5), |status| {
+            status.phase == PlaybackPhase::Ended && status.paused
+        });
     }
 
     fn wait_until(player: &Player, timeout: Duration, condition: impl Fn(&PlayerStatus) -> bool) {

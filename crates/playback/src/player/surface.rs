@@ -445,6 +445,7 @@ impl PlayerView {
             volume: self.status.volume,
             muted: self.status.muted,
             speed: self.status.speed,
+            clock_speed: self.status.speed,
             ..PlayerStatus::default()
         };
         self.player.switch_video(
@@ -611,7 +612,8 @@ impl PlayerView {
         self.player.toggle_pause();
         self.status.paused = !self.status.paused;
         let playing = self.status.phase == PlaybackPhase::Playing && !self.status.paused;
-        self.danmaku_layer.set_clock(playing, self.status.speed);
+        self.danmaku_layer
+            .set_clock(playing, self.status.clock_speed);
         self.danmaku_layer.refresh(self.playback_time());
         cx.notify();
     }
@@ -1155,15 +1157,12 @@ impl PlayerView {
         let Some((position, anchor)) = self.play_anchor else {
             return self.status.time_pos;
         };
-        let time = if self.status.phase == PlaybackPhase::Playing && !self.status.paused {
-            position + anchor.elapsed().as_secs_f64() * self.status.speed
+        if self.status.phase == PlaybackPhase::Playing && !self.status.paused {
+            position + anchor.elapsed().as_secs_f64() * self.status.clock_speed
+        } else if self.status.duration > 0. {
+            position.min(self.status.duration)
         } else {
             position
-        };
-        if self.status.duration > 0. {
-            time.min(self.status.duration)
-        } else {
-            time
         }
     }
 
@@ -1273,7 +1272,6 @@ impl PlayerView {
             return;
         }
         self.anchor_clock();
-        self.status.speed = speed;
         self.speed_target = Some(speed);
         if hold {
             self.player.set_hold_speed(speed);

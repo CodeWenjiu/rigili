@@ -12,7 +12,7 @@ const MAX_ACTIVE: usize = 120;
 const MAX_SPAWN_PER_UPDATE: usize = 4;
 const SPAWN_GRACE: f64 = 0.5;
 const SEEK_BACK: f64 = 1.0;
-const SEEK_FORWARD: f64 = 1.0;
+const SEEK_FORWARD: f64 = 2.5;
 const TIME_EPSILON: f64 = 0.001;
 const FONT_SIZE_FACTOR: f32 = 0.7;
 // Fingers are not precise, and a frozen danmaku is easier to grab than to miss.
@@ -605,9 +605,9 @@ mod tests {
     #[test]
     fn detects_only_real_seeks() {
         assert!(!is_discontinuity(10.0, 9.5));
-        assert!(!is_discontinuity(10.0, 11.0));
+        assert!(!is_discontinuity(10.0, 11.5));
         assert!(is_discontinuity(10.0, 8.0));
-        assert!(is_discontinuity(10.0, 12.0));
+        assert!(is_discontinuity(10.0, 13.0));
     }
 
     #[test]

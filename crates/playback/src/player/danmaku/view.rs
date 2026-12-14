@@ -12,9 +12,11 @@ use gpui_kit::*;
 use super::state::DanmakuState;
 
 const LINE_HEIGHT: f32 = 1.2;
-// The engine reports its clock about every 100ms, and that sample can be a
-// whole frame stale, so re-anchoring on every pump reads as the layer twitching.
-const RESYNC_SECONDS: f64 = 0.25;
+const PLL_DEADBAND: f64 = 0.012;
+const PLL_GAIN: f64 = 3.0;
+const PLL_MIN_RATIO: f64 = 0.65;
+const PLL_MAX_RATIO: f64 = 1.5;
+const HARD_RESYNC_SECONDS: f64 = 2.5;
 
 pub(super) struct DanmakuFrame {
     items: Vec<DanmakuItem>,
@@ -45,6 +47,7 @@ pub(super) struct DanmakuClock {
     media_time: f64,
     at: Instant,
     speed: f64,
+    rate: f64,
     playing: bool,
 }
 
@@ -54,6 +57,7 @@ impl DanmakuClock {
             media_time: time,
             at: Instant::now(),
             speed: 1.,
+            rate: 0.,
             playing: false,
         }
     }
@@ -67,7 +71,11 @@ impl DanmakuClock {
     }
 
     pub(super) fn set_playing(&mut self, playing: bool) {
+        let now = Instant::now();
+        self.media_time = self.time_at(now);
+        self.at = now;
         self.playing = playing;
+        self.rate = if playing { self.speed() } else { 0. };
     }
 
     pub(super) fn time(self) -> f64 {
@@ -76,32 +84,63 @@ impl DanmakuClock {
 
     pub(super) fn time_at(self, now: Instant) -> f64 {
         if self.playing {
-            self.media_time + now.saturating_duration_since(self.at).as_secs_f64() * self.speed
+            self.media_time + now.saturating_duration_since(self.at).as_secs_f64() * self.rate
         } else {
             self.media_time
         }
     }
 
     pub(super) fn anchor(&mut self, time: f64, speed: f64, playing: bool, at: Instant) {
+        let base = speed.max(0.01);
         self.media_time = time;
         self.at = at;
-        self.speed = speed;
+        self.speed = base;
+        self.rate = if playing { base } else { 0. };
         self.playing = playing;
     }
 
     pub(super) fn follow(&mut self, time: f64, speed: f64, playing: bool, at: Instant) -> bool {
-        if playing != self.playing || (speed - self.speed).abs() > 1e-3 || !playing {
-            let changed = playing != self.playing
-                || (speed - self.speed).abs() > 1e-3
-                || (time - self.media_time).abs() > 1e-3;
-            self.anchor(time, speed, playing, at);
-            return changed;
+        let base = speed.max(0.01);
+        let current = self.time_at(at);
+        if !playing {
+            if self.playing {
+                self.media_time = current;
+                self.at = at;
+                self.speed = base;
+                self.rate = 0.;
+                self.playing = false;
+                return true;
+            }
+            if (time - current).abs() > HARD_RESYNC_SECONDS {
+                self.anchor(time, base, false, at);
+                return true;
+            }
+            self.speed = base;
+            return false;
         }
-        if (time - self.time_at(at)).abs() > RESYNC_SECONDS {
-            self.anchor(time, speed, playing, at);
+
+        let err = time - current;
+        if err.abs() > HARD_RESYNC_SECONDS {
+            self.anchor(time, base, true, at);
             return true;
         }
-        false
+
+        let next_rate = if err.abs() < PLL_DEADBAND {
+            base
+        } else {
+            (base + err * PLL_GAIN).clamp(base * PLL_MIN_RATIO, base * PLL_MAX_RATIO)
+        };
+        let changed = !self.playing
+            || (base - self.speed).abs() > 1e-3
+            || (next_rate - self.rate).abs() > 0.01;
+        if changed {
+            self.media_time = current;
+            self.at = at;
+            self.speed = base;
+            self.rate = next_rate;
+            self.playing = true;
+        }
+        changed
     }
 }
 
@@ -459,36 +498,55 @@ mod tests {
     }
 
     #[test]
-    fn the_clock_ignores_engine_sampling_jitter_but_follows_a_seek() {
+    fn the_clock_stays_continuous_across_jitter_and_speed_changes_and_snaps_on_large_seeks() {
         let at = Instant::now();
         let mut clock = DanmakuClock {
             media_time: 10.,
             at,
             speed: 1.,
+            rate: 1.,
             playing: true,
         };
 
-        let late = at + Duration::from_millis(100);
-        clock.follow(10.06, 1., true, late);
-        assert_eq!(clock.at, at);
-        assert!((clock.time_at(late) - 10.1).abs() < 1e-6);
+        // Small jitter slews rate gently without jumping the rendered position.
+        let t1 = at + Duration::from_millis(100);
+        let before = clock.time_at(t1);
+        clock.follow(10.06, 1., true, t1);
+        assert!((clock.time_at(t1) - before).abs() < 1e-9);
+        assert!(clock.rate < 1.0 && clock.rate >= 0.5);
 
-        clock.follow(12., 1., true, late);
-        assert_eq!(clock.at, late);
-        assert!((clock.time_at(late) - 12.).abs() < 1e-6);
+        // Switching to 3x hold speed must not teleport even if target_time lags behind.
+        let t2 = t1 + Duration::from_millis(50);
+        let before_hold = clock.time_at(t2);
+        clock.follow(before_hold - 0.18, 3., true, t2);
+        assert!((clock.time_at(t2) - before_hold).abs() < 1e-9);
+        assert!(clock.rate >= 1.5 && clock.rate < 3.0);
+
+        // Releasing back to 1x must also preserve exact position continuity.
+        let t3 = t2 + Duration::from_millis(100);
+        let before_release = clock.time_at(t3);
+        clock.follow(before_release + 0.15, 1., true, t3);
+        assert!((clock.time_at(t3) - before_release).abs() < 1e-9);
+        assert!(clock.rate > 1.0 && clock.rate <= 1.75);
+
+        // Large external discontinuity (> 2.5s) still hard-resyncs.
+        clock.follow(20., 1., true, t3);
+        assert!((clock.time_at(t3) - 20.).abs() < 1e-6);
     }
 
     #[test]
-    fn pausing_freezes_the_projected_clock() {
+    fn pausing_freezes_the_projected_clock_without_snapping_to_stale_samples() {
         let at = Instant::now();
         let mut clock = DanmakuClock {
             media_time: 10.,
             at,
             speed: 1.,
+            rate: 1.,
             playing: true,
         };
         let paused = at + Duration::from_millis(50);
-        clock.follow(10.05, 1., false, paused);
+        // Even if the engine sample trails by 40ms, pausing freezes at 10.05s.
+        clock.follow(10.01, 1., false, paused);
         assert!((clock.time_at(paused + Duration::from_secs(2)) - 10.05).abs() < 1e-6);
     }
 

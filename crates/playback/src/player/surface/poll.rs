@@ -177,7 +177,8 @@ impl PlayerView {
         let width = f32::from(area.size.width);
         let height = f32::from(area.size.height);
         let playing = self.status.phase == PlaybackPhase::Playing && !self.status.paused;
-        self.danmaku_layer.set_clock(playing, self.status.speed);
+        self.danmaku_layer
+            .set_clock(playing, self.status.clock_speed);
         let started = Instant::now();
         let changed = self.update_danmaku(time, width, height);
         let elapsed = started.elapsed();

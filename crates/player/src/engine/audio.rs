@@ -7,7 +7,8 @@ use std::{
 
 pub(super) const AUDIO_SAMPLE_RATE: u32 = 48_000;
 const CHANNELS: usize = 2;
-const MAX_RING_FRAMES: usize = (AUDIO_SAMPLE_RATE as usize) * 2;
+const TARGET_RING_FRAMES: usize = (AUDIO_SAMPLE_RATE as usize) * 60 / 1000;
+const MAX_RING_FRAMES: usize = AUDIO_SAMPLE_RATE as usize;
 
 #[repr(C)]
 struct RigiliAudioOut {
@@ -29,9 +30,12 @@ unsafe extern "C" {
 
 struct AudioShared {
     ring: VecDeque<f32>,
+    /// Per-chunk `(frames, media_speed)` matching the samples currently queued in `ring`.
+    segments: VecDeque<(usize, f64)>,
     volume: f32,
     muted: bool,
     speed: f64,
+    active_speed: f64,
     /// Media timestamp corresponding to the front of `ring`.
     head_pts: Option<f64>,
     /// Last reported hardware output latency in seconds.
@@ -51,10 +55,12 @@ unsafe impl Send for AudioSink {}
 impl AudioSink {
     pub(super) fn open() -> Option<Self> {
         let shared = Box::new(Mutex::new(AudioShared {
-            ring: VecDeque::with_capacity(AUDIO_SAMPLE_RATE as usize * CHANNELS),
+            ring: VecDeque::with_capacity(TARGET_RING_FRAMES * CHANNELS * 2),
+            segments: VecDeque::with_capacity(8),
             volume: 1.0,
             muted: false,
             speed: 1.0,
+            active_speed: 1.0,
             head_pts: None,
             hw_delay: 0.0,
             last_callback: None,
@@ -117,6 +123,8 @@ impl AudioSink {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             s.ring.clear();
+            s.segments.clear();
+            s.active_speed = s.speed;
             s.head_pts = None;
             s.last_callback = None;
         }
@@ -134,7 +142,7 @@ impl AudioSink {
     }
 
     pub(super) fn can_accept(&self) -> bool {
-        self.buffered_frames() < MAX_RING_FRAMES / 2
+        self.buffered_frames() < TARGET_RING_FRAMES
     }
 
     pub(super) fn push_samples(&self, samples: &[f32], pts_of_first_sample: Option<f64>) {
@@ -150,11 +158,31 @@ impl AudioSink {
             && pts >= 0.0
         {
             s.head_pts = Some(pts);
+            s.active_speed = s.speed;
         }
         let max_samples = MAX_RING_FRAMES * CHANNELS;
         let room = max_samples.saturating_sub(s.ring.len());
-        let take = samples.len().min(room);
+        let take = (samples.len().min(room) / CHANNELS) * CHANNELS;
+        if take == 0 {
+            return;
+        }
+        let frames = take / CHANNELS;
+        let speed = s.speed;
         s.ring.extend(samples[..take].iter().copied());
+        if let Some((count, seg_speed)) = s.segments.back_mut()
+            && (*seg_speed - speed).abs() < 1e-4
+        {
+            *count += frames;
+        } else {
+            s.segments.push_back((frames, speed));
+        }
+    }
+
+    pub(super) fn active_speed(&self) -> f64 {
+        self.shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .active_speed
     }
 
     /// Returns the estimated media clock position currently reaching the speakers.
@@ -170,7 +198,7 @@ impl AudioSink {
         } else {
             0.0
         };
-        let media = base + (elapsed - s.hw_delay) * s.speed;
+        let media = base + (elapsed - s.hw_delay) * s.active_speed;
         Some(media.max(0.0))
     }
 }
@@ -212,12 +240,104 @@ unsafe extern "C" fn audio_fill_callback(
     }
     dst[available_even..].fill(0.0);
 
-    let speed = s.speed;
-    if consumed_frames > 0
-        && let Some(pts) = &mut s.head_pts
-    {
-        *pts += (consumed_frames as f64 / f64::from(AUDIO_SAMPLE_RATE)) * speed;
+    if consumed_frames > 0 {
+        let mut remaining = consumed_frames;
+        let mut media_advance = 0.0;
+        let mut current_speed = s.active_speed;
+        while remaining > 0 {
+            if let Some((seg_frames, seg_speed)) = s.segments.front_mut() {
+                let used = remaining.min(*seg_frames);
+                media_advance += (used as f64 / f64::from(AUDIO_SAMPLE_RATE)) * *seg_speed;
+                current_speed = *seg_speed;
+                *seg_frames -= used;
+                remaining -= used;
+                if *seg_frames == 0 {
+                    s.segments.pop_front();
+                }
+            } else {
+                media_advance += (remaining as f64 / f64::from(AUDIO_SAMPLE_RATE)) * s.speed;
+                current_speed = s.speed;
+                break;
+            }
+        }
+        s.active_speed = current_speed;
+        if let Some(pts) = &mut s.head_pts {
+            *pts += media_advance;
+        }
+        s.hw_delay = delay_secs.clamp(0.0, 0.5);
+        s.last_callback = Some(Instant::now());
+    } else {
+        s.last_callback = None;
     }
-    s.hw_delay = delay_secs.clamp(0.0, 0.5);
-    s.last_callback = Some(Instant::now());
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::VecDeque,
+        ffi::c_void,
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+
+    use super::{AUDIO_SAMPLE_RATE, AudioShared, CHANNELS, audio_fill_callback};
+
+    #[test]
+    fn empty_ring_callback_clears_last_callback_instead_of_advancing_clock() {
+        let shared = Box::new(Mutex::new(AudioShared {
+            ring: VecDeque::new(),
+            segments: VecDeque::new(),
+            volume: 1.0,
+            muted: false,
+            speed: 1.0,
+            active_speed: 1.0,
+            head_pts: Some(12.5),
+            hw_delay: 0.02,
+            last_callback: Some(Instant::now() - Duration::from_millis(10)),
+            active: true,
+        }));
+        let mut out = [1.0f32; 16];
+        let userdata = (&*shared as *const Mutex<AudioShared>)
+            .cast_mut()
+            .cast::<c_void>();
+        // SAFETY: userdata points to the live Mutex<AudioShared> and out has 8 stereo frames.
+        unsafe {
+            audio_fill_callback(userdata, out.as_mut_ptr(), 8, 0.02);
+        }
+        let state = shared.lock().expect("lock");
+        assert!(state.last_callback.is_none());
+        assert_eq!(state.head_pts, Some(12.5));
+        assert!(out.iter().all(|&sample| sample == 0.0));
+    }
+
+    #[test]
+    fn queued_samples_advance_pts_at_the_speed_they_were_stretched_with() {
+        let half_sec = (AUDIO_SAMPLE_RATE / 2) as usize;
+        let shared = Box::new(Mutex::new(AudioShared {
+            ring: VecDeque::from(vec![0.25f32; half_sec * CHANNELS]),
+            segments: VecDeque::from([(half_sec, 1.0)]),
+            volume: 1.0,
+            muted: false,
+            speed: 3.0,
+            active_speed: 1.0,
+            head_pts: Some(10.0),
+            hw_delay: 0.04,
+            last_callback: None,
+            active: true,
+        }));
+        let mut out = vec![0.0f32; half_sec * CHANNELS];
+        let userdata = (&*shared as *const Mutex<AudioShared>)
+            .cast_mut()
+            .cast::<c_void>();
+        // SAFETY: userdata points to the live Mutex<AudioShared> and out has half_sec stereo frames.
+        unsafe {
+            audio_fill_callback(userdata, out.as_mut_ptr(), half_sec as u32, 0.04);
+        }
+        let state = shared.lock().expect("lock");
+        assert!(
+            (state.head_pts.unwrap() - 10.5).abs() < 1e-6,
+            "1.0x samples must advance PTS by 0.5s even after speed switched to 3.0x"
+        );
+        assert_eq!(state.active_speed, 1.0);
+    }
 }

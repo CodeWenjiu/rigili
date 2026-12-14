@@ -57,6 +57,14 @@ pub(super) fn is_hls_url(url: &str) -> bool {
     base.len() >= 5 && base[base.len() - 5..].eq_ignore_ascii_case(".m3u8")
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct BufferProgress {
+    pub(super) read_pos: u64,
+    pub(super) queued_bytes: usize,
+    pub(super) total_len: Option<u64>,
+    pub(super) eof: bool,
+}
+
 pub(super) enum StreamSource {
     File {
         file: File,
@@ -89,10 +97,15 @@ impl StreamSource {
         }
     }
 
-    pub(super) fn buffered_bytes(&self) -> usize {
+    pub(super) fn buffer_progress(&self) -> BufferProgress {
         match self {
-            Self::File { .. } => 0,
-            Self::Http(http) => http.buffered_bytes(),
+            Self::File { len, pos, .. } => BufferProgress {
+                read_pos: *pos,
+                queued_bytes: 0,
+                total_len: Some(*len),
+                eof: true,
+            },
+            Self::Http(http) => http.buffer_progress(),
         }
     }
 
@@ -258,13 +271,18 @@ impl HttpStream {
             .total_len
     }
 
-    fn buffered_bytes(&self) -> usize {
-        self.control
+    fn buffer_progress(&self) -> BufferProgress {
+        let state = self
+            .control
             .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .queue
-            .len()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        BufferProgress {
+            read_pos: self.pos,
+            queued_bytes: state.queue.len(),
+            total_len: state.total_len,
+            eof: state.eof,
+        }
     }
 
     fn abort(&self) {

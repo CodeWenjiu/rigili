@@ -103,10 +103,12 @@ struct EngineState {
     volume: f64,
     muted: bool,
     speed: f64,
+    last_published_clock_speed: f64,
     video_enabled: bool,
     rendering: bool,
     phase: PlaybackPhase,
     clock: WallClock,
+    buffered_end: f64,
     last_video_pts: f64,
     last_audio_pts: f64,
     last_frame_rgba: Option<VideoFrame>,
@@ -142,10 +144,12 @@ impl EngineState {
             volume: 100.0,
             muted: false,
             speed: 1.0,
+            last_published_clock_speed: 1.0,
             video_enabled: true,
             rendering: true,
             phase: PlaybackPhase::Idle,
             clock: WallClock::new(),
+            buffered_end: 0.0,
             last_video_pts: 0.0,
             last_audio_pts: 0.0,
             last_frame_rgba: None,
@@ -203,8 +207,38 @@ impl EngineState {
         }
     }
 
+    fn audio_done(&self) -> bool {
+        audio_is_done(
+            self.has_audio(),
+            self.audio_sink.is_some(),
+            self.audio_eof,
+            self.audio_sink
+                .as_ref()
+                .map_or(0, AudioSink::buffered_frames),
+        )
+    }
+
+    fn audio_clock_live(&self) -> bool {
+        self.has_audio()
+            && !self.audio_done()
+            && self
+                .audio_sink
+                .as_ref()
+                .and_then(AudioSink::clock)
+                .is_some()
+    }
+
+    fn clock_speed(&self) -> f64 {
+        if self.audio_clock_live()
+            && let Some(sink) = &self.audio_sink
+        {
+            return sink.active_speed();
+        }
+        self.speed
+    }
+
     fn master_clock(&self) -> f64 {
-        if self.has_audio()
+        if self.audio_clock_live()
             && let Some(sink) = &self.audio_sink
             && let Some(audio_time) = sink.clock()
         {
@@ -238,6 +272,7 @@ impl EngineState {
         }
         self.video_size = None;
         self.duration = 0.0;
+        self.buffered_end = 0.0;
         self.hwdec = None;
         self.audio_codec = None;
         self.last_video_pts = 0.0;
@@ -412,6 +447,7 @@ impl EngineState {
         }
         self.last_video_pts = clamped;
         self.last_audio_pts = clamped;
+        self.buffered_end = clamped;
         self.clock.set(clamped, !self.paused, self.speed);
         if self.phase == PlaybackPhase::Ended {
             self.phase = PlaybackPhase::Playing;
@@ -499,6 +535,7 @@ impl EngineState {
         }
 
         let separate = self.audio_session.is_some();
+        let mut saw_demux_eof = false;
         for _ in 0..8 {
             if self.audio_sink.as_ref().is_none_or(|s| !s.can_accept()) {
                 break;
@@ -517,6 +554,7 @@ impl EngineState {
 
             match status {
                 ReceiveStatus::Frame if frames > 0 => {
+                    saw_demux_eof = false;
                     let input = &self.audio_scratch[..frames * 2];
                     let pts_opt = (pts >= 0.0).then_some(pts);
                     if let Some(p) = pts_opt {
@@ -547,10 +585,12 @@ impl EngineState {
                     };
                     match step {
                         DemuxStep::Eof => {
-                            if separate {
+                            if saw_demux_eof {
                                 self.audio_eof = true;
+                                break;
                             }
-                            break;
+                            saw_demux_eof = true;
+                            continue;
                         }
                         DemuxStep::Error => {
                             self.audio_eof = true;
@@ -615,12 +655,18 @@ impl EngineState {
             return Duration::from_millis(25);
         }
 
+        if self.audio_clock_live()
+            && let Some(audio_time) = self.audio_sink.as_ref().and_then(AudioSink::clock)
+        {
+            self.clock.set(audio_time, !self.paused, self.speed);
+        }
+
         if self.pending_video.is_none() && !self.video_eof {
             self.pending_video = self.decode_next_video_frame();
         }
 
         let Some(pending) = self.pending_video.as_ref() else {
-            if self.video_eof && (self.audio_eof || self.audio_sink.as_ref().is_none_or(|s| s.buffered_frames() == 0)) {
+            if self.video_eof && self.audio_done() {
                 self.phase = PlaybackPhase::Ended;
                 self.paused = true;
                 self.clock.set_playing(false);
@@ -638,13 +684,6 @@ impl EngineState {
         } else {
             now
         };
-
-        // Keep wall clock aligned with audio clock when audio is driving playback.
-        if self.has_audio()
-            && self.audio_sink.as_ref().and_then(AudioSink::clock).is_some()
-        {
-            self.clock.set(now, !self.paused, self.speed);
-        }
 
         let delta = pts - now;
         if delta > 0.004 {
@@ -775,16 +814,19 @@ impl EngineState {
         }
     }
 
-    fn publish_status(&self, status: &StatusSlot, error: Option<String>) {
+    fn publish_status(&mut self, status: &StatusSlot, error: Option<String>) {
         let pos = self.master_clock();
-        let buffered = if self.duration > 0.0 && self.video_session.is_some() {
-            let extra_bytes = self
-                .video_session
-                .as_ref()
-                .map_or(0, AvSession::buffered_bytes);
-            let approx_ahead = (extra_bytes as f64 / (350.0 * 1024.0)).min(20.0);
-            let end = (pos + approx_ahead.max(0.5)).min(self.duration);
-            vec![BufferedRange { start: pos, end }]
+        let clock_speed = self.clock_speed();
+        self.last_published_clock_speed = clock_speed;
+        let buffered = if self.duration > 0.0
+            && let Some(session) = self.video_session.as_ref()
+        {
+            let estimated = estimate_buffered_end(pos, self.duration, session.buffer_progress());
+            self.buffered_end = estimated.max(self.buffered_end).max(pos).min(self.duration);
+            vec![BufferedRange {
+                start: pos,
+                end: self.buffered_end,
+            }]
         } else {
             Vec::new()
         };
@@ -796,6 +838,7 @@ impl EngineState {
             s.volume = self.volume;
             s.muted = self.muted;
             s.speed = self.speed;
+            s.clock_speed = clock_speed;
             s.buffered = buffered;
             s.hwdec = self.hwdec.clone();
             s.audio_codec = self.audio_codec.clone();
@@ -807,6 +850,39 @@ impl EngineState {
             }
         });
     }
+}
+
+fn estimate_buffered_end(pos: f64, duration: f64, progress: stream::BufferProgress) -> f64 {
+    if duration <= 0.0 {
+        return pos.max(0.0);
+    }
+    let pos = pos.clamp(0.0, duration);
+    if progress.eof {
+        return duration;
+    }
+    if let Some(total_len) = progress.total_len
+        && total_len > 0
+    {
+        let remaining_bytes = total_len.saturating_sub(progress.read_pos);
+        let remaining_secs = (duration - pos).max(0.0);
+        let fraction = if remaining_bytes > 0 {
+            (progress.queued_bytes as f64 / remaining_bytes as f64).min(1.0)
+        } else {
+            1.0
+        };
+        return (pos + fraction * remaining_secs).min(duration);
+    }
+    let approx_ahead = progress.queued_bytes as f64 / (500.0 * 1024.0);
+    (pos + approx_ahead).min(duration)
+}
+
+fn audio_is_done(
+    has_audio: bool,
+    has_sink: bool,
+    audio_eof: bool,
+    buffered_frames: usize,
+) -> bool {
+    !has_audio || !has_sink || (audio_eof && buffered_frames == 0)
 }
 
 fn capped_video_output_size(viewport: VideoSize, video: VideoSize) -> VideoSize {
@@ -998,7 +1074,9 @@ pub(crate) fn run_engine_worker(
         state.pump_audio();
         let wait = state.pump_video(&slots.frame, &slots.native, &slots.status);
 
-        if last_status.elapsed() >= STATUS_INTERVAL {
+        let clock_speed_changed =
+            (state.clock_speed() - state.last_published_clock_speed).abs() > 1e-3;
+        if clock_speed_changed || last_status.elapsed() >= STATUS_INTERVAL {
             state.publish_status(&slots.status, None);
             last_status = Instant::now();
         }
@@ -1013,8 +1091,59 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use super::capped_video_output_size;
+    use super::{
+        audio_is_done, capped_video_output_size, estimate_buffered_end, stream::BufferProgress,
+    };
     use crate::{HdrCapabilities, Player, TransferKind, VideoSize};
+
+    #[test]
+    fn buffered_end_uses_real_stream_ratio_and_reaches_duration_on_eof() {
+        let full = estimate_buffered_end(
+            20.0,
+            100.0,
+            BufferProgress {
+                read_pos: 20_000_000,
+                queued_bytes: 5_000_000,
+                total_len: Some(100_000_000),
+                eof: true,
+            },
+        );
+        assert_eq!(full, 100.0);
+
+        let mid = estimate_buffered_end(
+            20.0,
+            100.0,
+            BufferProgress {
+                read_pos: 20_000_000,
+                queued_bytes: 16_000_000,
+                total_len: Some(100_000_000),
+                eof: false,
+            },
+        );
+        assert!((mid - 36.0).abs() < 1e-6);
+
+        // Low-bitrate stream: 16 MiB out of 40 MiB over 120s is 48s ahead, not capped at 20s.
+        let low_bitrate = estimate_buffered_end(
+            0.0,
+            120.0,
+            BufferProgress {
+                read_pos: 0,
+                queued_bytes: 16_000_000,
+                total_len: Some(40_000_000),
+                eof: false,
+            },
+        );
+        assert!((low_bitrate - 48.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn audio_done_waits_for_eof_and_drained_ring() {
+        assert!(audio_is_done(false, false, false, 0));
+        assert!(audio_is_done(true, false, false, 0));
+        assert!(!audio_is_done(true, true, false, 0));
+        assert!(!audio_is_done(true, true, true, 512));
+        assert!(audio_is_done(true, true, true, 0));
+    }
 
     #[test]
     fn caps_video_dmabuf_to_source_resolution_while_preserving_viewport_aspect() {
