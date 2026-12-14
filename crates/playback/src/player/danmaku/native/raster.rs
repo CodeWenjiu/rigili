@@ -6,10 +6,13 @@ use cosmic_text::{
 };
 
 use super::atlas::ATLAS_WIDTH;
+use super::super::outline_color_rgb;
 
 const LINE_HEIGHT: f32 = 1.2;
 const PAD_X: u32 = 2;
 const PAD_Y: u32 = 4;
+const STROKE_LOGICAL_RADIUS: f32 = 1.25;
+const STROKE_ALPHA: u32 = 225;
 const SWASH_RESET_THRESHOLD: usize = 2048;
 
 struct StaticFont(&'static [u8]);
@@ -36,6 +39,8 @@ pub(super) struct StripRasterizer {
     shape_scratch: ShapeBuffer,
     layout_lines: Vec<LayoutLine>,
     pixels: Vec<u8>,
+    alpha_mask: Vec<u8>,
+    stroke_mask: Vec<u8>,
     primary_family: String,
     ascent_ratio: f32,
     descent_ratio: f32,
@@ -82,6 +87,8 @@ impl StripRasterizer {
             shape_scratch: ShapeBuffer::default(),
             layout_lines: Vec::with_capacity(1),
             pixels: Vec::new(),
+            alpha_mask: Vec::new(),
+            stroke_mask: Vec::new(),
             primary_family: embedded_family,
             ascent_ratio,
             descent_ratio,
@@ -165,23 +172,109 @@ impl StripRasterizer {
             self.shape_and_layout(line_text, &attrs_list, physical_font_size);
         }
 
+        let stroke_radius = (STROKE_LOGICAL_RADIUS * scale).clamp(1.0, 4.0);
+        let stroke_r = (stroke_radius + 0.5).floor() as i32;
+        let pad_x = (stroke_r as u32 + 2).max(PAD_X);
+        let pad_y = (stroke_r as u32 + 2).max(PAD_Y);
+
         let line = self.layout_lines.first()?;
         let logical_width = line.w / scale;
-        let width = ((line.w.ceil() as u32) + PAD_X * 2)
-            .clamp(1, ATLAS_WIDTH);
-        let height = (physical_line_height as u32) + PAD_Y * 2;
+        let width = ((line.w.ceil() as u32) + pad_x * 2).clamp(1, ATLAS_WIDTH);
+        let height = (physical_line_height as u32) + pad_y * 2;
         if height == 0 {
             return None;
         }
 
-        let byte_len = (width as usize) * (height as usize) * 4;
+        let pixel_count = (width as usize) * (height as usize);
         self.pixels.clear();
-        self.pixels.resize(byte_len, 0);
+        self.pixels.resize(pixel_count * 4, 0);
+        self.alpha_mask.clear();
+        self.alpha_mask.resize(pixel_count, 0);
+        self.stroke_mask.clear();
+        self.stroke_mask.resize(pixel_count, 0);
 
         let ascent = self.ascent_ratio * physical_font_size;
         let descent = self.descent_ratio * physical_font_size;
         let padding_top = (physical_line_height - ascent - descent) * 0.5;
-        let baseline_y = (PAD_Y as f32 + padding_top + ascent).round() as i32;
+        let baseline_y = (pad_y as f32 + padding_top + ascent).round() as i32;
+
+        let w_usize = width as usize;
+        let stride = w_usize * 4;
+        let max_x = width as i32;
+        let max_y = height as i32;
+
+        for glyph in &line.glyphs {
+            if is_up && glyph.start < prefix.len() {
+                continue;
+            }
+            let physical = glyph.physical((pad_x as f32, 0.0), 1.0);
+            let Some(image) = self.swash.get_image(&mut self.font_system, physical.cache_key)
+            else {
+                continue;
+            };
+            let gx = physical.x + image.placement.left;
+            let gy = baseline_y + physical.y - image.placement.top;
+            let gw = image.placement.width as i32;
+            let gh = image.placement.height as i32;
+            if gw <= 0 || gh <= 0 {
+                continue;
+            }
+            match image.content {
+                SwashContent::Mask => {
+                    for row in 0..gh {
+                        let dy = gy + row;
+                        if dy < 0 || dy >= max_y {
+                            continue;
+                        }
+                        let src_row = (row * gw) as usize;
+                        let dst_row = dy as usize * w_usize;
+                        for col in 0..gw {
+                            let dx = gx + col;
+                            if dx < 0 || dx >= max_x {
+                                continue;
+                            }
+                            let alpha = image.data[src_row + col as usize];
+                            let slot = &mut self.alpha_mask[dst_row + dx as usize];
+                            if alpha > *slot {
+                                *slot = alpha;
+                            }
+                        }
+                    }
+                }
+                SwashContent::Color => {
+                    for row in 0..gh {
+                        let dy = gy + row;
+                        if dy < 0 || dy >= max_y {
+                            continue;
+                        }
+                        let src_row = (row * gw) as usize * 4;
+                        let dst_row = dy as usize * w_usize;
+                        for col in 0..gw {
+                            let dx = gx + col;
+                            if dx < 0 || dx >= max_x {
+                                continue;
+                            }
+                            let alpha = image.data[src_row + col as usize * 4 + 3];
+                            let slot = &mut self.alpha_mask[dst_row + dx as usize];
+                            if alpha > *slot {
+                                *slot = alpha;
+                            }
+                        }
+                    }
+                }
+                SwashContent::SubpixelMask => {}
+            }
+        }
+
+        dilate_circular(
+            &self.alpha_mask,
+            &mut self.stroke_mask,
+            max_x,
+            max_y,
+            stroke_radius,
+            stroke_r,
+        );
+        paint_outline(&self.stroke_mask, &mut self.pixels, outline_color_rgb(color_rgb));
 
         if is_up {
             let prefix_end = line
@@ -190,25 +283,21 @@ impl StripRasterizer {
                 .filter(|glyph| glyph.start < prefix.len())
                 .map(|glyph| glyph.x + glyph.w)
                 .fold(0.0f32, f32::max);
-            let bg_x0 = PAD_X as usize;
-            let bg_x1 = (PAD_X + prefix_end.ceil() as u32).min(width) as usize;
-            let bg_y0 = PAD_Y as usize;
-            let bg_y1 = (PAD_Y + physical_line_height as u32).min(height) as usize;
+            let bg_x0 = pad_x as usize;
+            let bg_x1 = (pad_x + prefix_end.ceil() as u32).min(width) as usize;
+            let bg_y0 = pad_y as usize;
+            let bg_y1 = (pad_y + physical_line_height as u32).min(height) as usize;
             fill_premultiplied_rect(
                 &mut self.pixels,
-                width as usize,
+                w_usize,
                 bg_x0..bg_x1,
                 bg_y0..bg_y1,
                 badge_bg,
             );
         }
 
-        let stride = width as usize * 4;
-        let max_x = width as i32;
-        let max_y = height as i32;
-
         for glyph in &line.glyphs {
-            let physical = glyph.physical((PAD_X as f32, 0.0), 1.0);
+            let physical = glyph.physical((pad_x as f32, 0.0), 1.0);
             let color = glyph.color_opt.unwrap_or(main_color);
             let Some(image) = self.swash.get_image(&mut self.font_system, physical.cache_key)
             else {
@@ -296,8 +385,8 @@ impl StripRasterizer {
             width,
             height,
             logical_width,
-            pad_x: PAD_X as f32,
-            pad_y: PAD_Y as f32,
+            pad_x: pad_x as f32,
+            pad_y: pad_y as f32,
         })
     }
 
@@ -321,6 +410,71 @@ impl StripRasterizer {
             None,
             Hinting::Enabled,
         );
+    }
+}
+
+fn dilate_circular(
+    src: &[u8],
+    dst: &mut [u8],
+    width: i32,
+    height: i32,
+    radius: f32,
+    r: i32,
+) {
+    let mut kernel = [(0i32, 0i32, 0u32); 81];
+    let mut kernel_len = 0usize;
+    for oy in -r..=r {
+        for ox in -r..=r {
+            let dist = ((ox * ox + oy * oy) as f32).sqrt();
+            let weight = ((radius + 0.5 - dist).clamp(0.0, 1.0) * 255.0).round() as u32;
+            if weight > 0 && kernel_len < kernel.len() {
+                kernel[kernel_len] = (ox, oy, weight);
+                kernel_len += 1;
+            }
+        }
+    }
+
+    let w = width as usize;
+    for y in 0..height {
+        let row = y as usize * w;
+        for x in 0..width {
+            let a = src[row + x as usize] as u32;
+            if a == 0 {
+                continue;
+            }
+            for &(ox, oy, weight) in &kernel[..kernel_len] {
+                let nx = x + ox;
+                let ny = y + oy;
+                if nx < 0 || nx >= width || ny < 0 || ny >= height {
+                    continue;
+                }
+                let cov = ((a * weight + 127) / 255) as u8;
+                let slot = &mut dst[ny as usize * w + nx as usize];
+                if cov > *slot {
+                    *slot = cov;
+                }
+            }
+        }
+    }
+}
+
+fn paint_outline(mask: &[u8], pixels: &mut [u8], outline_rgb: u32) {
+    let r = (outline_rgb >> 16) & 0xff;
+    let g = (outline_rgb >> 8) & 0xff;
+    let b = outline_rgb & 0xff;
+    for (index, &cov) in mask.iter().enumerate() {
+        if cov == 0 {
+            continue;
+        }
+        let sa = (cov as u32 * STROKE_ALPHA + 127) / 255;
+        if sa == 0 {
+            continue;
+        }
+        let dst = index * 4;
+        pixels[dst] = ((r * sa + 127) / 255) as u8;
+        pixels[dst + 1] = ((g * sa + 127) / 255) as u8;
+        pixels[dst + 2] = ((b * sa + 127) / 255) as u8;
+        pixels[dst + 3] = sa as u8;
     }
 }
 
@@ -409,5 +563,46 @@ mod tests {
             .rasterize("hello\nworld\r\n!", 17.5, 1.0, 0x00ff_ffff, false, [0; 4], [255; 4])
             .expect("strip");
         assert!(strip.width > 20);
+    }
+
+    #[test]
+    fn outlines_bright_text_in_black_and_dark_text_in_white() {
+        let mut raster = StripRasterizer::new("LXGW Neo XiHei");
+
+        let white_strip = raster
+            .rasterize("弹幕", 17.5, 1.0, 0x00ff_ffff, false, [0; 4], [255; 4])
+            .expect("white strip");
+        let has_black_outline = white_strip
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|&[r, g, b, a]| a > 100 && r < 16 && g < 16 && b < 16);
+        assert!(has_black_outline, "bright text must receive a dark outline");
+
+        let black_strip = raster
+            .rasterize("弹幕", 17.5, 1.0, 0x0000_0000, false, [0; 4], [255; 4])
+            .expect("black strip");
+        let has_white_outline = black_strip
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|&[r, g, b, a]| a > 100 && r == a && g == a && b == a);
+        assert!(has_white_outline, "dark text must receive a light outline");
+
+        let red_strip = raster
+            .rasterize("前方高能", 17.5, 1.0, 0x00fe_0302, false, [0; 4], [255; 4])
+            .expect("red strip");
+        let red_has_black_outline = red_strip
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|&[r, g, b, a]| a > 100 && r < 16 && g < 16 && b < 16);
+        assert!(
+            red_has_black_outline,
+            "Bilibili red danmaku must keep a black outline"
+        );
     }
 }

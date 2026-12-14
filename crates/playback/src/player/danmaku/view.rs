@@ -118,6 +118,7 @@ struct ShapeKey {
 struct ShapedDanmaku {
     key: ShapeKey,
     width: f32,
+    outline: ShapedLine,
     main: ShapedLine,
 }
 
@@ -284,6 +285,16 @@ fn paint(
             }
 
             let line_height = px(item.font_size * LINE_HEIGHT);
+            for (dx, dy) in [(-1., 0.), (1., 0.), (0., -1.), (0., 1.)] {
+                let _ = shaped.outline.paint(
+                    glyph_origin(area, x + dx, item.top + dy),
+                    line_height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
             let _ = shaped.main.paint(
                 glyph_origin(area, x, item.top),
                 line_height,
@@ -316,11 +327,36 @@ fn shape(
     let font_size = px(key.font_size);
     let main_color: Hsla = rgb(key.color).into();
     let main_color = main_color.opacity(key.opacity);
+    let outline_color: Hsla = rgb(super::outline_color_rgb(key.color)).into();
+    let outline_color = outline_color.opacity(key.opacity * 0.85);
     let main_font = font(font_family.clone());
-    let main = if key.up {
+    let (outline, main) = if key.up {
         let prefix = " UP ";
         let run_text = SharedString::from(format!("{prefix}{text}"));
-        window.text_system().shape_line(
+        let outline = window.text_system().shape_line(
+            run_text.clone(),
+            font_size,
+            &[
+                TextRun {
+                    len: prefix.len(),
+                    font: main_font.clone(),
+                    color: Hsla::transparent_black(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                },
+                TextRun {
+                    len: run_text.len() - prefix.len(),
+                    font: main_font.clone(),
+                    color: outline_color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                },
+            ],
+            None,
+        );
+        let main = window.text_system().shape_line(
             run_text.clone(),
             font_size,
             &[
@@ -342,18 +378,27 @@ fn shape(
                 },
             ],
             None,
-        )
+        );
+        (outline, main)
     } else {
-        window.text_system().shape_line(
+        let outline = window.text_system().shape_line(
+            text.clone(),
+            font_size,
+            &[run(&text, font_family, outline_color)],
+            None,
+        );
+        let main = window.text_system().shape_line(
             text.clone(),
             font_size,
             &[run(&text, font_family, main_color)],
             None,
-        )
+        );
+        (outline, main)
     };
     ShapedDanmaku {
         key,
         width: f32::from(main.width()),
+        outline,
         main,
     }
 }

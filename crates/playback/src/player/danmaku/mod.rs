@@ -36,6 +36,19 @@ const THUMBS_UP_FILLED: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" widt
 // would hang it outside the video.
 const DANMAKU_LIKE_SPACE: f32 = 88.;
 const DANMAKU_LIKE_GAP: f32 = 6.;
+const DARK_OUTLINE_LUMA_THRESHOLD: f32 = 45.;
+
+fn outline_color_rgb(color_rgb: u32) -> u32 {
+    let r = f32::from(((color_rgb >> 16) & 0xff) as u8);
+    let g = f32::from(((color_rgb >> 8) & 0xff) as u8);
+    let b = f32::from((color_rgb & 0xff) as u8);
+    let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if luminance < DARK_OUTLINE_LUMA_THRESHOLD {
+        0x00ff_ffff
+    } else {
+        0x0000_0000
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LikeSide {
