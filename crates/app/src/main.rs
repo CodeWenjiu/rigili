@@ -120,12 +120,17 @@ fn watch_memory() {
             use std::io::Read as _;
 
             let mut tick = 0u64;
+            let mut vram_peak_mb = 0u64;
             let mut status = String::with_capacity(2048);
+            let mut fdinfo = String::with_capacity(1024);
+            let mut seen_clients = Vec::with_capacity(8);
             loop {
                 status.clear();
                 if let Ok(mut file) = std::fs::File::open("/proc/self/status") {
                     let _ = file.read_to_string(&mut status);
                 }
+                let vram_mb = read_drm_vram_mb(&mut fdinfo, &mut seen_clients);
+                vram_peak_mb = vram_peak_mb.max(vram_mb);
                 let mut commit = 0usize;
                 let mut peak_commit = 0usize;
                 // SAFETY: `mi_process_info` only writes the counters it is
@@ -145,6 +150,8 @@ fn watch_memory() {
                 let snapshot = rigili_monitor::MemorySnapshot {
                     rss_mb: status_kb(&status, "VmRSS:") / 1024,
                     rss_peak_mb: status_kb(&status, "VmHWM:") / 1024,
+                    vram_mb,
+                    vram_peak_mb,
                     swap_mb: status_kb(&status, "VmSwap:") / 1024,
                     threads: status_kb(&status, "Threads:"),
                     mimalloc_mb: commit as u64 / (1024 * 1024),
@@ -157,9 +164,11 @@ fn watch_memory() {
                     }
                     rigili_monitor::monitor!(
                         "mem",
-                        "rss={}MB hwm={}MB swap={}MB threads={} mimalloc={}MB peak={}MB",
+                        "rss={}MB hwm={}MB vram={}MB vram_peak={}MB swap={}MB threads={} mimalloc={}MB peak={}MB",
                         snapshot.rss_mb,
                         snapshot.rss_peak_mb,
+                        snapshot.vram_mb,
+                        snapshot.vram_peak_mb,
                         snapshot.swap_mb,
                         snapshot.threads,
                         snapshot.mimalloc_mb,
@@ -180,6 +189,78 @@ fn status_kb(status: &str, name: &str) -> u64 {
         .and_then(|rest| rest.split_whitespace().next())
         .and_then(|value| value.parse().ok())
         .unwrap_or_default()
+}
+
+fn read_drm_vram_mb(buf: &mut String, seen_clients: &mut Vec<u64>) -> u64 {
+    use std::io::Read as _;
+
+    seen_clients.clear();
+    let Ok(entries) = std::fs::read_dir("/proc/self/fdinfo") else {
+        return 0;
+    };
+    let mut total_bytes = 0u64;
+    for entry in entries.flatten() {
+        buf.clear();
+        let Ok(mut file) = std::fs::File::open(entry.path()) else {
+            continue;
+        };
+        if file.read_to_string(buf).is_err() {
+            continue;
+        }
+        if let Some((client_id, bytes)) = parse_drm_fdinfo(buf)
+            && !seen_clients.contains(&client_id)
+        {
+            seen_clients.push(client_id);
+            total_bytes = total_bytes.saturating_add(bytes);
+        }
+    }
+    total_bytes / (1024 * 1024)
+}
+
+fn parse_drm_fdinfo(content: &str) -> Option<(u64, u64)> {
+    let mut client_id = None;
+    let mut resident_bytes = 0u64;
+    let mut has_resident = false;
+    let mut memory_bytes = 0u64;
+
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("drm-client-id:") {
+            client_id = rest.trim().parse().ok();
+        } else if let Some(rest) = line.strip_prefix("drm-resident-") {
+            if let Some((_, value)) = rest.split_once(':') {
+                has_resident = true;
+                resident_bytes = resident_bytes.saturating_add(parse_drm_size_bytes(value));
+            }
+        } else if let Some(rest) = line.strip_prefix("drm-memory-")
+            && let Some((_, value)) = rest.split_once(':')
+        {
+            memory_bytes = memory_bytes.saturating_add(parse_drm_size_bytes(value));
+        }
+    }
+
+    client_id.map(|id| {
+        (
+            id,
+            if has_resident {
+                resident_bytes
+            } else {
+                memory_bytes
+            },
+        )
+    })
+}
+
+fn parse_drm_size_bytes(value: &str) -> u64 {
+    let mut parts = value.split_whitespace();
+    let Some(num) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+        return 0;
+    };
+    match parts.next() {
+        Some("KiB") => num.saturating_mul(1024),
+        Some("MiB") => num.saturating_mul(1024 * 1024),
+        Some("GiB") => num.saturating_mul(1024 * 1024 * 1024),
+        _ => num,
+    }
 }
 
 #[cfg(feature = "heap-profile")]
@@ -251,3 +332,38 @@ fn install_diagnostics() {
 
 #[cfg(not(feature = "video-monitor"))]
 fn install_diagnostics() {}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_drm_fdinfo, parse_drm_size_bytes};
+
+    #[test]
+    fn parses_drm_size_units() {
+        assert_eq!(parse_drm_size_bytes("0"), 0);
+        assert_eq!(parse_drm_size_bytes("5124 KiB"), 5124 * 1024);
+        assert_eq!(parse_drm_size_bytes("12 MiB"), 12 * 1024 * 1024);
+        assert_eq!(parse_drm_size_bytes("2 GiB"), 2 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn parses_i915_and_amdgpu_drm_fdinfo() {
+        let i915 = "\
+drm-driver:\ti915
+drm-client-id:\t11224
+drm-resident-stolen-local0:\t0
+drm-resident-system0:\t337508 KiB
+drm-total-system0:\t347764 KiB
+";
+        assert_eq!(parse_drm_fdinfo(i915), Some((11224, 337_508 * 1024)));
+
+        let legacy = "\
+drm-driver:\tamdgpu
+drm-client-id:\t42
+drm-memory-vram:\t128 MiB
+drm-memory-gtt:\t16 MiB
+";
+        assert_eq!(parse_drm_fdinfo(legacy), Some((42, 144 * 1024 * 1024)));
+
+        assert_eq!(parse_drm_fdinfo("pos:\t0\nflags:\t02000002\n"), None);
+    }
+}

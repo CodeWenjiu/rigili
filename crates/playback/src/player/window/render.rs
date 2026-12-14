@@ -328,7 +328,7 @@ impl Render for PlayerWindow {
                         cx,
                         "播放器快捷键",
                         rows,
-                        rigili_monitor::memory_details(),
+                        rigili_monitor::memory_details,
                     );
                 }),
             )

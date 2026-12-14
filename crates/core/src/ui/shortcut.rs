@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use gpui_kit::component::dialog::Cancel;
 use gpui_kit::component::*;
 use gpui_kit::prelude::*;
@@ -27,9 +29,9 @@ pub fn open_shortcut_help(
     cx: &mut App,
     title: &'static str,
     rows: Vec<(String, String)>,
-    memory: Option<String>,
+    memory: impl Fn() -> Option<String> + 'static,
 ) {
-    let help = cx.new(|cx| ShortcutHelp::new(rows, memory, cx));
+    let help = cx.new(|cx| ShortcutHelp::new(rows, memory, window, cx));
     window.open_dialog(cx, move |dialog, _, _| {
         dialog.title(title).w(px(560.)).child(help.clone())
     });
@@ -76,15 +78,40 @@ struct ShortcutHelp {
     focus_once: bool,
     rows: Vec<(String, String)>,
     memory: Option<String>,
+    _refresh: Task<()>,
 }
 
 impl ShortcutHelp {
-    fn new(rows: Vec<(String, String)>, memory: Option<String>, cx: &mut Context<Self>) -> Self {
+    fn new(
+        rows: Vec<(String, String)>,
+        memory: impl Fn() -> Option<String> + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let initial = memory();
+        let refresh = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(1))
+                    .await;
+                let next = memory();
+                let updated = this.update(cx, |help, cx| {
+                    if help.memory != next {
+                        help.memory = next;
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        });
         Self {
             focus: cx.focus_handle(),
             focus_once: true,
             rows,
-            memory,
+            memory: initial,
+            _refresh: refresh,
         }
     }
 }

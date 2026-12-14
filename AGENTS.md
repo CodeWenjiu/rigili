@@ -77,7 +77,7 @@ just run-heap-profile                                     # dhat 堆剖析，退
 日志异步写入 `$XDG_DATA_HOME/rigili/monitor.log`（`RIGILI_DATA_DIR` 可改），权限 0600；
 每 30 秒一行 `mem:`，记录 RSS、峰值 RSS、swap、线程数、mimalloc 提交量（Linux 上是估计值，
 可能高于 RSS）与峰值，用来观察趋势；不要直接用 RSS 减 mimalloc 归因。内存采样现在始终运行，
-在主界面按 `?` 打开快捷键界面，右下角会显示当前 RSS 与峰值 RSS；
+在主界面或播放器按 `?` 打开快捷键界面，右下角会实时显示当前/峰值 RSS 与核显/显存占用；
 monitor 构建另有上述 30 秒日志。
 `heap-profile` 构建用 dhat 替换全局分配器，快捷键界面会标注 dhat，属正常；
 正常关闭窗口后堆剖析写入 `$XDG_DATA_HOME/rigili/dhat-heap.json`，不要用 `kill` 结束进程。

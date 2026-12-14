@@ -203,7 +203,7 @@ pub(crate) fn open_help(window: &mut Window, cx: &mut App) {
         cx,
         "主界面快捷键",
         shortcuts,
-        rigili_monitor::memory_details(),
+        rigili_monitor::memory_details,
     );
 }
 
