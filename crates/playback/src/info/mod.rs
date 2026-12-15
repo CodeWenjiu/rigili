@@ -625,11 +625,6 @@ impl InfoPanel {
             } else {
                 self.related_selection = Some(next as usize);
             }
-        } else if delta > 0 {
-            self.intro_selected = true;
-        } else if !self.related.is_empty() {
-            let last = self.related.len() - 1;
-            self.related_selection = Some(last);
         } else {
             self.intro_selected = true;
         }
@@ -1140,6 +1135,90 @@ mod tests {
         assert_eq!(InfoTab::Comments.step(1), Some(InfoTab::Playlist));
         assert_eq!(InfoTab::Playlist.step(-1), Some(InfoTab::Comments));
         assert_eq!(InfoTab::Playlist.step(1), None);
+    }
+
+    #[gpui_kit::test]
+    fn switching_from_focused_comments_to_unrendered_info_stays_at_intro(cx: &mut TestAppContext) {
+        use super::InfoTab;
+        use rigili_bilibili::Comment;
+
+        cx.update(gpui_kit::init);
+        cx.update(rigili_core::image_cache::init);
+        cx.update(rigili_core::client::init);
+        let (window, panel) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(500.), px(500.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    let selections = InfoSelections::new(window, cx);
+                    cx.new(|cx| InfoPanel::new(selections, cx))
+                },
+            )
+            .expect("open info panel window")
+        });
+
+        let info = VideoInfo {
+            bvid: "BV1".into(),
+            aid: 1,
+            cid: 1,
+            title: "title".into(),
+            desc: "description".into(),
+            duration: 60,
+            pages: vec![VideoPage {
+                cid: 1,
+                page: 1,
+                part: String::new(),
+                duration: 60,
+            }],
+            ..Default::default()
+        };
+        let related: Vec<RecommendVideo> = (0..40)
+            .map(|index| RecommendVideo {
+                bvid: format!("BVrel{index}"),
+                cid: index + 1,
+                title: format!("related {index}"),
+                ..Default::default()
+            })
+            .collect();
+
+        panel.update(cx, |panel, cx| {
+            panel.set(info, 1, cx);
+            panel.set_related(related, cx);
+            panel.tab = InfoTab::Comments;
+            panel.comments = vec![Comment {
+                rpid: 1,
+                ..Default::default()
+            }];
+            panel.comments_list.reset(2);
+            panel.comments_loaded = true;
+            panel.focus_comments(cx);
+        });
+        draw(cx, window);
+
+        cx.update_window(window, |_, window, cx| {
+            assert!(panel.read(cx).comments_focused(window));
+            panel.update(cx, |panel, cx| panel.show_tab(InfoTab::Info, window, cx));
+        })
+        .expect("switch from comments to info");
+        draw(cx, window);
+        draw(cx, window);
+
+        panel.read_with(cx, |panel, _| {
+            assert!(panel.intro_selected);
+            assert_eq!(panel.related_selection, None);
+            assert_eq!(panel.info_list.logical_scroll_top().item_ix, 0);
+            let intro = panel
+                .info_list
+                .bounds_for_item(0)
+                .expect("intro row should be visible at the top");
+            assert_eq!(intro.top(), panel.info_list.viewport_bounds().top());
+        });
     }
 
     fn draw(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle) {

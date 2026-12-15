@@ -377,8 +377,14 @@ impl InfoPanel {
         if count == previous {
             return;
         }
-        let keep = previous.min(count).saturating_sub(1);
-        self.info_list.splice(keep..previous, count - keep);
+        if previous == 0 {
+            // `splice(0..0, count)` shifts a pre-existing scroll anchor at 0
+            // past the inserted rows to the end of the list.
+            self.info_list.reset(count);
+        } else {
+            let keep = previous.min(count).saturating_sub(1);
+            self.info_list.splice(keep..previous, count - keep);
+        }
         if self.related.is_empty() {
             return;
         }
