@@ -92,12 +92,19 @@ pub(super) enum InfoTab {
 }
 
 impl InfoTab {
+    const ALL: [Self; 3] = [Self::Info, Self::Comments, Self::Playlist];
+
     pub(super) fn index(self) -> usize {
         match self {
             Self::Info => 0,
             Self::Comments => 1,
             Self::Playlist => 2,
         }
+    }
+
+    pub(super) fn step(self, delta: isize) -> Option<Self> {
+        let next = self.index().checked_add_signed(delta)?;
+        Self::ALL.get(next).copied()
     }
 }
 
@@ -1121,6 +1128,18 @@ mod tests {
             opened.borrow().last(),
             Some(&(7, "related up".to_owned()))
         );
+    }
+
+    #[test]
+    fn info_tabs_step_and_stop_at_edges() {
+        use super::InfoTab;
+
+        assert_eq!(InfoTab::Info.step(-1), None);
+        assert_eq!(InfoTab::Info.step(1), Some(InfoTab::Comments));
+        assert_eq!(InfoTab::Comments.step(-1), Some(InfoTab::Info));
+        assert_eq!(InfoTab::Comments.step(1), Some(InfoTab::Playlist));
+        assert_eq!(InfoTab::Playlist.step(-1), Some(InfoTab::Comments));
+        assert_eq!(InfoTab::Playlist.step(1), None);
     }
 
     fn draw(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle) {

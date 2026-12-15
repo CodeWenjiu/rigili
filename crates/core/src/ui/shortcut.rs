@@ -18,7 +18,7 @@ actions!(
 /// Registers the help dialog's key handling once per application.
 pub fn init_shortcut_help(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("e", Cancel, Some("Dialog && !Input")),
+        KeyBinding::new("b", Cancel, Some("Dialog && !Input")),
         KeyBinding::new("enter", NoAction, Some(HELP_CONTEXT)),
         KeyBinding::new("escape", NoAction, Some(HELP_CONTEXT)),
     ]);
@@ -136,7 +136,7 @@ impl Render for ShortcutHelp {
             .on_key_down(cx.listener(|_, event: &KeyDownEvent, window, cx| {
                 let modifiers = event.keystroke.modifiers;
                 let plain = !modifiers.control && !modifiers.alt && !modifiers.platform;
-                let back = event.keystroke.key == "e"
+                let back = event.keystroke.key == "b"
                     || event.keystroke.key == "?"
                     || event.keystroke.key_char.as_deref() == Some("?");
                 if plain && back {
@@ -182,7 +182,7 @@ impl Render for ShortcutHelp {
                     .pt_2()
                     .text_xs()
                     .text_color(muted)
-                    .child("按 E 返回")
+                    .child("按 B 返回")
                     .when_some(self.memory.clone(), |this, memory| this.child(memory)),
             )
     }
@@ -213,7 +213,7 @@ mod tests {
     fn help_swallows_dialog_enter_and_escape_but_back_closes() {
         let keymap = Keymap::new(vec![
             KeyBinding::new("escape", Cancel, Some("Dialog")),
-            KeyBinding::new("e", Cancel, Some("Dialog && !Input")),
+            KeyBinding::new("b", Cancel, Some("Dialog && !Input")),
             KeyBinding::new("enter", NoAction, Some(HELP_CONTEXT)),
             KeyBinding::new("escape", NoAction, Some(HELP_CONTEXT)),
         ]);
@@ -233,7 +233,7 @@ mod tests {
         }
 
         let (bindings, _) =
-            keymap.bindings_for_input(&[Keystroke::parse("e").expect("keystroke")], &stack);
+            keymap.bindings_for_input(&[Keystroke::parse("b").expect("keystroke")], &stack);
         assert_eq!(bindings.len(), 1);
         assert!(bindings[0].action().partial_eq(&Cancel));
     }

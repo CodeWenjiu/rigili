@@ -41,6 +41,10 @@ actions!(
         LikeVideo,
         /// 开关信息栏
         TogglePanel,
+        /// 上一个信息栏标签
+        PreviousInfoTab,
+        /// 下一个信息栏标签
+        NextInfoTab,
         /// 评论
         ToggleComments,
         /// 播放列表
@@ -83,8 +87,6 @@ actions!(
         PlayPlaylistEntry,
         /// 移出播放列表
         RemovePlaylistEntry,
-        /// 从此处开分支
-        StartPlaylistBranch,
         /// 上一条评论
         PreviousComment,
         /// 下一条评论
@@ -200,9 +202,19 @@ const COMMANDS: &[Command] = &[
         action: || Box::new(TogglePlaylist),
     },
     Command {
-        keys: "z",
+        keys: "p",
         context: PLAYER,
         action: || Box::new(TogglePanel),
+    },
+    Command {
+        keys: "[",
+        context: PLAYER,
+        action: || Box::new(PreviousInfoTab),
+    },
+    Command {
+        keys: "]",
+        context: PLAYER,
+        action: || Box::new(NextInfoTab),
     },
     Command {
         keys: "/",
@@ -300,11 +312,6 @@ const COMMANDS: &[Command] = &[
         action: || Box::new(RemovePlaylistEntry),
     },
     Command {
-        keys: "b",
-        context: PLAYLIST,
-        action: || Box::new(StartPlaylistBranch),
-    },
-    Command {
         keys: "k",
         context: COMMENTS,
         action: || Box::new(PreviousComment),
@@ -360,7 +367,7 @@ const COMMANDS: &[Command] = &[
         action: || Box::new(rigili_core::ShowShortcuts),
     },
     Command {
-        keys: "e",
+        keys: "b",
         context: PLAYER,
         action: || Box::new(CloseCommentThread),
     },
@@ -462,7 +469,7 @@ mod tests {
     #[test]
     fn list_commands_only_apply_in_their_own_context() {
         let player = KeyContext::parse(PLAYER).expect("player context");
-        for (context, expected) in [(COMMENTS, 7), (PLAYLIST, 7), (RELATED, 6)] {
+        for (context, expected) in [(COMMENTS, 7), (PLAYLIST, 6), (RELATED, 6)] {
             let panel = KeyContext::parse(context).expect("panel context");
             let commands = COMMANDS
                 .iter()
@@ -503,20 +510,18 @@ mod tests {
     #[test]
     fn focused_panel_bindings_outrank_the_player_bindings() {
         let player = KeyContext::parse(PLAYER).expect("player context");
-        for (keys, context) in [("a", RELATED), ("e", INFO)] {
-            let panel = KeyContext::parse(context).expect("panel context");
-            let stack = [player.clone(), panel];
-            let depth = |context: &str| {
-                COMMANDS
-                    .iter()
-                    .find(|command| command.keys == keys && command.context == context)
-                    .map(|command| binding_predicate(command.context).depth_of(&stack))
-                    .expect("binding")
-                    .expect("context depth")
-            };
+        let panel = KeyContext::parse(RELATED).expect("panel context");
+        let stack = [player, panel];
+        let depth = |context: &str| {
+            COMMANDS
+                .iter()
+                .find(|command| command.keys == "a" && command.context == context)
+                .map(|command| binding_predicate(command.context).depth_of(&stack))
+                .expect("binding")
+                .expect("context depth")
+        };
 
-            assert!(depth(context) > depth(PLAYER), "{keys}");
-        }
+        assert!(depth(RELATED) > depth(PLAYER));
     }
 
     #[gpui_kit::test]
@@ -557,7 +562,10 @@ mod tests {
         assert_eq!(label("c"), "评论");
         assert_eq!(label("v"), "播放列表");
         assert_eq!(label("t"), "字幕开关");
-        assert_eq!(label("z"), "开关信息栏");
+        assert_eq!(label("p"), "开关信息栏");
+        assert_eq!(label("["), "上一个信息栏标签");
+        assert_eq!(label("]"), "下一个信息栏标签");
+        assert_eq!(label("b"), "返回上一级");
     }
 
     #[gpui_kit::test]

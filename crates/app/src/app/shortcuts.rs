@@ -155,7 +155,7 @@ const COMMANDS: &[Command] = &[
         action: || Box::new(AddSelectedToPlaylist),
     },
     Command {
-        keys: "e",
+        keys: "b",
         context: MAIN,
         action: || Box::new(Back),
     },
@@ -277,7 +277,7 @@ mod tests {
         assert_eq!(
             keys,
             BTreeSet::from([
-                "1", "2", "r", "s", "e", "!", "@", "[", "]", "{", "}", "?", "/", "i", "h", "j", "k", "l",
+                "1", "2", "r", "s", "b", "!", "@", "[", "]", "{", "}", "?", "/", "i", "h", "j", "k", "l",
                 "o", "shift-o", "a", "n"
             ])
         );

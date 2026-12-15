@@ -725,6 +725,26 @@ impl PlayerWindow {
         cx.notify();
     }
 
+    pub(crate) fn step_info_tab(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tab().is_live {
+            return;
+        }
+        let current = self.tab().info.read(cx).tab();
+        let Some(next) = current.step(delta) else {
+            return;
+        };
+        self.show_info = true;
+        self.tab()
+            .info
+            .update(cx, |info, cx| info.show_tab(next, window, cx));
+        cx.notify();
+    }
+
     fn close_comment_thread(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let visible = self.show_info
             && !self.tab().is_live
@@ -848,13 +868,6 @@ impl PlayerWindow {
     fn play_selected_playlist(&mut self, cx: &mut Context<Self>) {
         let info = self.tab().info.clone();
         info.update(cx, |info, cx| info.play_selected_playlist(cx));
-    }
-
-    fn start_playlist_branch(&mut self, cx: &mut Context<Self>) {
-        let info = self.tab().info.clone();
-        info.update(cx, |info, cx| {
-            info.start_playlist_branch(cx);
-        });
     }
 
     fn remove_selected_playlist(&mut self, cx: &mut Context<Self>) {

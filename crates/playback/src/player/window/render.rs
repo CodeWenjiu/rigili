@@ -11,14 +11,13 @@ use super::{INFO_MIN_WINDOW, PlayerWindow};
 use crate::info::InfoTab;
 use crate::shortcuts::{
     AddToPlaylist, BackComments, CloseCommentThread, CloseTab, ExpandReplies, INFO, LikeComment,
-    LikeVideo, NextComment, NextPage, NextPlaylistEntry, NextRelated, NextTab, NextVideo,
-    OpenCommentImage, OpenRelatedAuthor, OpenVideoAuthor, PlayPlaylistEntry, PlayRelated,
-    PlayRelatedInNewTab, PlaylistChild, PlaylistParent, PreviousComment, PreviousPage,
-    PreviousPlaylistEntry, PreviousRelated,
-    PreviousTab, PreviousVideo, Reload, RemovePlaylistEntry, Restart, SeekBack, SpeedDown, SpeedUp,
-    StartPlaylistBranch, SwitchToMain, ToggleComments, ToggleCommentExpand, ToggleDanmaku, ToggleDescription, ToggleFullscreen, ToggleInfo,
-    ToggleMute, TogglePanel, TogglePanelNavigation, TogglePlayback, TogglePlaylist,
-    ToggleSubtitles, WriteComment,
+    LikeVideo, NextComment, NextInfoTab, NextPage, NextPlaylistEntry, NextRelated, NextTab,
+    NextVideo, OpenCommentImage, OpenRelatedAuthor, OpenVideoAuthor, PlayPlaylistEntry,
+    PlayRelated, PlayRelatedInNewTab, PlaylistChild, PlaylistParent, PreviousComment,
+    PreviousInfoTab, PreviousPage, PreviousPlaylistEntry, PreviousRelated, PreviousTab,
+    PreviousVideo, Reload, RemovePlaylistEntry, Restart, SeekBack, SpeedDown, SpeedUp,
+    SwitchToMain, ToggleCommentExpand, ToggleComments, ToggleDanmaku, ToggleDescription, ToggleFullscreen, ToggleInfo, ToggleMute, TogglePanel,
+    TogglePanelNavigation, TogglePlayback, TogglePlaylist, ToggleSubtitles, WriteComment,
 };
 
 impl Render for PlayerWindow {
@@ -202,6 +201,12 @@ impl Render for PlayerWindow {
             .on_action(cx.listener(|this, _: &TogglePanel, _, cx| {
                 this.toggle_panel_visibility(cx);
             }))
+            .on_action(cx.listener(|this, _: &PreviousInfoTab, window, cx| {
+                this.step_info_tab(-1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NextInfoTab, window, cx| {
+                this.step_info_tab(1, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &TogglePanelNavigation, window, cx| {
                 this.toggle_panel_navigation(window, cx);
             }))
@@ -240,9 +245,6 @@ impl Render for PlayerWindow {
             }))
             .on_action(cx.listener(|this, _: &RemovePlaylistEntry, _, cx| {
                 this.remove_selected_playlist(cx);
-            }))
-            .on_action(cx.listener(|this, _: &StartPlaylistBranch, _, cx| {
-                this.start_playlist_branch(cx);
             }))
             .on_action(cx.listener(|this, _: &OpenRelatedAuthor, _, cx| {
                 this.open_related_author(cx);
