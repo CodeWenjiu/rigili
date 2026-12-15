@@ -22,12 +22,38 @@ use self::{
     vk_video::VkVideoRenderer,
 };
 
-const MAX_VIDEO_HTTP_BUFFER: usize = 16 * 1024 * 1024;
-const MAX_AUDIO_HTTP_BUFFER: usize = 2 * 1024 * 1024;
+const MAX_VIDEO_HTTP_BUFFER: usize = 24 * 1024 * 1024;
+const MAX_AUDIO_HTTP_BUFFER: usize = 3 * 1024 * 1024;
 const MAX_PREVIEW_HTTP_BUFFER: usize = 2 * 1024 * 1024;
 const MAX_READBACK_EDGE: u32 = 1280;
 const STATUS_INTERVAL: Duration = Duration::from_millis(80);
+const FORCE_PRESENT_INTERVAL: Duration = Duration::from_millis(50);
 const AUDIO_SCRATCH_FRAMES: usize = 4096;
+
+#[derive(Debug, PartialEq)]
+enum VideoFrameAction {
+    Wait(Duration),
+    Drop,
+    Present,
+}
+
+fn video_frame_action(
+    delta: f64,
+    speed: f64,
+    video_eof: bool,
+    since_last_present: Duration,
+) -> VideoFrameAction {
+    let speed = speed.clamp(0.25, 4.0);
+    if delta > 0.004 {
+        let wait_secs = (delta / speed).clamp(0.001, 0.025);
+        return VideoFrameAction::Wait(Duration::from_secs_f64(wait_secs));
+    }
+    let drop_behind = 0.08 * speed.max(1.0);
+    if delta < -drop_behind && !video_eof && since_last_present < FORCE_PRESENT_INTERVAL {
+        return VideoFrameAction::Drop;
+    }
+    VideoFrameAction::Present
+}
 
 struct WallClock {
     anchor_media: f64,
@@ -85,6 +111,7 @@ struct EngineState {
     audio_eof: bool,
     pending_video: Option<PendingVideo>,
     last_presented: Option<PendingVideo>,
+    last_present_at: Instant,
     audio_sink: Option<AudioSink>,
     stretcher: TempoStretcher,
     audio_scratch: Vec<f32>,
@@ -126,6 +153,7 @@ impl EngineState {
             audio_eof: false,
             pending_video: None,
             last_presented: None,
+            last_present_at: Instant::now() - FORCE_PRESENT_INTERVAL,
             audio_sink: None,
             stretcher: TempoStretcher::new(AUDIO_SAMPLE_RATE),
             audio_scratch: vec![0.0; AUDIO_SCRATCH_FRAMES * 2],
@@ -477,11 +505,13 @@ impl EngineState {
                 break;
             }
         }
-        if let Some(frame) = last_good {
+        if let Some(mut frame) = last_good {
             if frame.frame.pts >= 0.0 {
                 self.last_video_pts = frame.frame.pts;
             }
-            self.present_frame(&frame, frame_slot, native);
+            if self.present_frame(&mut frame, frame_slot, native) {
+                self.last_present_at = Instant::now();
+            }
             self.last_presented = Some(frame);
             self.pending_video = None;
         }
@@ -616,12 +646,7 @@ impl EngineState {
             let (status, frame) = session.receive_video();
             match status {
                 ReceiveStatus::Frame => {
-                    let vaapi = if frame.pix_fmt == PIX_VAAPI {
-                        session.export_vaapi_dmabuf()
-                    } else {
-                        None
-                    };
-                    return Some(PendingVideo { frame, vaapi });
+                    return Some(PendingVideo { frame, vaapi: None });
                 }
                 ReceiveStatus::Again => {
                     match session.step_demux(true, decode_embedded_audio) {
@@ -686,24 +711,24 @@ impl EngineState {
         };
 
         let delta = pts - now;
-        if delta > 0.004 {
-            let wait_secs = (delta / self.speed).clamp(0.002, 0.025);
-            return Duration::from_secs_f64(wait_secs);
+        let speed = self.clock_speed();
+        match video_frame_action(delta, speed, self.video_eof, self.last_present_at.elapsed()) {
+            VideoFrameAction::Wait(wait) => return wait,
+            VideoFrameAction::Drop => {
+                let _ = self.pending_video.take();
+                self.last_video_pts = pts;
+                return Duration::ZERO;
+            }
+            VideoFrameAction::Present => {}
         }
 
-        let frame = self.pending_video.take().expect("pending video");
-        // Drop severely late frames (> 80ms behind) to recover A/V sync quickly without rendering.
-        if delta < -0.08 && !self.video_eof {
-            self.last_video_pts = pts;
-            return Duration::from_millis(1);
-        }
-
+        let mut frame = self.pending_video.take().expect("pending video");
         self.last_video_pts = pts;
-        if self.rendering {
-            self.present_frame(&frame, frame_slot, native);
-            self.last_presented = Some(frame);
+        if self.rendering && self.present_frame(&mut frame, frame_slot, native) {
+            self.last_present_at = Instant::now();
         }
-        Duration::from_millis(2)
+        self.last_presented = Some(frame);
+        Duration::ZERO
     }
 
     fn redraw_last(
@@ -716,11 +741,11 @@ impl EngineState {
         }
         self.sync_native_state(native);
         if self.native_enabled {
-            if let Some(frame) = self.last_presented.take() {
-                self.present_frame(&frame, frame_slot, native);
+            if let Some(mut frame) = self.last_presented.take() {
+                self.present_frame(&mut frame, frame_slot, native);
                 self.last_presented = Some(frame);
-            } else if let Some(frame) = self.pending_video.take() {
-                self.present_frame(&frame, frame_slot, native);
+            } else if let Some(mut frame) = self.pending_video.take() {
+                self.present_frame(&mut frame, frame_slot, native);
                 self.pending_video = Some(frame);
             }
         } else if let Some(vf) = self.last_frame_rgba.clone() {
@@ -730,10 +755,10 @@ impl EngineState {
 
     fn present_frame(
         &mut self,
-        pending: &PendingVideo,
+        pending: &mut PendingVideo,
         frame_slot: &Mutex<Option<VideoFrame>>,
         native: &NativeSlot,
-    ) {
+    ) -> bool {
         let vid_w = pending.frame.width.max(1) as u32;
         let vid_h = pending.frame.height.max(1) as u32;
         if self.video_size != Some(VideoSize::new(vid_w, vid_h)) {
@@ -742,6 +767,14 @@ impl EngineState {
 
         if self.native_enabled && self.ensure_vk_renderer(native) {
             if let Some(slot) = native.acquire() {
+                // Defer vaSyncSurface + DMA-BUF export until a display slot is actually free so
+                // dropped or display-rate-skipped frames never stall hardware decoding.
+                if pending.frame.pix_fmt == PIX_VAAPI && pending.vaapi.is_none() {
+                    pending.vaapi = self
+                        .video_session
+                        .as_mut()
+                        .and_then(AvSession::export_vaapi_dmabuf);
+                }
                 let target_vp =
                     capped_video_output_size(self.viewport, VideoSize::new(vid_w, vid_h));
                 let rendered = if let Some(vk) = &mut self.vk_renderer {
@@ -780,7 +813,7 @@ impl EngineState {
                             }
                         }
                         native.publish(native_frame);
-                        return;
+                        return true;
                     }
                     Err(error) => {
                         rigili_monitor::monitor!(
@@ -792,7 +825,7 @@ impl EngineState {
                     }
                 }
             } else {
-                return;
+                return false;
             }
         }
 
@@ -812,6 +845,7 @@ impl EngineState {
             self.last_frame_rgba = Some(vf.clone());
             *lock(frame_slot) = Some(vf);
         }
+        ok
     }
 
     fn publish_status(&mut self, status: &StatusSlot, error: Option<String>) {
@@ -933,6 +967,7 @@ pub(crate) fn run_engine_worker(
     let mut last_status = Instant::now();
 
     loop {
+        let mut pending_seek: Option<f64> = None;
         loop {
             match receiver.try_recv() {
                 Ok(cmd) => match cmd {
@@ -942,6 +977,7 @@ pub(crate) fn run_engine_worker(
                         start,
                         paused,
                     } => {
+                        pending_seek = None;
                         state.load(video, audio, start, paused, &slots);
                         last_status = Instant::now();
                     }
@@ -954,6 +990,10 @@ pub(crate) fn run_engine_worker(
                         state.publish_status(&slots.status, None);
                     }
                     Command::ReplaceAudio { audio } => {
+                        if let Some(seconds) = pending_seek.take() {
+                            state.seek(seconds, &slots.frame, &slots.native, &slots.status);
+                            last_status = Instant::now();
+                        }
                         state.replace_audio(audio, &slots.status);
                     }
                     Command::ClearAudio => {
@@ -967,16 +1007,15 @@ pub(crate) fn run_engine_worker(
                         state.publish_status(&slots.status, None);
                     }
                     Command::Stop => {
+                        pending_seek = None;
                         state.unload(&slots.frame, &slots.status);
                     }
                     Command::Seek(seconds) => {
-                        state.seek(seconds, &slots.frame, &slots.native, &slots.status);
-                        last_status = Instant::now();
+                        pending_seek = Some(seconds);
                     }
                     Command::Restart => {
                         state.paused = false;
-                        state.seek(0.0, &slots.frame, &slots.native, &slots.status);
-                        last_status = Instant::now();
+                        pending_seek = Some(0.0);
                     }
                     Command::SetVolume(volume) => {
                         state.volume = volume;
@@ -1002,6 +1041,10 @@ pub(crate) fn run_engine_worker(
                         state.publish_status(&slots.status, None);
                     }
                     Command::SetVideoEnabled(enabled) => {
+                        if enabled && let Some(seconds) = pending_seek.take() {
+                            state.seek(seconds, &slots.frame, &slots.native, &slots.status);
+                            last_status = Instant::now();
+                        }
                         if state.video_enabled != enabled {
                             state.video_enabled = enabled;
                             if enabled {
@@ -1059,6 +1102,10 @@ pub(crate) fn run_engine_worker(
                 }
             }
         }
+        if let Some(seconds) = pending_seek {
+            state.seek(seconds, &slots.frame, &slots.native, &slots.status);
+            last_status = Instant::now();
+        }
 
         state.sync_native_state(&slots.native);
 
@@ -1080,7 +1127,9 @@ pub(crate) fn run_engine_worker(
             state.publish_status(&slots.status, None);
             last_status = Instant::now();
         }
-        wake.wait(Some(wait));
+        if !wait.is_zero() {
+            wake.wait(Some(wait));
+        }
     }
 }
 
@@ -1092,9 +1141,29 @@ mod tests {
     };
 
     use super::{
-        audio_is_done, capped_video_output_size, estimate_buffered_end, stream::BufferProgress,
+        FORCE_PRESENT_INTERVAL, VideoFrameAction, audio_is_done, capped_video_output_size,
+        estimate_buffered_end, stream::BufferProgress, video_frame_action,
     };
     use crate::{HdrCapabilities, Player, TransferKind, VideoSize};
+
+    #[test]
+    fn high_speed_video_scales_drop_threshold_and_never_freezes() {
+        // At 4x speed, -200ms media delta is only 50ms wall time and must still present.
+        assert_eq!(
+            video_frame_action(-0.20, 4.0, false, Duration::from_millis(10)),
+            VideoFrameAction::Present
+        );
+        // Severely late frames (> 80ms wall time = 320ms media at 4x) drop while recent present exists.
+        assert_eq!(
+            video_frame_action(-0.40, 4.0, false, Duration::from_millis(10)),
+            VideoFrameAction::Drop
+        );
+        // Once FORCE_PRESENT_INTERVAL elapses, force a present so fast-forward never freezes.
+        assert_eq!(
+            video_frame_action(-0.40, 4.0, false, FORCE_PRESENT_INTERVAL),
+            VideoFrameAction::Present
+        );
+    }
 
     #[test]
     fn buffered_end_uses_real_stream_ratio_and_reaches_duration_on_eof() {
