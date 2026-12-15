@@ -12,9 +12,11 @@ use rigili_core::comment_card::{Action as CardAction, CommentCard, CommentCollap
 use rigili_core::format_count;
 
 use super::super::{
-    COMMENT_AVATAR, InfoEvent, InfoPanel, INFO_WIDTH, LIST_PADDING, NESTED_COMMENT_AVATAR,
+    COMMENT_AVATAR, InfoEvent, InfoPanel, INFO_WIDTH, NESTED_COMMENT_AVATAR,
 };
-use super::{CommentAction, CommentPlacement, PREVIEW_REPLIES, selection_outline};
+use super::{
+    COMMENT_LIST_PADDING, CommentAction, CommentPlacement, PREVIEW_REPLIES, selection_outline,
+};
 
 impl InfoPanel {
     pub(crate) fn render_comments_tab(
@@ -50,8 +52,10 @@ impl InfoPanel {
                             self.comments_list.clone(),
                             cx.processor(Self::render_comment_row),
                         )
-                        .p_4()
-                        .pb_6()
+                        .pt(COMMENT_LIST_PADDING.top)
+                        .pr(COMMENT_LIST_PADDING.right)
+                        .pb(COMMENT_LIST_PADDING.bottom)
+                        .pl(COMMENT_LIST_PADDING.left)
                         .size_full(),
                     )
                     .child(Scrollbar::vertical(&self.comments_list)),
@@ -108,7 +112,7 @@ impl InfoPanel {
         };
         let selected = self.comments_selection == Some(index);
         let active = self.comments_focus.focused(window);
-        let width = INFO_WIDTH - LIST_PADDING.left - LIST_PADDING.right;
+        let width = INFO_WIDTH - COMMENT_LIST_PADDING.left - COMMENT_LIST_PADDING.right;
         let row = div()
             .relative()
             .w_full()

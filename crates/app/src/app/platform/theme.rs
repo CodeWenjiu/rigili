@@ -1,5 +1,5 @@
 use gpui_kit::component::theme::{Theme, ThemeMode};
-use gpui_kit::{App, Background, hsla, linear_color_stop, linear_gradient, px, rgb};
+use gpui_kit::{App, Background, hsla, linear_color_stop, linear_gradient, px, rgb, rgba};
 
 pub(crate) fn apply(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
@@ -49,7 +49,7 @@ pub(crate) fn apply(cx: &mut App) {
         theme.ring = rgb(0xfb7299).into();
         theme.selection = rgb(0x4a2e39).into();
         theme.skeleton = rgb(0x242529).into();
-        theme.scrollbar = rgb(0x18191c).into();
+        theme.scrollbar = rgba(0x18191c00).into();
         theme.scrollbar_thumb = rgb(0x3a3c40).into();
         theme.scrollbar_thumb_hover = rgb(0x4a4c52).into();
         theme.title_bar = rgb(0x18191c).into();
@@ -63,4 +63,19 @@ pub(crate) fn cover_scrim() -> Background {
         linear_color_stop(hsla(0., 0., 0., 0.), 0.),
         linear_color_stop(hsla(0., 0., 0., 0.75), 1.),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::TestAppContext;
+    use gpui_kit::component::theme::Theme;
+
+    #[gpui_kit::test]
+    fn overlay_scrollbar_track_stays_transparent(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(super::apply);
+        cx.read(|cx| {
+            assert_eq!(Theme::global(cx).scrollbar.a, 0.);
+        });
+    }
 }

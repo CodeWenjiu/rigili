@@ -25,6 +25,13 @@ use super::{InfoPanel, InfoTab, LIST_PADDING};
 
 const COMMENT_RETAIN_PAGES: usize = 12;
 const PREVIEW_REPLIES: usize = 2;
+const COMMENT_LIST_PADDING: Edges<Pixels> = Edges {
+    top: LIST_PADDING.top,
+    // Leaves room for the outward -8px selection ring clear of the overlay scrollbar thumb.
+    right: px(22.),
+    bottom: LIST_PADDING.bottom,
+    left: LIST_PADDING.left,
+};
 
 /// The replies of one comment, shown in their own view.
 ///
