@@ -25,7 +25,7 @@ const RELATED_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 const RELATED_MAX_ENTRIES: usize = 40;
 const EMOTE_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 const EMOTE_MAX_ENTRIES: usize = 512;
-const COMMENT_PICTURE_BUDGET_BYTES: usize = 20 * 1024 * 1024;
+const COMMENT_PICTURE_BUDGET_BYTES: usize = 48 * 1024 * 1024;
 const COMMENT_PICTURE_MAX_ENTRIES: usize = 64;
 const COMMENT_PREVIEW_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 const COMMENT_PREVIEW_MAX_ENTRIES: usize = 2;
@@ -176,6 +176,28 @@ fn tier_source(tier: Tier, uri: SharedUri) -> ImageSource {
     }))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct TierCache(Tier);
+
+impl TierCache {
+    pub(crate) fn load(
+        self,
+        resource: &Resource,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+        load_tier(self.0, resource, window, cx)
+    }
+}
+
+pub(crate) fn comment_picture_loader() -> TierCache {
+    TierCache(Tier::CommentPictures)
+}
+
+pub(crate) fn comment_preview_loader() -> TierCache {
+    TierCache(Tier::CommentPreviews)
+}
+
 fn load_tier(
     tier: Tier,
     resource: &Resource,
@@ -188,7 +210,7 @@ fn load_tier(
     else {
         return window.use_asset::<ImgResourceLoader>(resource, cx);
     };
-    load_inner(&inner, resource, window, cx)
+    load_inner(&inner, resource, window, true, cx)
 }
 
 pub struct TierStats {
@@ -299,7 +321,7 @@ pub fn room(cx: &mut App) -> usize {
 pub fn prefetch(cx: &mut App, window: &mut Window, uri: &str) {
     let resource = Resource::Uri(SharedUri::from(uri.to_owned()));
     let inner = Tier::Covers.inner(cx);
-    let _ = load_inner(&inner, &resource, window, cx);
+    let _ = load_inner(&inner, &resource, window, false, cx);
 }
 
 pub struct LruImageCache {
@@ -310,6 +332,7 @@ struct CacheInner {
     entries: HashMap<u64, Entry>,
     waiters: Vec<EntityId>,
     tick: u64,
+    frame_tick: Option<u64>,
     bytes: usize,
     loads: usize,
     budget_bytes: usize,
@@ -494,6 +517,7 @@ enum Item {
     Loading {
         task: Task<()>,
         views: Vec<EntityId>,
+        started_frame: Option<u64>,
     },
     Ready(ImageResult),
 }
@@ -526,6 +550,7 @@ impl CacheInner {
             entries: HashMap::new(),
             waiters: Vec::new(),
             tick: 0,
+            frame_tick: None,
             bytes: 0,
             loads: 0,
             budget_bytes,
@@ -545,8 +570,11 @@ impl CacheInner {
             return (Vec::new(), Vec::new());
         };
         let bytes = result.as_ref().map_or(0, |image| decoded_bytes(image));
-        let Item::Loading { task, mut views } =
-            std::mem::replace(&mut entry.item, Item::Ready(result))
+        let Item::Loading {
+            task,
+            mut views,
+            started_frame,
+        } = std::mem::replace(&mut entry.item, Item::Ready(result))
         else {
             unreachable!("a load completes only once")
         };
@@ -556,7 +584,7 @@ impl CacheInner {
         entry.used = self.tick;
         entry.bytes = bytes;
         self.bytes += bytes;
-        let evicted = self.evict(Some(key));
+        let evicted = self.evict(Some(key), started_frame);
         for view in self.waiters.drain(..) {
             if !views.contains(&view) {
                 views.push(view);
@@ -573,19 +601,20 @@ impl CacheInner {
             }
         }
         self.waiters.clear();
+        self.frame_tick = None;
         self.bytes = 0;
         self.loads = 0;
         images
     }
 
-    fn evict(&mut self, keep: Option<u64>) -> Vec<Arc<RenderImage>> {
+    fn evict(&mut self, keep: Option<u64>, min_keep_tick: Option<u64>) -> Vec<Arc<RenderImage>> {
         let mut evicted = Vec::new();
         while (self.bytes > self.budget_bytes
             || self.entries.len().saturating_sub(self.loads) > self.max_entries)
             && self.entries.len() > 1
         {
             let over_entries = self.entries.len().saturating_sub(self.loads) > self.max_entries;
-            let Some(victim) = self.pick_victim(keep, over_entries) else {
+            let Some(victim) = self.pick_victim(keep, min_keep_tick, over_entries) else {
                 break;
             };
             let Some(entry) = self.entries.remove(&victim) else {
@@ -602,9 +631,15 @@ impl CacheInner {
         evicted
     }
 
-    fn pick_victim(&self, keep: Option<u64>, over_entries: bool) -> Option<u64> {
+    fn pick_victim(
+        &self,
+        keep: Option<u64>,
+        min_keep_tick: Option<u64>,
+        over_entries: bool,
+    ) -> Option<u64> {
         let eligible = |key: &u64, entry: &Entry| {
             Some(*key) != keep
+                && min_keep_tick.is_none_or(|floor| entry.used < floor)
                 && ((over_entries && matches!(entry.item, Item::Ready(_)))
                     || (entry.bytes > 0 && entry.bytes < self.bytes))
         };
@@ -661,12 +696,13 @@ impl CacheInner {
         }
         self.budget_bytes = budget_bytes;
         self.max_entries = max_entries;
-        self.evict(None)
+        self.evict(None, None)
     }
 
     fn begin(
         owner: &Rc<RefCell<Self>>,
         resource: &Resource,
+        frame_tick: Option<u64>,
         cx: &mut App,
     ) -> Option<u64> {
         let key = hash(resource);
@@ -680,6 +716,10 @@ impl CacheInner {
                 && used.saturating_sub(entry.used) >= PROMOTE_GAP
             {
                 entry.protected = true;
+            }
+            if let (Some(frame), Item::Loading { started_frame, .. }) = (frame_tick, &mut entry.item)
+            {
+                *started_frame = Some(frame);
             }
             entry.used = used;
             return Some(key);
@@ -713,6 +753,7 @@ impl CacheInner {
                 item: Item::Loading {
                     task,
                     views: Vec::new(),
+                    started_frame: frame_tick,
                 },
                 used,
                 bytes: 0,
@@ -739,9 +780,35 @@ fn load_inner(
     inner: &Rc<RefCell<CacheInner>>,
     resource: &Resource,
     window: &mut Window,
+    pin: bool,
     cx: &mut App,
 ) -> Option<ImageResult> {
-    let Some(key) = CacheInner::begin(inner, resource, cx) else {
+    let frame_tick = if pin {
+        let (tick, close_frame) = {
+            let mut cache = inner.borrow_mut();
+            match cache.frame_tick {
+                Some(tick) => (tick, false),
+                None => {
+                    let tick = cache.tick + 1;
+                    cache.frame_tick = Some(tick);
+                    (tick, true)
+                }
+            }
+        };
+        if close_frame {
+            let weak = Rc::downgrade(inner);
+            cx.defer(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.borrow_mut().frame_tick = None;
+                }
+            });
+        }
+        Some(tick)
+    } else {
+        None
+    };
+
+    let Some(key) = CacheInner::begin(inner, resource, frame_tick, cx) else {
         let view = window.current_view();
         let mut cache = inner.borrow_mut();
         if !cache.waiters.contains(&view) {
@@ -814,7 +881,7 @@ impl ImageCache for LruImageCache {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
-        load_inner(&self.inner, resource, window, cx)
+        load_inner(&self.inner, resource, window, true, cx)
     }
 }
 
@@ -1247,7 +1314,7 @@ mod tests {
             let resource = Resource::Path(path.clone().into());
             let started = cx.update(|cx| {
                 let inner = std::rc::Rc::clone(&cache.read(cx).inner);
-                CacheInner::begin(&inner, &resource, cx).is_some()
+                CacheInner::begin(&inner, &resource, None, cx).is_some()
             });
             assert_eq!(started, index < 3);
         }
@@ -1282,7 +1349,10 @@ mod tests {
                 for _ in 0..batch {
                     let path = dir.join(format!("{}.png", keys.len()));
                     std::fs::hard_link(&fixture, &path).expect("fixture link");
-                    keys.push(CacheInner::begin(&inner, &Resource::Path(path.into()), cx).expect("slot"));
+                    keys.push(
+                        CacheInner::begin(&inner, &Resource::Path(path.into()), None, cx)
+                            .expect("slot"),
+                    );
                 }
             });
             cx.run_until_parked();
@@ -1312,11 +1382,11 @@ mod tests {
         let missing = Resource::Embedded("missing-image-cache-fixture".into());
         let key = cx.update(|cx| {
             let inner = std::rc::Rc::clone(&cache.read(cx).inner);
-            let key = CacheInner::begin(&inner, &missing, cx).expect("first load");
-            assert_eq!(CacheInner::begin(&inner, &missing, cx), Some(key));
+            let key = CacheInner::begin(&inner, &missing, None, cx).expect("first load");
+            assert_eq!(CacheInner::begin(&inner, &missing, None, cx), Some(key));
             assert_eq!(inner.borrow().loads, 1);
             cache.update(cx, |cache, cx| cache.clear(cx));
-            assert_eq!(CacheInner::begin(&inner, &missing, cx), Some(key));
+            assert_eq!(CacheInner::begin(&inner, &missing, None, cx), Some(key));
             key
         });
         cx.run_until_parked();
@@ -1397,12 +1467,13 @@ mod tests {
         let hot_path = dir.join("hot.png");
         std::fs::hard_link(&fixture, &hot_path).expect("hot link");
         let hot_res = Resource::Path(hot_path.into());
-        let hot_key = cx.update(|cx| CacheInner::begin(&inner, &hot_res, cx).expect("hot slot"));
+        let hot_key =
+            cx.update(|cx| CacheInner::begin(&inner, &hot_res, None, cx).expect("hot slot"));
         cx.run_until_parked();
 
         cx.update(|cx| {
             inner.borrow_mut().tick += PROMOTE_GAP;
-            assert_eq!(CacheInner::begin(&inner, &hot_res, cx), Some(hot_key));
+            assert_eq!(CacheInner::begin(&inner, &hot_res, None, cx), Some(hot_key));
             assert!(inner.borrow().entries[&hot_key].protected);
         });
 
@@ -1411,7 +1482,7 @@ mod tests {
             std::fs::hard_link(&fixture, &path).expect("scan link");
             let res = Resource::Path(path.into());
             cx.update(|cx| {
-                CacheInner::begin(&inner, &res, cx).expect("scan slot");
+                CacheInner::begin(&inner, &res, None, cx).expect("scan slot");
             });
             cx.run_until_parked();
         }
@@ -1479,7 +1550,7 @@ mod tests {
 
         cx.update(|cx| {
             let emotes = Tier::Emotes.inner(cx);
-            assert!(CacheInner::begin(&emotes, &resource, cx).is_some());
+            assert!(CacheInner::begin(&emotes, &resource, None, cx).is_some());
         });
         cx.run_until_parked();
 
@@ -1495,7 +1566,7 @@ mod tests {
                 "closing playback must retain encoded L2 bytes"
             );
             let emotes = Tier::Emotes.inner(cx);
-            assert!(CacheInner::begin(&emotes, &resource, cx).is_some());
+            assert!(CacheInner::begin(&emotes, &resource, None, cx).is_some());
         });
         cx.run_until_parked();
 
@@ -1506,6 +1577,163 @@ mod tests {
         );
         cx.update(|cx| {
             assert!(Tier::Emotes.cached(cx).read(cx).get(uri.as_ref()).is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn oversized_visible_gif_does_not_thrash_with_sibling_pictures(cx: &mut TestAppContext) {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        use gpui_kit::prelude::*;
+        use gpui_kit::test::TestWindowExt;
+        use gpui_kit::{
+            Bounds, Context, Entity, ImageCache, IntoElement, Render, Window, WindowBounds,
+            WindowOptions, div, open_window, px, size,
+        };
+        use image::codecs::gif::GifEncoder;
+
+        struct MapHttpClient {
+            bodies: HashMap<String, Vec<u8>>,
+            counts: Arc<Mutex<HashMap<String, usize>>>,
+        }
+
+        impl HttpClient for MapHttpClient {
+            fn user_agent(&self) -> Option<&http::HeaderValue> {
+                None
+            }
+
+            fn proxy(&self) -> Option<&Url> {
+                None
+            }
+
+            fn send(
+                &self,
+                req: http::Request<AsyncBody>,
+            ) -> BoxFuture<'static, GpuiResult<http::Response<AsyncBody>>> {
+                let uri = req.uri().to_string();
+                *self.counts.lock().unwrap().entry(uri.clone()).or_insert(0) += 1;
+                let body = self.bodies.get(&uri).cloned().unwrap_or_default();
+                Box::pin(async move {
+                    Ok(http::Response::builder()
+                        .status(200)
+                        .body(AsyncBody::from_bytes(body.into()))?)
+                })
+            }
+        }
+
+        struct GalleryView {
+            cache: Entity<LruImageCache>,
+            uris: Vec<SharedUri>,
+        }
+
+        impl Render for GalleryView {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                for uri in &self.uris {
+                    let resource = Resource::Uri(uri.clone());
+                    let _ = self
+                        .cache
+                        .update(cx, |cache, cx| cache.load(&resource, window, cx));
+                }
+                div().size_full()
+            }
+        }
+
+        cx.update(gpui_kit::init);
+
+        let mut gif_bytes = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut gif_bytes);
+            for i in 0..6u8 {
+                let frame = Frame::new(RgbaImage::from_pixel(16, 16, Rgba([i * 40, 20, 30, 255])));
+                encoder.encode_frame(frame).expect("encode gif frame");
+            }
+        }
+        let mut png_bytes = Vec::new();
+        DynamicImage::ImageRgba8(RgbaImage::from_pixel(16, 16, Rgba([1, 2, 3, 255])))
+            .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .expect("encode png");
+
+        let gif_uri = SharedUri::from("https://i0.hdslb.com/bfs/new_dyn/anim.gif@160w.webp");
+        let still_a = SharedUri::from("https://i0.hdslb.com/bfs/new_dyn/still-a.jpg@160w.webp");
+        let still_b = SharedUri::from("https://i0.hdslb.com/bfs/new_dyn/still-b.jpg@160w.webp");
+
+        let mut bodies = HashMap::new();
+        bodies.insert(gif_uri.to_string(), gif_bytes);
+        bodies.insert(still_a.to_string(), png_bytes.clone());
+        bodies.insert(still_b.to_string(), png_bytes);
+        let counts = Arc::new(Mutex::new(HashMap::new()));
+        cx.update(|cx| {
+            cx.set_http_client(Arc::new(MapHttpClient {
+                bodies,
+                counts: Arc::clone(&counts),
+            }));
+        });
+
+        let budget = 4096;
+        let l2 = Rc::new(RefCell::new(EncodedCache::new(64 * 1024, 32 * 1024)));
+        let inner = CacheInner::new(budget, 8, 8, false, Some(l2));
+        let cache = cx.update(|cx| LruImageCache::from_inner(cx, Rc::clone(&inner)));
+
+        let (window, view) = cx.update(|cx| {
+            open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(320.), px(240.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| {
+                    cx.new(|_| GalleryView {
+                        cache: cache.clone(),
+                        uris: vec![gif_uri.clone(), still_a.clone()],
+                    })
+                },
+            )
+            .expect("open gallery window")
+        });
+
+        for _ in 0..4 {
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .expect("render frame");
+            cx.run_until_parked();
+        }
+
+        cx.update(|cx| {
+            let cache = cache.read(cx);
+            assert!(
+                cache.get(gif_uri.as_ref()).is_some(),
+                "visible oversized GIF must stay resident alongside sibling pictures"
+            );
+            assert!(
+                cache.get(still_a.as_ref()).is_some(),
+                "visible sibling picture must not be evicted by oversized GIF"
+            );
+        });
+        assert_eq!(counts.lock().unwrap().get(gif_uri.as_ref()), Some(&1));
+        assert_eq!(counts.lock().unwrap().get(still_a.as_ref()), Some(&1));
+
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.uris = vec![still_b.clone()];
+                cx.notify();
+            });
+        });
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .expect("render scrolled frame");
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let cache_ref = cache.read(cx);
+            assert!(
+                cache_ref.get(gif_uri.as_ref()).is_none(),
+                "off-screen oversized GIF must be evicted once scrolled away"
+            );
+            assert!(cache_ref.get(still_b.as_ref()).is_some());
+            assert!(inner.borrow().bytes <= budget);
         });
     }
 }

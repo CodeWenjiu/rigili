@@ -10,9 +10,40 @@ use gpui_kit::ImageCache;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::image_cache::LruImageCache;
+use crate::image_cache::TierCache;
 
 const MIN_FRAME_DELAY: Duration = Duration::from_millis(20);
+
+pub(super) trait AnimatedCache: 'static {
+    fn load(
+        &mut self,
+        resource: &Resource,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>>;
+}
+
+impl AnimatedCache for TierCache {
+    fn load(
+        &mut self,
+        resource: &Resource,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+        TierCache::load(*self, resource, window, cx)
+    }
+}
+
+impl<C: ImageCache> AnimatedCache for Entity<C> {
+    fn load(
+        &mut self,
+        resource: &Resource,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+        self.update(cx, |cache, cx| cache.load(resource, window, cx))
+    }
+}
 
 struct AnimationState {
     source: u64,
@@ -39,15 +70,15 @@ pub(super) struct LayoutState {
     frame: usize,
 }
 
-pub(super) struct AnimatedImage<C: ImageCache = LruImageCache> {
+pub(super) struct AnimatedImage<C: AnimatedCache = TierCache> {
     id: ElementId,
     source: SharedUri,
-    cache: Entity<C>,
+    cache: C,
     radius: Pixels,
 }
 
-impl<C: ImageCache> AnimatedImage<C> {
-    pub(super) fn new(id: impl Into<ElementId>, source: SharedUri, cache: Entity<C>) -> Self {
+impl<C: AnimatedCache> AnimatedImage<C> {
+    pub(super) fn new(id: impl Into<ElementId>, source: SharedUri, cache: C) -> Self {
         Self {
             id: id.into(),
             source,
@@ -72,7 +103,7 @@ impl<C: ImageCache> AnimatedImage<C> {
     }
 }
 
-impl<C: ImageCache> Element for AnimatedImage<C> {
+impl<C: AnimatedCache> Element for AnimatedImage<C> {
     type RequestLayoutState = LayoutState;
     type PrepaintState = ();
 
@@ -92,9 +123,7 @@ impl<C: ImageCache> Element for AnimatedImage<C> {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let resource = Resource::Uri(self.source.clone());
-        let loaded = self
-            .cache
-            .update(cx, |cache, cx| cache.load(&resource, window, cx));
+        let loaded = self.cache.load(&resource, window, cx);
         let image = loaded.and_then(Result::ok);
 
         let layout_id = window.request_layout(self.style(), std::iter::empty(), cx);
