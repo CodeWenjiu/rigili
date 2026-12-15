@@ -3,6 +3,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    rc::Rc,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -34,14 +35,31 @@ const MAX_COPY_BYTES: usize = 20 * 1024 * 1024;
 const MIN_ZOOM: f32 = 0.05;
 const MAX_ZOOM: f32 = 4.;
 const ZOOM_STEP: f32 = 1.25;
-const PAN_STEP: f32 = 40.;
 const MIN_STAGE_WIDTH: f32 = 320.;
 const MIN_STAGE_HEIGHT: f32 = 220.;
 
+/// One comment's pictures inside a cross-comment picture gallery.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PictureGroup {
+    pub rpid: u64,
+    pub pictures: Vec<CommentPicture>,
+}
+
+/// Callback invoked when the viewer jumps to another comment's pictures.
+pub type OnGroupChange = Rc<dyn Fn(u64, &mut Window, &mut App)>;
+
+/// Callback invoked when a thumbnail inside a comment card is clicked.
+pub type OpenPicture = Rc<dyn Fn(u64, usize, &mut Window, &mut App)>;
+
 /// Renders the pictures attached to a comment as a bounded thumbnail grid.
-pub fn grid(rpid: u64, pictures: &[CommentPicture], cx: &App) -> AnyElement {
+pub fn grid(
+    rpid: u64,
+    pictures: &[CommentPicture],
+    open_picture: Option<OpenPicture>,
+    cx: &App,
+) -> AnyElement {
     let placeholder = cx.theme().muted;
-    let images = crate::image_cache::comment_pictures(cx);
+    let images = crate::image_cache::comment_picture_loader();
     let single = pictures.len() == 1;
     h_flex()
         .flex_wrap()
@@ -53,6 +71,7 @@ pub fn grid(rpid: u64, pictures: &[CommentPicture], cx: &App) -> AnyElement {
                 .enumerate()
                 .map(|(index, picture)| {
                     let all = pictures.to_vec();
+                    let open_picture = open_picture.clone();
                     let src = picture.img_src.clone();
                     let (width, height) = tile_size(picture.img_width, picture.img_height, single);
                     let thumbnail = thumbnail_url(&src, width, picture.img_width);
@@ -70,13 +89,27 @@ pub fn grid(rpid: u64, pictures: &[CommentPicture], cx: &App) -> AnyElement {
                         .bg(placeholder)
                         .cursor_pointer()
                         .on_click(move |_, window, cx| {
-                            show(all.clone(), index, window, cx);
+                            if let Some(open_picture) = &open_picture {
+                                open_picture(rpid, index, window, cx);
+                            } else {
+                                show(
+                                    vec![PictureGroup {
+                                        rpid,
+                                        pictures: all.clone(),
+                                    }],
+                                    0,
+                                    index,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }
                         })
                         .child(
                             AnimatedImage::new(
                                 image_id,
                                 SharedUri::from(thumbnail),
-                                images.clone(),
+                                images,
                             )
                             .radius(px(4.)),
                         )
@@ -140,8 +173,15 @@ fn request_width(width: f32, native: u32, ratio: f32) -> u32 {
     }
 }
 
-fn show(pictures: Vec<CommentPicture>, index: usize, window: &mut Window, cx: &mut App) {
-    let viewer = cx.new(|cx| PictureViewer::new(pictures, index, cx));
+fn show(
+    groups: Vec<PictureGroup>,
+    group_index: usize,
+    index: usize,
+    on_group_change: Option<OnGroupChange>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let viewer = cx.new(|cx| PictureViewer::new(groups, group_index, index, on_group_change, cx));
     window.open_dialog(cx, move |dialog, window, cx| {
         let width = viewer.read(cx).stage(window.viewport_size()).0;
         dialog
@@ -156,12 +196,45 @@ pub fn open(pictures: &[CommentPicture], index: usize, window: &mut Window, cx: 
     if pictures.is_empty() {
         return;
     }
-    show(pictures.to_vec(), index.min(pictures.len() - 1), window, cx);
+    show(
+        vec![PictureGroup {
+            rpid: 0,
+            pictures: pictures.to_vec(),
+        }],
+        0,
+        index.min(pictures.len() - 1),
+        None,
+        window,
+        cx,
+    );
+}
+
+/// Opens the picture viewer across multiple picture-bearing comments.
+pub fn open_gallery(
+    groups: Vec<PictureGroup>,
+    group_index: usize,
+    index: usize,
+    on_group_change: Option<OnGroupChange>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let groups: Vec<PictureGroup> = groups
+        .into_iter()
+        .filter(|group| !group.pictures.is_empty())
+        .collect();
+    if groups.is_empty() {
+        return;
+    }
+    let group_index = group_index.min(groups.len() - 1);
+    let index = index.min(groups[group_index].pictures.len() - 1);
+    show(groups, group_index, index, on_group_change, window, cx);
 }
 
 struct PictureViewer {
-    pictures: Vec<CommentPicture>,
+    groups: Vec<PictureGroup>,
+    group_index: usize,
     index: usize,
+    on_group_change: Option<OnGroupChange>,
     focus: FocusHandle,
     focused: bool,
     zoom: Option<f32>,
@@ -172,12 +245,22 @@ struct PictureViewer {
 }
 
 impl PictureViewer {
-    fn new(pictures: Vec<CommentPicture>, index: usize, cx: &mut Context<Self>) -> Self {
+    fn new(
+        groups: Vec<PictureGroup>,
+        group_index: usize,
+        index: usize,
+        on_group_change: Option<OnGroupChange>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.on_release(|_, cx| crate::image_cache::clear_comment_previews(cx))
             .detach();
+        let group_index = group_index.min(groups.len().saturating_sub(1));
+        let picture_count = groups.get(group_index).map_or(0, |g| g.pictures.len());
         Self {
-            index: index.min(pictures.len().saturating_sub(1)),
-            pictures,
+            index: index.min(picture_count.saturating_sub(1)),
+            groups,
+            group_index,
+            on_group_change,
             focus: cx.focus_handle(),
             focused: false,
             zoom: None,
@@ -187,10 +270,16 @@ impl PictureViewer {
         }
     }
 
+    fn current_pictures(&self) -> &[CommentPicture] {
+        self.groups
+            .get(self.group_index)
+            .map_or(&[], |group| group.pictures.as_slice())
+    }
+
     fn stage(&self, viewport: gpui_kit::Size<Pixels>) -> (f32, f32) {
         let (max_width, max_height) = limits(viewport);
         let (width, height) = self
-            .pictures
+            .current_pictures()
             .iter()
             .map(|picture| fit(picture.img_width, picture.img_height, viewport))
             .fold((0_f32, 0_f32), |(width, height), (w, h)| {
@@ -203,7 +292,7 @@ impl PictureViewer {
     }
 
     fn base_size(&self) -> (f32, f32) {
-        let Some(picture) = self.pictures.get(self.index) else {
+        let Some(picture) = self.current_pictures().get(self.index) else {
             return (1., 1.);
         };
         let (width, height) = preview_size(picture.img_width, picture.img_height);
@@ -225,7 +314,7 @@ impl PictureViewer {
     }
 
     fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let total = self.pictures.len();
+        let total = self.current_pictures().len();
         if total < 2 {
             return;
         }
@@ -233,6 +322,28 @@ impl PictureViewer {
         self.zoom = None;
         self.pan = point(px(0.), px(0.));
         self.drag = None;
+        cx.notify();
+    }
+
+    fn step_group(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let total = self.groups.len();
+        if total < 2 {
+            return;
+        }
+        let next = (self.group_index as isize + delta).clamp(0, total as isize - 1) as usize;
+        if next == self.group_index {
+            return;
+        }
+        self.group_index = next;
+        self.index = 0;
+        self.zoom = None;
+        self.pan = point(px(0.), px(0.));
+        self.drag = None;
+        let rpid = self.groups[next].rpid;
+        if let Some(on_group_change) = self.on_group_change.clone() {
+            on_group_change(rpid, window, cx);
+        }
+        window.refresh();
         cx.notify();
     }
 
@@ -346,26 +457,22 @@ impl PictureViewer {
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let viewport = window.viewport_size();
-        let shift = event.keystroke.modifiers.shift;
+        let modifiers = event.keystroke.modifiers;
+        let plain =
+            !modifiers.control && !modifiers.alt && !modifiers.platform && !modifiers.shift;
         match event.keystroke.key.as_str() {
-            "left" if shift => self.pan_by(PAN_STEP, 0., viewport, cx),
-            "right" if shift => self.pan_by(-PAN_STEP, 0., viewport, cx),
-            "up" if shift => self.pan_by(0., PAN_STEP, viewport, cx),
-            "down" if shift => self.pan_by(0., -PAN_STEP, viewport, cx),
-            "left" => self.step(-1, cx),
-            "right" => self.step(1, cx),
-            "=" | "+" => self.zoom_by(ZOOM_STEP, viewport, cx),
-            "-" | "_" => self.zoom_by(1. / ZOOM_STEP, viewport, cx),
-            "0" => self.reset_zoom(cx),
-            "c" if event.keystroke.modifiers.control => self.copy(window, cx),
+            "h" if plain => self.step(-1, cx),
+            "l" if plain => self.step(1, cx),
+            "k" if plain => self.step_group(-1, window, cx),
+            "j" if plain => self.step_group(1, window, cx),
+            "c" if modifiers.control => self.copy(window, cx),
             _ => return,
         }
         cx.stop_propagation();
     }
 
     fn copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(picture) = self.pictures.get(self.index) else {
+        let Some(picture) = self.current_pictures().get(self.index) else {
             return;
         };
         let url = copy_url(&picture.img_src, picture.img_width, picture.img_height);
@@ -415,9 +522,6 @@ impl Render for PictureViewer {
 
         let viewport = window.viewport_size();
         let (stage_width, stage_height) = self.stage(viewport);
-        let Some(picture) = self.pictures.get(self.index) else {
-            return div().into_any_element();
-        };
         let (scale, display_width, display_height) = self.displayed(viewport);
         let (min_zoom, max_zoom) = self.zoom_bounds(viewport);
         self.pan = clamp_pan(
@@ -425,6 +529,9 @@ impl Render for PictureViewer {
             (display_width, display_height),
             self.pan,
         );
+        let Some(picture) = self.current_pictures().get(self.index) else {
+            return div().into_any_element();
+        };
         let can_pan = display_width > stage_width || display_height > stage_height;
         let cursor = if self.drag.is_some() {
             CursorStyle::ClosedHand
@@ -436,8 +543,10 @@ impl Render for PictureViewer {
         let muted = cx.theme().muted_foreground;
         let background = cx.theme().background;
         let canvas = cx.theme().muted;
-        let images = crate::image_cache::comment_previews(cx);
-        let total = self.pictures.len();
+        let images = crate::image_cache::comment_preview_loader();
+        let total = self.current_pictures().len();
+        let group_total = self.groups.len();
+        let group_index = self.group_index;
 
         let image = div()
             .absolute()
@@ -452,7 +561,7 @@ impl Render for PictureViewer {
                     picture.img_width,
                     picture.img_height,
                 )),
-                images.clone(),
+                images,
             ));
         let stage = div()
             .id("comment-picture-stage")
@@ -487,32 +596,69 @@ impl Render for PictureViewer {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(h_flex().items_center().gap_2().when(total > 1, |this| {
-                        this.child(
-                            Button::new("comment-picture-prev")
-                                .ghost()
-                                .small()
-                                .icon(IconName::ChevronLeft)
-                                .accessibility_label("上一张")
-                                .tooltip("上一张")
-                                .on_click(cx.listener(|this, _, _, cx| this.step(-1, cx))),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(format!("{} / {total}", self.index + 1)),
-                        )
-                        .child(
-                            Button::new("comment-picture-next")
-                                .ghost()
-                                .small()
-                                .icon(IconName::ChevronRight)
-                                .accessibility_label("下一张")
-                                .tooltip("下一张")
-                                .on_click(cx.listener(|this, _, _, cx| this.step(1, cx))),
-                        )
-                    }))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .when(group_total > 1, |this| {
+                                this.child(
+                                    Button::new("comment-picture-group-prev")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::ChevronUp)
+                                        .accessibility_label("上一条带图评论")
+                                        .tooltip("上一条带图评论 (K)")
+                                        .disabled(group_index == 0)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.step_group(-1, window, cx)
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(format!("评论 {} / {group_total}", group_index + 1)),
+                                )
+                                .child(
+                                    Button::new("comment-picture-group-next")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::ChevronDown)
+                                        .accessibility_label("下一条带图评论")
+                                        .tooltip("下一条带图评论 (J)")
+                                        .disabled(group_index + 1 >= group_total)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.step_group(1, window, cx)
+                                        })),
+                                )
+                            })
+                            .when(total > 1, |this| {
+                                this.child(
+                                    Button::new("comment-picture-prev")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::ChevronLeft)
+                                        .accessibility_label("上一张")
+                                        .tooltip("上一张 (H)")
+                                        .on_click(cx.listener(|this, _, _, cx| this.step(-1, cx))),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(format!("{} / {total}", self.index + 1)),
+                                )
+                                .child(
+                                    Button::new("comment-picture-next")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::ChevronRight)
+                                        .accessibility_label("下一张")
+                                        .tooltip("下一张 (L)")
+                                        .on_click(cx.listener(|this, _, _, cx| this.step(1, cx))),
+                                )
+                            }),
+                    )
                     .child(
                         h_flex()
                             .items_center()
@@ -523,7 +669,7 @@ impl Render for PictureViewer {
                                     .small()
                                     .icon(IconName::Minus)
                                     .accessibility_label("缩小")
-                                    .tooltip("缩小 (-)")
+                                    .tooltip("缩小")
                                     .disabled(scale <= min_zoom)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.zoom_by(1. / ZOOM_STEP, window.viewport_size(), cx)
@@ -535,7 +681,7 @@ impl Render for PictureViewer {
                                     .small()
                                     .label(format!("{}%", (scale * 100.).round() as u32))
                                     .accessibility_label("适应窗口")
-                                    .tooltip("适应窗口 (0)")
+                                    .tooltip("适应窗口")
                                     .on_click(cx.listener(|this, _, _, cx| this.reset_zoom(cx))),
                             )
                             .child(
@@ -544,7 +690,7 @@ impl Render for PictureViewer {
                                     .small()
                                     .icon(IconName::Plus)
                                     .accessibility_label("放大")
-                                    .tooltip("放大 (+)")
+                                    .tooltip("放大")
                                     .disabled(scale >= max_zoom)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.zoom_by(ZOOM_STEP, window.viewport_size(), cx)
@@ -861,10 +1007,12 @@ fn zoom_pan(stage: (f32, f32), pan: Point<Pixels>, old: f32, new: f32) -> Point<
 #[cfg(test)]
 mod tests {
     use super::{
-        PictureViewer, clamp_pan, copy_url, encode_png, file_uri, fit, fit_scale, full_url,
-        is_animated_webp, limits, request_width, thumbnail_url, tile_size, zoom_pan,
+        PictureGroup, PictureViewer, clamp_pan, copy_url, encode_png, file_uri, fit, fit_scale,
+        full_url, is_animated_webp, limits, request_width, thumbnail_url, tile_size, zoom_pan,
     };
+    use std::cell::RefCell;
     use std::path::Path;
+    use std::rc::Rc;
     use gpui_kit::base::v_flex;
     use gpui_kit::prelude::*;
     use gpui_kit::test::TestWindowExt;
@@ -895,7 +1043,7 @@ mod tests {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             v_flex()
                 .w(self.width)
-                .child(super::grid(0, &self.pictures, cx))
+                .child(super::grid(0, &self.pictures, None, cx))
         }
     }
 
@@ -906,11 +1054,28 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn arrow_keys_step_through_pictures(cx: &mut TestAppContext) {
+    fn vim_keys_step_within_and_across_comments(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         cx.update(crate::image_cache::init);
+        let visited = Rc::new(RefCell::new(Vec::new()));
+        let groups = vec![
+            PictureGroup {
+                rpid: 101,
+                pictures: vec![picture(), picture(), picture()],
+            },
+            PictureGroup {
+                rpid: 205,
+                pictures: vec![picture(), picture()],
+            },
+        ];
+        let on_change = {
+            let visited = Rc::clone(&visited);
+            Rc::new(move |rpid, _: &mut Window, _: &mut gpui_kit::App| {
+                visited.borrow_mut().push(rpid);
+            })
+        };
         let viewer = cx.update(|cx| {
-            cx.new(|cx| PictureViewer::new(vec![picture(), picture(), picture()], 0, cx))
+            cx.new(|cx| PictureViewer::new(groups, 0, 0, Some(on_change), cx))
         });
         let (window, _) = cx.update(|cx| {
             gpui_kit::open_window(
@@ -937,13 +1102,32 @@ mod tests {
         }
 
         cx.simulate_keystrokes(window, "right");
-        assert_eq!(cx.update(|cx| viewer.read(cx).index), 1);
-
-        cx.simulate_keystrokes(window, "left");
         assert_eq!(cx.update(|cx| viewer.read(cx).index), 0);
 
-        cx.simulate_keystrokes(window, "left");
+        cx.simulate_keystrokes(window, "l");
+        assert_eq!(cx.update(|cx| viewer.read(cx).index), 1);
+
+        cx.simulate_keystrokes(window, "h");
+        assert_eq!(cx.update(|cx| viewer.read(cx).index), 0);
+
+        cx.simulate_keystrokes(window, "h");
         assert_eq!(cx.update(|cx| viewer.read(cx).index), 2);
+
+        cx.simulate_keystrokes(window, "k");
+        assert_eq!(cx.update(|cx| (viewer.read(cx).group_index, viewer.read(cx).index)), (0, 2));
+
+        cx.simulate_keystrokes(window, "j");
+        assert_eq!(cx.update(|cx| (viewer.read(cx).group_index, viewer.read(cx).index)), (1, 0));
+
+        cx.simulate_keystrokes(window, "j");
+        assert_eq!(cx.update(|cx| (viewer.read(cx).group_index, viewer.read(cx).index)), (1, 0));
+
+        cx.simulate_keystrokes(window, "l");
+        assert_eq!(cx.update(|cx| viewer.read(cx).index), 1);
+
+        cx.simulate_keystrokes(window, "k");
+        assert_eq!(cx.update(|cx| (viewer.read(cx).group_index, viewer.read(cx).index)), (0, 0));
+        assert_eq!(*visited.borrow(), vec![205, 101]);
     }
 
     #[gpui_kit::test]
@@ -951,7 +1135,18 @@ mod tests {
         cx.update(gpui_kit::init);
         cx.update(crate::image_cache::init);
         let viewer = cx.update(|cx| {
-            cx.new(|cx| PictureViewer::new(vec![picture()], 0, cx))
+            cx.new(|cx| {
+                PictureViewer::new(
+                    vec![PictureGroup {
+                        rpid: 1,
+                        pictures: vec![picture()],
+                    }],
+                    0,
+                    0,
+                    None,
+                    cx,
+                )
+            })
         });
         let (window, _) = cx.update(|cx| {
             gpui_kit::open_window(
@@ -1034,16 +1229,16 @@ mod tests {
         .expect("drag pan");
         assert_ne!(cx.update(|cx| viewer.read(cx).pan), before);
 
-        let before = cx.update(|cx| viewer.read(cx).pan);
+        // Keyboard pan and zoom shortcuts are intentionally removed.
+        let before = cx.update(|cx| (viewer.read(cx).pan, viewer.read(cx).zoom));
         cx.simulate_keystrokes(window, "shift-left");
-        assert_ne!(cx.update(|cx| viewer.read(cx).pan), before);
-
         cx.simulate_keystrokes(window, "0");
-        assert!(cx.update(|cx| viewer.read(cx).zoom.is_none()));
-
         cx.simulate_keystrokes(window, "-");
-        let zoomed_out = cx.update(|cx| viewer.read(cx).zoom);
-        assert!(zoomed_out.is_some_and(|zoom| zoom < fit));
+        cx.simulate_keystrokes(window, "+");
+        assert_eq!(
+            cx.update(|cx| (viewer.read(cx).pan, viewer.read(cx).zoom)),
+            before
+        );
 
         let before_pinch = cx.update(|cx| viewer.read(cx).zoom.unwrap_or(fit));
         cx.update_window(window, |_, window, cx| {

@@ -328,6 +328,17 @@ impl InfoPanel {
             CommentCollapse::preview(width)
         };
 
+        let open_picture = (!comment.content.pictures.is_empty()).then(|| {
+            let weak = weak.clone();
+            let open: rigili_core::comment_picture::OpenPicture =
+                std::rc::Rc::new(move |rpid, index, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.open_comment_picture(rpid, index, window, cx);
+                    });
+                });
+            open
+        });
+
         v_flex()
             .gap_2()
             .child(
@@ -339,6 +350,7 @@ impl InfoPanel {
                     .like(Some(like))
                     .reply(reply)
                     .collapse(Some(collapse))
+                    .open_picture(open_picture)
                     .render(window, cx),
             )
             .when(!previews.is_empty(), |this| {

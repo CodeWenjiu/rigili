@@ -50,6 +50,7 @@ pub struct CommentCard<'a> {
     like: Option<CommentLike>,
     reply: Option<Action>,
     collapse: Option<CommentCollapse>,
+    open_picture: Option<comment_picture::OpenPicture>,
     footer: Vec<AnyElement>,
 }
 
@@ -91,6 +92,7 @@ impl<'a> CommentCard<'a> {
             like: Some(CommentLike::new(comment.liked(), comment.like)),
             reply: None,
             collapse: None,
+            open_picture: None,
             footer: Vec::new(),
         }
     }
@@ -130,6 +132,11 @@ impl<'a> CommentCard<'a> {
         self
     }
 
+    pub fn open_picture(mut self, open_picture: Option<comment_picture::OpenPicture>) -> Self {
+        self.open_picture = open_picture;
+        self
+    }
+
     pub fn footer(mut self, footer: impl IntoElement) -> Self {
         self.footer.push(footer.into_any_element());
         self
@@ -145,6 +152,7 @@ impl<'a> CommentCard<'a> {
             like,
             reply,
             collapse,
+            open_picture,
             footer,
         } = self;
         let theme = cx.theme();
@@ -299,6 +307,7 @@ impl<'a> CommentCard<'a> {
                         this.child(comment_picture::grid(
                             comment.rpid,
                             &comment.content.pictures,
+                            open_picture,
                             cx,
                         ))
                     })

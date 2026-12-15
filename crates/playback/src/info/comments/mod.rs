@@ -1,15 +1,19 @@
 rigili_macro::mod_prv!(composer, list, thread);
 
 use std::collections::VecDeque;
+use std::rc::Rc;
 
 use gpui_kit::base::ElementExt;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use rigili_bilibili::Comment;
 use rigili_bilibili::CommentPage;
+#[cfg(test)]
+use rigili_bilibili::CommentPicture;
 use rigili_bilibili::api::comment::CommentSort;
-use rigili_bilibili::{Comment, CommentPicture};
 use rigili_core::client;
+use rigili_core::comment_picture::{OnGroupChange, PictureGroup};
 use rigili_core::runtime::spawn_api;
 use rigili_core::scroll::{list_item_is_visible, reveal_list_item};
 use rigili_core::toast;
@@ -604,7 +608,7 @@ impl InfoPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(pictures) = selected_comment_pictures(
+        let Some(comment) = selected_comment(
             self.thread.as_ref(),
             self.thread_selection,
             &self.comments,
@@ -612,7 +616,72 @@ impl InfoPanel {
         ) else {
             return;
         };
-        rigili_core::comment_picture::open(pictures, 0, window, cx);
+        if comment.content.pictures.is_empty() {
+            return;
+        }
+        let rpid = comment.rpid;
+        self.open_comment_picture(rpid, 0, window, cx);
+    }
+
+    pub(super) fn open_comment_picture(
+        &mut self,
+        rpid: u64,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let groups = picture_groups(self.thread.as_ref(), &self.comments);
+        let Some(group_index) = groups.iter().position(|group| group.rpid == rpid) else {
+            return;
+        };
+        let weak = cx.entity().downgrade();
+        let on_group_change: OnGroupChange = Rc::new(move |target_rpid, _, cx| {
+            let _ = weak.update(cx, |this, cx| this.select_comment_by_rpid(target_rpid, cx));
+        });
+        rigili_core::comment_picture::open_gallery(
+            groups,
+            group_index,
+            index,
+            Some(on_group_change),
+            window,
+            cx,
+        );
+    }
+
+    fn select_comment_by_rpid(&mut self, rpid: u64, cx: &mut Context<Self>) {
+        if let Some(thread) = &self.thread {
+            let row = if thread.root.rpid == rpid {
+                Some(0)
+            } else {
+                thread
+                    .replies
+                    .iter()
+                    .position(|reply| reply.rpid == rpid)
+                    .map(|index| index + 1)
+            };
+            if let Some(row) = row {
+                let downward = self.thread_selection.is_some_and(|prev| row > prev);
+                self.thread_selection = Some(row);
+                let list = self.thread_list.clone();
+                self.reveal_comment_row(&list, row, downward);
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(row) = self.comments.iter().position(|comment| {
+            comment.rpid == rpid
+                || comment
+                    .replies()
+                    .iter()
+                    .take(PREVIEW_REPLIES)
+                    .any(|reply| reply.rpid == rpid)
+        }) {
+            let downward = self.comments_selection.is_some_and(|prev| row > prev);
+            self.comments_selection = Some(row);
+            let list = self.comments_list.clone();
+            self.reveal_comment_row(&list, row, downward);
+            cx.notify();
+        }
     }
 
     pub(crate) fn toggle_selected_comment_like(
@@ -785,6 +854,7 @@ fn selected_comment<'a>(
     }
 }
 
+#[cfg(test)]
 fn selected_comment_pictures<'a>(
     thread: Option<&'a CommentThread>,
     thread_selection: Option<usize>,
@@ -793,6 +863,32 @@ fn selected_comment_pictures<'a>(
 ) -> Option<&'a [CommentPicture]> {
     let comment = selected_comment(thread, thread_selection, comments, comments_selection)?;
     (!comment.content.pictures.is_empty()).then_some(comment.content.pictures.as_slice())
+}
+
+fn picture_groups(thread: Option<&CommentThread>, comments: &[Comment]) -> Vec<PictureGroup> {
+    let mut groups = Vec::new();
+    let mut push = |comment: &Comment| {
+        if !comment.content.pictures.is_empty() {
+            groups.push(PictureGroup {
+                rpid: comment.rpid,
+                pictures: comment.content.pictures.clone(),
+            });
+        }
+    };
+    if let Some(thread) = thread {
+        push(&thread.root);
+        for reply in &thread.replies {
+            push(reply);
+        }
+    } else {
+        for comment in comments {
+            push(comment);
+            for reply in comment.replies().iter().take(PREVIEW_REPLIES) {
+                push(reply);
+            }
+        }
+    }
+    groups
 }
 
 fn selection_outline(primary: Hsla, radius: Pixels, active: bool) -> impl IntoElement {
@@ -842,8 +938,8 @@ fn drain_back_pages(pages: &mut VecDeque<usize>) -> (u32, usize) {
 mod tests {
     use super::list::has_hidden_replies;
     use super::{
-        COMMENT_RETAIN_PAGES, CommentThread, drain_back_pages, drain_front_pages, selected_comment,
-        selected_comment_pictures,
+        COMMENT_RETAIN_PAGES, CommentThread, drain_back_pages, drain_front_pages, picture_groups,
+        selected_comment, selected_comment_pictures,
     };
     use crate::info::{InfoPanel, InfoSelections, InfoTab, LIST_PADDING};
     use gpui_kit::TestSupportExt as _;
@@ -930,6 +1026,16 @@ mod tests {
         assert!(selected_comment_pictures(Some(&thread), Some(1), &list, None).is_none());
         assert!(selected_comment_pictures(Some(&thread), Some(2), &list, None).is_some());
         assert!(selected_comment_pictures(Some(&thread), Some(3), &list, None).is_none());
+
+        let mut with_reply = plain(10);
+        with_reply.replies = Some(vec![plain(11), pictured(12), pictured(13)]);
+        let groups = picture_groups(None, &[pictured(1), plain(2), with_reply, pictured(20)]);
+        let rpids: Vec<u64> = groups.iter().map(|group| group.rpid).collect();
+        assert_eq!(rpids, vec![1, 12, 20]);
+
+        let thread_groups = picture_groups(Some(&thread), &list);
+        let thread_rpids: Vec<u64> = thread_groups.iter().map(|group| group.rpid).collect();
+        assert_eq!(thread_rpids, vec![1, 3]);
     }
 
     #[test]

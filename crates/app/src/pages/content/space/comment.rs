@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::button::*;
@@ -11,7 +12,9 @@ use rigili_bilibili::api::comment::CommentSort;
 use rigili_bilibili::{Client, Comment, CommentPage, DynamicItem};
 use rigili_core::client;
 use rigili_core::comment_card::{Action as CardAction, CommentCard, CommentCollapse};
+use rigili_core::comment_picture::{OnGroupChange, OpenPicture, PictureGroup};
 use rigili_core::format_count;
+use rigili_core::scroll::reveal_list_item;
 
 use crate::shared::browse::paging::{Page, Paged, spawn_first, spawn_more};
 
@@ -267,13 +270,25 @@ impl CommentsView {
         let up = self.dynamic.author().mid != 0
             && self.dynamic.author().mid == comment.member.mid;
         let expanded = self.expanded.contains(&rpid);
-        let collapse: CardAction = std::rc::Rc::new(move |_, cx| {
-            let _ = weak.update(cx, |this, cx| this.toggle_expanded(rpid, row, cx));
+        let collapse: CardAction = Rc::new({
+            let weak = weak.clone();
+            move |_, cx| {
+                let _ = weak.update(cx, |this, cx| this.toggle_expanded(rpid, row, cx));
+            }
+        });
+        let open_picture = (!comment.content.pictures.is_empty()).then(|| {
+            let open: OpenPicture = Rc::new(move |target_rpid, index, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.open_comment_picture(target_rpid, index, window, cx);
+                });
+            });
+            open
         });
         let card = CommentCard::new(comment)
             .avatar_size(if depth == 0 { px(32.) } else { px(24.) })
             .up(up)
-            .collapse(Some(CommentCollapse::new(expanded, width, collapse)));
+            .collapse(Some(CommentCollapse::new(expanded, width, collapse)))
+            .open_picture(open_picture);
         let card = if comment.rcount > 0 {
             card.footer(div().child(format!("{} 条回复", format_count(comment.rcount))))
         } else {
@@ -287,6 +302,57 @@ impl CommentsView {
                 this.child(v_flex().gap_2().pl(px(40.)).children(nested_views))
             })
             .into_any_element()
+    }
+
+    fn open_comment_picture(
+        &self,
+        rpid: u64,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut groups = Vec::new();
+        let mut push = |comment: &Comment| {
+            if !comment.content.pictures.is_empty() {
+                groups.push(PictureGroup {
+                    rpid: comment.rpid,
+                    pictures: comment.content.pictures.clone(),
+                });
+            }
+        };
+        for comment in &self.state.items {
+            push(comment);
+            for reply in comment.replies().iter().take(2) {
+                push(reply);
+            }
+        }
+        let Some(group_index) = groups.iter().position(|group| group.rpid == rpid) else {
+            return;
+        };
+        let weak = cx.entity().downgrade();
+        let on_group_change: OnGroupChange = Rc::new(move |target_rpid, _, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(row) = this.state.items.iter().position(|comment| {
+                    comment.rpid == target_rpid
+                        || comment
+                            .replies()
+                            .iter()
+                            .take(2)
+                            .any(|reply| reply.rpid == target_rpid)
+                }) {
+                    reveal_list_item(&this.list, row, gpui_kit::Edges::all(px(0.)));
+                    cx.notify();
+                }
+            });
+        });
+        rigili_core::comment_picture::open_gallery(
+            groups,
+            group_index,
+            index,
+            Some(on_group_change),
+            window,
+            cx,
+        );
     }
 
     fn render_initial_state(&self, cx: &mut Context<Self>) -> AnyElement {
