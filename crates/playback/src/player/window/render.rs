@@ -199,8 +199,8 @@ impl Render for PlayerWindow {
                 let info = this.tab().info.clone();
                 info.update(cx, |info, cx| info.begin_like_press(window, cx));
             }))
-            .on_action(cx.listener(|this, _: &TogglePanel, _, cx| {
-                this.toggle_panel_visibility(cx);
+            .on_action(cx.listener(|this, _: &TogglePanel, window, cx| {
+                this.toggle_panel_visibility(window, cx);
             }))
             .on_action(cx.listener(|this, _: &PreviousInfoTab, window, cx| {
                 this.step_info_tab(-1, window, cx);

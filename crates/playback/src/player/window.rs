@@ -390,10 +390,28 @@ impl PlayerWindow {
         self.restore_info_focus(window, cx);
     }
 
+    fn panel_visible(&self, window: &Window) -> bool {
+        self.show_info
+            && !self.tab().is_live
+            && (window.is_fullscreen() || window.viewport_size().width >= INFO_MIN_WINDOW)
+    }
+
     fn remember_info_focus(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.panel_visible(window) {
+            return;
+        }
         let info = self.tab().info.clone();
         let focused = info.update(cx, |info, cx| info.take_focus_memory(window, cx));
         self.tab_mut().info_focused = focused;
+    }
+
+    fn hide_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_info_focus(window, cx);
+        self.show_info = false;
+        if self.tab().info_focused {
+            self.player
+                .update(cx, |player, cx| player.focus_player(window, cx));
+        }
     }
 
     fn restore_info_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -723,18 +741,29 @@ impl PlayerWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let was_visible = self.show_info;
         let current = self.tab().info.read(cx).tab();
-        self.show_info = panel_visibility(self.show_info, current, tab);
-        if self.show_info {
+        if !panel_visibility(self.show_info, current, tab) {
+            self.hide_panel(window, cx);
+        } else {
+            self.show_info = true;
             self.tab()
                 .info
                 .update(cx, |info, cx| info.show_tab(tab, window, cx));
+            if !was_visible {
+                self.restore_info_focus(window, cx);
+            }
         }
         cx.notify();
     }
 
-    pub(crate) fn toggle_panel_visibility(&mut self, cx: &mut Context<Self>) {
-        self.show_info = !self.show_info;
+    pub(crate) fn toggle_panel_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_info {
+            self.hide_panel(window, cx);
+        } else {
+            self.show_info = true;
+            self.restore_info_focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -751,10 +780,14 @@ impl PlayerWindow {
         let Some(next) = current.step(delta) else {
             return;
         };
+        let was_visible = self.show_info;
         self.show_info = true;
         self.tab()
             .info
             .update(cx, |info, cx| info.show_tab(next, window, cx));
+        if !was_visible {
+            self.restore_info_focus(window, cx);
+        }
         cx.notify();
     }
 
