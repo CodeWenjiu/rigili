@@ -25,9 +25,9 @@ actions!(
         SpeedDown,
         /// 加速
         SpeedUp,
-        /// 上一个分P
+        /// 上一个分P / 合集
         PreviousPage,
-        /// 下一个分P
+        /// 下一个分P / 合集
         NextPage,
         /// 静音
         ToggleMute,
@@ -67,6 +67,10 @@ actions!(
         PreviousRelated,
         /// 下一个相关推荐
         NextRelated,
+        /// 进入合集
+        EnterSeason,
+        /// 退出合集
+        ExitSeason,
         /// 播放相关推荐
         PlayRelated,
         /// 在新标签页播放相关推荐
@@ -260,6 +264,16 @@ const COMMANDS: &[Command] = &[
         keys: "j",
         context: RELATED,
         action: || Box::new(NextRelated),
+    },
+    Command {
+        keys: "l",
+        context: RELATED,
+        action: || Box::new(EnterSeason),
+    },
+    Command {
+        keys: "h",
+        context: RELATED,
+        action: || Box::new(ExitSeason),
     },
     Command {
         keys: "o",
@@ -469,7 +483,7 @@ mod tests {
     #[test]
     fn list_commands_only_apply_in_their_own_context() {
         let player = KeyContext::parse(PLAYER).expect("player context");
-        for (context, expected) in [(COMMENTS, 7), (PLAYLIST, 6), (RELATED, 6)] {
+        for (context, expected) in [(COMMENTS, 7), (PLAYLIST, 6), (RELATED, 8)] {
             let panel = KeyContext::parse(context).expect("panel context");
             let commands = COMMANDS
                 .iter()

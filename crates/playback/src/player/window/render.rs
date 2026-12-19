@@ -10,7 +10,8 @@ use rigili_core::FocusMain;
 use super::{INFO_MIN_WINDOW, PlayerWindow};
 use crate::info::InfoTab;
 use crate::shortcuts::{
-    AddToPlaylist, BackComments, CloseCommentThread, CloseTab, ExpandReplies, INFO, LikeComment,
+    AddToPlaylist, BackComments, CloseCommentThread, CloseTab, EnterSeason, ExitSeason,
+    ExpandReplies, INFO, LikeComment,
     LikeVideo, NextComment, NextInfoTab, NextPage, NextPlaylistEntry, NextRelated, NextTab,
     NextVideo, OpenCommentImage, OpenRelatedAuthor, OpenVideoAuthor, PlayPlaylistEntry,
     PlayRelated, PlayRelatedInNewTab, PlaylistChild, PlaylistParent, PreviousComment,
@@ -218,6 +219,12 @@ impl Render for PlayerWindow {
             }))
             .on_action(cx.listener(|this, _: &NextRelated, _, cx| {
                 this.step_related(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &EnterSeason, _, cx| {
+                this.enter_season(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ExitSeason, _, cx| {
+                this.exit_season(cx);
             }))
             .on_action(cx.listener(|this, _: &PlayRelated, _, cx| {
                 this.play_related(false, cx);

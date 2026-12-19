@@ -14,7 +14,7 @@ use rigili_core::video::video_title;
 use serde::{Deserialize, Serialize};
 
 use super::nav::{FocusNav, clamp_selection, stepped_selection};
-use super::{InfoEvent, InfoPanel, InfoTab, LIST_PADDING};
+use super::{InfoEvent, InfoPanel, InfoSelection, InfoTab, LIST_PADDING};
 use crate::request::{PlaybackRequest, PlaybackSource};
 use crate::shortcuts::PLAYLIST;
 
@@ -1196,13 +1196,40 @@ impl InfoPanel {
     }
 
     pub(crate) fn add_selected_related_to_playlist(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(video) = self
-            .related_selection
-            .and_then(|index| self.related.get(index))
-        else {
-            return false;
-        };
-        self.append_entry(PlaylistEntry::from_recommend(video), cx)
+        match self.info_selection {
+            Some(InfoSelection::Related(index)) => {
+                let Some(video) = self.related.get(index) else {
+                    return false;
+                };
+                self.append_entry(PlaylistEntry::from_recommend(video), cx)
+            }
+            Some(InfoSelection::Season {
+                episode: Some(index),
+            }) => {
+                let Some(details) = self.details.as_deref() else {
+                    return false;
+                };
+                let Some(episode) = details
+                    .ugc_season
+                    .as_ref()
+                    .and_then(|season| season.episodes().get(index).copied())
+                else {
+                    return false;
+                };
+                if episode.bvid.is_empty() {
+                    return false;
+                }
+                let request = PlaybackRequest::video(
+                    episode.display_title().to_owned(),
+                    episode.bvid.clone(),
+                    (episode.cid != 0).then_some(episode.cid),
+                );
+                let duration = format_duration(episode.duration());
+                let author = details.owner.to_string();
+                self.append_entry(PlaylistEntry::new(request, author, duration), cx)
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn add_to_playlist(

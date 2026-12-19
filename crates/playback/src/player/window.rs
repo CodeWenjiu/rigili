@@ -261,6 +261,19 @@ impl PlayerWindow {
         }
         match event {
             InfoEvent::SelectPage(cid) => self.select_page(*cid, cx),
+            InfoEvent::SelectSeasonEpisode {
+                bvid,
+                cid,
+                title,
+                new_tab,
+            } => {
+                let request = PlaybackRequest::video(title.clone(), bvid.clone(), *cid);
+                if *new_tab {
+                    self.play(request, true, window, cx);
+                } else {
+                    self.switch_season_episode(request, cx);
+                }
+            }
             InfoEvent::PlayRelated {
                 bvid,
                 cid,
@@ -816,6 +829,18 @@ impl PlayerWindow {
         info.update(cx, |info, cx| info.step_related(delta, cx));
     }
 
+    fn enter_season(&mut self, cx: &mut Context<Self>) {
+        let info = self.tab().info.clone();
+        info.update(cx, |info, cx| info.enter_season(cx));
+    }
+
+    fn exit_season(&mut self, cx: &mut Context<Self>) {
+        let info = self.tab().info.clone();
+        info.update(cx, |info, cx| {
+            info.exit_season(cx);
+        });
+    }
+
     fn play_related(&mut self, new_tab: bool, cx: &mut Context<Self>) {
         let info = self.tab().info.clone();
         info.update(cx, |info, cx| info.play_related(new_tab, cx));
@@ -890,8 +915,12 @@ impl PlayerWindow {
         }
         let next_page = self.player.read(cx).adjacent_page(1);
         let info = self.tab().info.clone();
-        match choose_advance(next_page, || info.update(cx, |info, cx| info.next_video(cx))) {
+        let next_season = info.read(cx).adjacent_season_episode(1);
+        match choose_advance(next_page, next_season, || {
+            info.update(cx, |info, cx| info.next_video(cx))
+        }) {
             Some(Advance::Page(cid)) => self.select_page(cid, cx),
+            Some(Advance::SeasonEpisode(request)) => self.switch_season_episode(request, cx),
             Some(Advance::Entry(request)) => self.start_active(request, cx),
             None => {}
         }
@@ -915,8 +944,12 @@ impl PlayerWindow {
     }
 
     fn exit_related(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.tab().info.read(cx).related_focused(window) {
+        let info = self.tab().info.clone();
+        if !info.read(cx).related_focused(window) {
             return false;
+        }
+        if info.update(cx, |info, cx| info.exit_season(cx)) {
+            return true;
         }
         self.player
             .update(cx, |player, cx| player.focus_player(window, cx));
@@ -1383,10 +1416,14 @@ impl PlayerWindow {
     }
 
     fn step_page(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let Some(cid) = self.player.read(cx).adjacent_page(delta) else {
+        if let Some(cid) = self.player.read(cx).adjacent_page(delta) {
+            self.select_page(cid, cx);
             return;
-        };
-        self.select_page(cid, cx);
+        }
+        let info = self.tab().info.clone();
+        if let Some(request) = info.read(cx).adjacent_season_episode(delta) {
+            self.switch_season_episode(request, cx);
+        }
     }
 
     fn select_page(&mut self, cid: u64, cx: &mut Context<Self>) {
@@ -1557,6 +1594,30 @@ impl PlayerWindow {
         self.start_active(request, cx);
     }
 
+    fn switch_season_episode(&mut self, request: PlaybackRequest, cx: &mut Context<Self>) {
+        if self.tab().loading {
+            return;
+        }
+        if let (
+            PlaybackSource::Video { bvid: current, .. },
+            PlaybackSource::Video {
+                bvid,
+                cid: Some(cid),
+                ..
+            },
+        ) = (&self.tab().request.source, &request.source)
+            && bvid == current
+        {
+            self.select_page(*cid, cx);
+            return;
+        }
+        let source = request.source.clone();
+        self.tab()
+            .info
+            .update(cx, |info, _| info.remember_source(source));
+        self.start_active(request, cx);
+    }
+
     fn retry(&mut self, cx: &mut Context<Self>) {
         let request = self.tab().request.clone();
         self.start_active(request, cx);
@@ -1664,15 +1725,20 @@ fn can_focus_panel(show_info: bool, is_live: bool, roomy: bool) -> bool {
 
 enum Advance<T> {
     Page(u64),
+    SeasonEpisode(T),
     Entry(T),
 }
 
 fn choose_advance<T>(
     next_page: Option<u64>,
+    next_season: Option<T>,
     next_entry: impl FnOnce() -> Option<T>,
 ) -> Option<Advance<T>> {
     if let Some(cid) = next_page {
         return Some(Advance::Page(cid));
+    }
+    if let Some(episode) = next_season {
+        return Some(Advance::SeasonEpisode(episode));
     }
     next_entry().map(Advance::Entry)
 }
@@ -1776,19 +1842,33 @@ mod tests {
 
     #[test]
     fn a_finished_page_advances_before_the_playlist() {
-        let mut asked = false;
-        let target = choose_advance(Some(2), || {
-            asked = true;
+        let mut asked_playlist = false;
+        let target = choose_advance(Some(2), Some("season"), || {
+            asked_playlist = true;
             Some("next")
         });
         assert!(matches!(target, Some(Advance::Page(2))));
-        assert!(!asked, "the playlist must not advance while a page remains");
+        assert!(
+            !asked_playlist,
+            "the playlist must not advance while a page remains"
+        );
+
+        let mut asked_playlist = false;
+        let target = choose_advance(None, Some("season"), || {
+            asked_playlist = true;
+            Some("next")
+        });
+        assert!(matches!(target, Some(Advance::SeasonEpisode("season"))));
+        assert!(
+            !asked_playlist,
+            "the playlist must not advance while a collection episode remains"
+        );
 
         assert!(matches!(
-            choose_advance(None, || Some("next")),
+            choose_advance(None, None, || Some("next")),
             Some(Advance::Entry("next"))
         ));
-        assert!(choose_advance::<&str>(None, || None).is_none());
+        assert!(choose_advance::<&str>(None, None, || None).is_none());
     }
 
     #[test]

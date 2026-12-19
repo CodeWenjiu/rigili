@@ -58,6 +58,129 @@ pub struct VideoInfo {
     pub redirect_url: String,
     #[serde(default)]
     pub pages: Vec<VideoPage>,
+    #[serde(default)]
+    pub ugc_season: Option<UgcSeason>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct UgcSeason {
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub intro: String,
+    #[serde(default)]
+    pub ep_count: u32,
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub sections: Vec<UgcSeasonSection>,
+}
+
+impl UgcSeason {
+    pub fn episodes(&self) -> Vec<&UgcSeasonEpisode> {
+        self.sections
+            .iter()
+            .flat_map(|section| section.episodes.iter())
+            .filter(|episode| !episode.bvid.is_empty())
+            .collect()
+    }
+
+    pub fn has_episodes(&self) -> bool {
+        self.sections
+            .iter()
+            .flat_map(|section| section.episodes.iter())
+            .any(|episode| !episode.bvid.is_empty())
+    }
+
+    pub fn current_episode_index(
+        &self,
+        bvid: &str,
+        aid: u64,
+        selected_cid: Option<u64>,
+    ) -> Option<usize> {
+        let episodes = self.episodes();
+        if let Some(cid) = selected_cid
+            && let Some(index) = episodes
+                .iter()
+                .position(|ep| ep.cid == cid && ep.matches_video(bvid, aid))
+        {
+            return Some(index);
+        }
+        episodes.iter().position(|ep| ep.matches_video(bvid, aid))
+    }
+
+    pub fn adjacent_episode(
+        &self,
+        bvid: &str,
+        aid: u64,
+        selected_cid: Option<u64>,
+        delta: isize,
+    ) -> Option<&UgcSeasonEpisode> {
+        let episodes = self.episodes();
+        let current = self.current_episode_index(bvid, aid, selected_cid)?;
+        let next = current.checked_add_signed(delta)?;
+        episodes.get(next).copied()
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct UgcSeasonSection {
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub episodes: Vec<UgcSeasonEpisode>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct UgcSeasonEpisode {
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
+    pub aid: u64,
+    #[serde(default)]
+    pub cid: u64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub bvid: String,
+    #[serde(default)]
+    pub arc: UgcSeasonArc,
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub pages: Vec<VideoPage>,
+}
+
+impl UgcSeasonEpisode {
+    pub fn display_title(&self) -> &str {
+        if !self.title.is_empty() {
+            &self.title
+        } else if !self.arc.title.is_empty() {
+            &self.arc.title
+        } else {
+            &self.bvid
+        }
+    }
+
+    pub fn duration(&self) -> u64 {
+        if self.arc.duration > 0 {
+            self.arc.duration
+        } else {
+            self.pages.first().map_or(0, |page| page.duration)
+        }
+    }
+
+    fn matches_video(&self, bvid: &str, aid: u64) -> bool {
+        (!bvid.is_empty() && self.bvid == bvid) || (aid != 0 && self.aid == aid)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct UgcSeasonArc {
+    #[serde(default)]
+    pub duration: u64,
+    #[serde(default)]
+    pub title: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -899,5 +1022,96 @@ mod tests {
         assert_eq!((shot.frame_width, shot.frame_height), (160, 90));
         assert_eq!(shot.index, [0., 0., 5., 11.]);
         assert_eq!(shot.frame_at(6.).unwrap().x, 160 * 2);
+    }
+
+    #[test]
+    fn parses_ugc_season_and_steps_across_sections() {
+        let info: super::VideoInfo = serde_json::from_str(
+            r#"{
+                "bvid": "BV1ep1",
+                "aid": 100,
+                "cid": 1001,
+                "pic": "",
+                "title": "前传",
+                "duration": 180,
+                "pubdate": 0,
+                "owner": {"mid": 1, "name": "up", "face": ""},
+                "pages": [{"cid": 1001, "page": 1, "part": "P1", "duration": 180}],
+                "ugc_season": {
+                    "id": 99,
+                    "title": "新宿决战",
+                    "ep_count": 3,
+                    "sections": [
+                        {
+                            "id": 1,
+                            "title": "正片",
+                            "episodes": [
+                                {
+                                    "id": 11,
+                                    "aid": 100,
+                                    "cid": 1001,
+                                    "title": "前传",
+                                    "bvid": "BV1ep1",
+                                    "arc": {"duration": 180, "title": "完整标题前传"},
+                                    "pages": null
+                                },
+                                {
+                                    "id": 12,
+                                    "aid": 101,
+                                    "cid": 1002,
+                                    "title": "",
+                                    "bvid": "BV1ep2",
+                                    "arc": {"duration": 0, "title": "E01"},
+                                    "pages": [{"cid": 1002, "page": 1, "part": "P1", "duration": 240}]
+                                }
+                            ]
+                        },
+                        {
+                            "id": 2,
+                            "title": "番外",
+                            "episodes": [
+                                {
+                                    "id": 13,
+                                    "aid": 101,
+                                    "cid": 1003,
+                                    "title": "E01 P2",
+                                    "bvid": "BV1ep2",
+                                    "arc": {"duration": 300, "title": "E01"}
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let season = info.ugc_season.as_ref().expect("ugc season");
+        assert_eq!(season.title, "新宿决战");
+        assert_eq!(season.episodes().len(), 3);
+        assert_eq!(season.episodes()[0].display_title(), "前传");
+        assert_eq!(season.episodes()[0].duration(), 180);
+        assert_eq!(season.episodes()[1].display_title(), "E01");
+        assert_eq!(season.episodes()[1].duration(), 240);
+
+        assert_eq!(season.current_episode_index("BV1ep1", 100, Some(1001)), Some(0));
+        assert_eq!(season.current_episode_index("BV1ep2", 101, Some(1002)), Some(1));
+        assert_eq!(season.current_episode_index("BV1ep2", 101, Some(1003)), Some(2));
+        assert_eq!(season.current_episode_index("BV1ep2", 101, None), Some(1));
+
+        assert!(season.adjacent_episode("BV1ep1", 100, Some(1001), -1).is_none());
+        assert_eq!(
+            season
+                .adjacent_episode("BV1ep1", 100, Some(1001), 1)
+                .map(|ep| (ep.bvid.as_str(), ep.cid)),
+            Some(("BV1ep2", 1002))
+        );
+        assert_eq!(
+            season
+                .adjacent_episode("BV1ep2", 101, Some(1002), 1)
+                .map(|ep| (ep.bvid.as_str(), ep.cid)),
+            Some(("BV1ep2", 1003))
+        );
+        assert!(season.adjacent_episode("BV1ep2", 101, Some(1003), 1).is_none());
     }
 }

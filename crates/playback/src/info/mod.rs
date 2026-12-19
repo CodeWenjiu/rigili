@@ -21,7 +21,9 @@ use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rigili_bilibili::api::comment::CommentSort;
-use rigili_bilibili::{ArchiveRelation, Comment, RecommendVideo, VideoInfo, VideoPage};
+use rigili_bilibili::{
+    ArchiveRelation, Comment, RecommendVideo, UgcSeason, VideoInfo, VideoPage,
+};
 use rigili_core::client;
 use rigili_core::runtime::spawn_api;
 use rigili_core::{api_error_message, api_task_error_message, format_count, format_datetime};
@@ -56,6 +58,12 @@ pub(super) const LIST_PADDING: Edges<Pixels> = Edges {
 
 pub(super) enum InfoEvent {
     SelectPage(u64),
+    SelectSeasonEpisode {
+        bvid: String,
+        cid: Option<u64>,
+        title: String,
+        new_tab: bool,
+    },
     PlayRelated {
         bvid: String,
         cid: u64,
@@ -116,6 +124,18 @@ enum PanelFocus {
     Composer,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InfoSelection {
+    Intro,
+    Season { episode: Option<usize> },
+    Related(usize),
+}
+
+pub(super) enum SeasonRow {
+    Heading(SharedString),
+    Episode(usize),
+}
+
 
 struct VideoDetails {
     aid: u64,
@@ -130,6 +150,7 @@ struct VideoDetails {
     description: SharedString,
     no_reprint: bool,
     pages: Arc<Vec<VideoPage>>,
+    ugc_season: Option<UgcSeason>,
 }
 
 impl VideoDetails {
@@ -144,6 +165,7 @@ impl VideoDetails {
             rights,
             desc,
             pages,
+            ugc_season,
             ..
         } = info;
         Self {
@@ -159,6 +181,7 @@ impl VideoDetails {
             description: desc.into(),
             no_reprint: rights.no_reprint != 0,
             pages: Arc::new(pages),
+            ugc_season,
         }
     }
 }
@@ -168,9 +191,10 @@ pub(super) struct InfoPanel {
     selected_cid: Option<u64>,
     busy: bool,
     info_list: ListState,
+    season_list: ListState,
+    season_rows: Vec<SeasonRow>,
     related: Vec<RecommendVideo>,
-    related_selection: Option<usize>,
-    intro_selected: bool,
+    info_selection: Option<InfoSelection>,
     related_focus: FocusNav,
     related_more: bool,
     related_more_loading: bool,
@@ -309,9 +333,10 @@ impl InfoPanel {
             selected_cid: None,
             busy: false,
             info_list: ListState::new(0, ListAlignment::Top, px(240.)),
+            season_list: ListState::new(0, ListAlignment::Top, px(240.)),
+            season_rows: Vec::new(),
             related: Vec::new(),
-            related_selection: None,
-            intro_selected: false,
+            info_selection: None,
             related_focus: FocusNav::new(cx),
             related_more: false,
             related_more_loading: false,
@@ -404,14 +429,31 @@ impl InfoPanel {
             .map(|page| page.duration)
     }
 
+    pub(super) fn adjacent_season_episode(&self, delta: isize) -> Option<PlaybackRequest> {
+        let details = self.details.as_deref()?;
+        let episode = details.ugc_season.as_ref()?.adjacent_episode(
+            &details.bvid,
+            details.aid,
+            self.selected_cid,
+            delta,
+        )?;
+        if episode.bvid.is_empty() {
+            return None;
+        }
+        Some(PlaybackRequest::video(
+            episode.display_title().to_owned(),
+            episode.bvid.clone(),
+            (episode.cid != 0).then_some(episode.cid),
+        ))
+    }
+
     pub(super) fn set(&mut self, info: VideoInfo, cid: u64, cx: &mut Context<Self>) {
         let stat = info.stat.clone();
         self.details = Some(Arc::new(VideoDetails::new(info)));
         self.selected_cid = Some(cid);
         self.busy = false;
         self.related.clear();
-        self.related_selection = None;
-        self.intro_selected = false;
+        self.info_selection = None;
         self.related_more = false;
         self.related_more_loading = false;
         self.related_more_error = None;
@@ -419,6 +461,7 @@ impl InfoPanel {
         self.related_generation = self.related_generation.wrapping_add(1);
         self.related_seen.clear();
         self.info_list.reset(0);
+        self.rebuild_season_rows();
         self.description_expanded = false;
         self.reset_tags();
         self.follow = FlagState::default();
@@ -447,6 +490,7 @@ impl InfoPanel {
         likes: u64,
         cx: &mut Context<Self>,
     ) {
+        let had_season = self.has_season();
         let stat = info.stat.clone();
         let cid = info.cid;
         let details = VideoDetails::new(info);
@@ -459,6 +503,20 @@ impl InfoPanel {
         }
         if !pages.iter().any(|page| Some(page.cid) == self.selected_cid) {
             self.selected_cid = Some(cid);
+        }
+        self.rebuild_season_rows();
+        if had_season != self.has_season() {
+            self.info_list.reset(0);
+        }
+        if let Some(InfoSelection::Season { episode }) = self.info_selection {
+            let count = self.season_episode_count();
+            if count == 0 {
+                self.info_selection = Some(InfoSelection::Intro);
+            } else if let Some(index) = episode {
+                self.info_selection = Some(InfoSelection::Season {
+                    episode: Some(index.min(count - 1)),
+                });
+            }
         }
         self.followers = Some(followers);
         self.owner_likes = Some(likes);
@@ -524,7 +582,10 @@ impl InfoPanel {
                 .details
                 .as_ref()
                 .is_some_and(|details| details.aid != 0 && !details.bvid.is_empty());
-        self.related_selection = clamp_selection(self.related_selection, self.related.len());
+        if let Some(InfoSelection::Related(index)) = self.info_selection {
+            self.info_selection =
+                clamp_selection(Some(index), self.related.len()).map(InfoSelection::Related);
+        }
         self.info_list.remeasure();
         cx.notify();
     }
@@ -587,7 +648,79 @@ impl InfoPanel {
     }
 
     pub(super) fn has_related(&self) -> bool {
-        !self.related.is_empty()
+        !self.related.is_empty() || self.has_season()
+    }
+
+    pub(super) fn has_season(&self) -> bool {
+        self.details
+            .as_deref()
+            .and_then(|details| details.ugc_season.as_ref())
+            .is_some_and(|season| season.has_episodes())
+    }
+
+    fn season_episode_count(&self) -> usize {
+        self.details
+            .as_deref()
+            .and_then(|details| details.ugc_season.as_ref())
+            .map_or(0, |season| season.episodes().len())
+    }
+
+    pub(super) fn related_row_start(&self) -> usize {
+        if self.has_season() { 2 } else { 1 }
+    }
+
+    pub(super) fn rebuild_season_rows(&mut self) {
+        self.season_rows.clear();
+        let Some(details) = self.details.as_deref() else {
+            self.season_list.reset(0);
+            return;
+        };
+        let Some(season) = details.ugc_season.as_ref() else {
+            self.season_list.reset(0);
+            return;
+        };
+        let non_empty_sections = season
+            .sections
+            .iter()
+            .filter(|section| section.episodes.iter().any(|ep| !ep.bvid.is_empty()))
+            .count();
+        let show_section_titles = non_empty_sections > 1;
+        let mut flat_index = 0usize;
+        for section in &season.sections {
+            let count = section
+                .episodes
+                .iter()
+                .filter(|episode| !episode.bvid.is_empty())
+                .count();
+            if count == 0 {
+                continue;
+            }
+            if show_section_titles && !section.title.is_empty() {
+                self.season_rows
+                    .push(SeasonRow::Heading(section.title.clone().into()));
+            }
+            for _ in 0..count {
+                self.season_rows.push(SeasonRow::Episode(flat_index));
+                flat_index += 1;
+            }
+        }
+        self.season_list.reset(self.season_rows.len());
+        if let Some(current) =
+            season.current_episode_index(&details.bvid, details.aid, self.selected_cid)
+            && let Some(row) = self.season_row_for_episode(current)
+            && row > 0
+        {
+            self.season_list.scroll_to(ListOffset {
+                item_ix: row,
+                offset_in_item: px(0.),
+            });
+        }
+    }
+
+    fn season_row_for_episode(&self, episode_index: usize) -> Option<usize> {
+        self.season_rows
+            .iter()
+            .position(|row| matches!(row, SeasonRow::Episode(index) if *index == episode_index))
     }
 
     pub(super) fn related_focused(&self, window: &Window) -> bool {
@@ -598,8 +731,8 @@ impl InfoPanel {
         if self.tab != InfoTab::Info {
             return;
         }
-        if !self.intro_selected && self.related_selection.is_none() {
-            self.intro_selected = true;
+        if self.info_selection.is_none() {
+            self.info_selection = Some(InfoSelection::Intro);
             self.reveal_intro();
         }
         self.related_focus.request_focus();
@@ -607,51 +740,157 @@ impl InfoPanel {
     }
 
     pub(super) fn step_related(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.intro_selected {
-            if delta > 0 {
-                self.intro_selected = false;
-                if !self.related.is_empty() {
-                    self.related_selection = Some(0);
-                    self.reveal_related(0);
+        let has_season = self.has_season();
+        self.info_selection = match self.info_selection {
+            Some(InfoSelection::Intro) => {
+                if delta > 0 {
+                    if has_season {
+                        Some(InfoSelection::Season { episode: None })
+                    } else if !self.related.is_empty() {
+                        Some(InfoSelection::Related(0))
+                    } else {
+                        Some(InfoSelection::Intro)
+                    }
+                } else {
+                    Some(InfoSelection::Intro)
                 }
             }
-        } else if let Some(current) = self.related_selection {
-            let next = current as isize + delta;
-            if next < 0 {
-                self.related_selection = None;
-                self.intro_selected = true;
-            } else if next as usize >= self.related.len() {
-                self.related_selection = Some(self.related.len() - 1);
-            } else {
-                self.related_selection = Some(next as usize);
+            Some(InfoSelection::Season { episode: None }) => {
+                if delta < 0 {
+                    Some(InfoSelection::Intro)
+                } else if delta > 0 && !self.related.is_empty() {
+                    Some(InfoSelection::Related(0))
+                } else {
+                    Some(InfoSelection::Season { episode: None })
+                }
             }
-        } else {
-            self.intro_selected = true;
-        }
-        if self.intro_selected {
-            self.reveal_intro();
-        } else if let Some(index) = self.related_selection {
-            self.reveal_related(index);
+            Some(InfoSelection::Season {
+                episode: Some(current),
+            }) => {
+                let count = self.season_episode_count();
+                if count == 0 {
+                    Some(InfoSelection::Intro)
+                } else {
+                    let next = (current as isize + delta).clamp(0, (count - 1) as isize) as usize;
+                    Some(InfoSelection::Season {
+                        episode: Some(next),
+                    })
+                }
+            }
+            Some(InfoSelection::Related(current)) => {
+                let next = current as isize + delta;
+                if next < 0 {
+                    if has_season {
+                        Some(InfoSelection::Season { episode: None })
+                    } else {
+                        Some(InfoSelection::Intro)
+                    }
+                } else if self.related.is_empty() {
+                    Some(InfoSelection::Intro)
+                } else if next as usize >= self.related.len() {
+                    Some(InfoSelection::Related(self.related.len() - 1))
+                } else {
+                    Some(InfoSelection::Related(next as usize))
+                }
+            }
+            None => Some(InfoSelection::Intro),
+        };
+        match self.info_selection {
+            Some(InfoSelection::Intro) => self.reveal_intro(),
+            Some(InfoSelection::Season { episode: None }) => self.reveal_season(),
+            Some(InfoSelection::Season {
+                episode: Some(index),
+            }) => self.reveal_season_episode(index),
+            Some(InfoSelection::Related(index)) => self.reveal_related(index),
+            None => {}
         }
         cx.notify();
     }
 
-    pub(super) fn play_related(&mut self, new_tab: bool, cx: &mut Context<Self>) {
-        if self.intro_selected {
+    pub(super) fn enter_season(&mut self, cx: &mut Context<Self>) {
+        if self.info_selection != Some(InfoSelection::Season { episode: None }) {
             return;
         }
-        let Some(video) = self
-            .related_selection
-            .and_then(|index| self.related.get(index))
-        else {
+        let count = self.season_episode_count();
+        if count == 0 {
             return;
-        };
-        cx.emit(InfoEvent::PlayRelated {
-            bvid: video.bvid.clone(),
-            cid: video.cid,
-            title: video.title.clone(),
-            new_tab,
+        }
+        if self.season_rows.is_empty() {
+            self.rebuild_season_rows();
+        }
+        let default = self
+            .details
+            .as_deref()
+            .and_then(|details| {
+                details
+                    .ugc_season
+                    .as_ref()?
+                    .current_episode_index(&details.bvid, details.aid, self.selected_cid)
+            })
+            .unwrap_or(0)
+            .min(count - 1);
+        self.info_selection = Some(InfoSelection::Season {
+            episode: Some(default),
         });
+        self.reveal_season_episode(default);
+        cx.notify();
+    }
+
+    pub(super) fn exit_season(&mut self, cx: &mut Context<Self>) -> bool {
+        if !matches!(
+            self.info_selection,
+            Some(InfoSelection::Season { episode: Some(_) })
+        ) {
+            return false;
+        }
+        self.info_selection = Some(InfoSelection::Season { episode: None });
+        self.reveal_season();
+        cx.notify();
+        true
+    }
+
+    pub(super) fn play_related(&mut self, new_tab: bool, cx: &mut Context<Self>) {
+        match self.info_selection {
+            Some(InfoSelection::Related(index)) => {
+                let Some(video) = self.related.get(index) else {
+                    return;
+                };
+                cx.emit(InfoEvent::PlayRelated {
+                    bvid: video.bvid.clone(),
+                    cid: video.cid,
+                    title: video.title.clone(),
+                    new_tab,
+                });
+            }
+            Some(InfoSelection::Season {
+                episode: Some(index),
+            }) => {
+                let Some(details) = self.details.as_deref() else {
+                    return;
+                };
+                let Some(season) = details.ugc_season.as_ref() else {
+                    return;
+                };
+                let current =
+                    season.current_episode_index(&details.bvid, details.aid, self.selected_cid);
+                if current == Some(index) && !new_tab {
+                    return;
+                }
+                let Some(episode) = season.episodes().get(index).copied() else {
+                    return;
+                };
+                if episode.bvid.is_empty() {
+                    return;
+                }
+                cx.emit(InfoEvent::SelectSeasonEpisode {
+                    bvid: episode.bvid.clone(),
+                    cid: (episode.cid != 0).then_some(episode.cid),
+                    title: episode.display_title().to_owned(),
+                    new_tab,
+                });
+            }
+            _ => {}
+        }
     }
 
     pub(super) fn open_author(&mut self, cx: &mut Context<Self>) {
@@ -668,10 +907,11 @@ impl InfoPanel {
     }
 
     pub(super) fn open_related_author(&mut self, cx: &mut Context<Self>) {
-        let Some(video) = self
-            .related_selection
-            .and_then(|index| self.related.get(index))
-        else {
+        let Some(InfoSelection::Related(index)) = self.info_selection else {
+            self.open_author(cx);
+            return;
+        };
+        let Some(video) = self.related.get(index) else {
             self.open_author(cx);
             return;
         };
@@ -688,8 +928,25 @@ impl InfoPanel {
         self.info_list.scroll_to(ListOffset::default());
     }
 
+    fn reveal_season(&self) {
+        if self.has_season() {
+            rigili_core::scroll::reveal_list_item(&self.info_list, 1, Edges::default());
+        }
+    }
+
+    fn reveal_season_episode(&self, episode_index: usize) {
+        self.reveal_season();
+        if let Some(row) = self.season_row_for_episode(episode_index) {
+            rigili_core::scroll::reveal_list_item(&self.season_list, row, Edges::default());
+        }
+    }
+
     fn reveal_related(&self, index: usize) {
-        rigili_core::scroll::reveal_list_item(&self.info_list, index + 1, Edges::default());
+        rigili_core::scroll::reveal_list_item(
+            &self.info_list,
+            index + self.related_row_start(),
+            Edges::default(),
+        );
     }
 
     pub(super) fn clear_spanning_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -774,7 +1031,7 @@ mod tests {
     use gpui_kit::{AppContext, Bounds, ScrollDelta, TestAppContext, WindowBounds, WindowOptions, point, px, size};
     use rigili_bilibili::{Owner, RecommendVideo, Stat, VideoInfo, VideoPage, VideoRights};
 
-    use super::{InfoPanel, InfoSelections, VideoDetails, append_unique_related};
+    use super::{InfoPanel, InfoSelection, InfoSelections, VideoDetails, append_unique_related};
 
     #[test]
     fn related_pages_skip_duplicates_and_the_current_video() {
@@ -856,21 +1113,19 @@ mod tests {
 
         panel.update(cx, |panel, cx| {
             panel.focus_related(cx);
-            assert!(panel.intro_selected);
+            assert_eq!(panel.info_selection, Some(InfoSelection::Intro));
 
             panel.step_related(1, cx);
-            assert!(!panel.intro_selected);
-            assert_eq!(panel.related_selection, Some(0));
+            assert_eq!(panel.info_selection, Some(InfoSelection::Related(0)));
 
             panel.step_related(1, cx);
-            assert_eq!(panel.related_selection, Some(1));
+            assert_eq!(panel.info_selection, Some(InfoSelection::Related(1)));
 
             panel.step_related(-1, cx);
-            assert_eq!(panel.related_selection, Some(0));
+            assert_eq!(panel.info_selection, Some(InfoSelection::Related(0)));
 
             panel.step_related(-1, cx);
-            assert_eq!(panel.related_selection, None);
-            assert!(panel.intro_selected);
+            assert_eq!(panel.info_selection, Some(InfoSelection::Intro));
         });
     }
 
@@ -896,6 +1151,7 @@ mod tests {
                 part: String::new(),
                 duration: 60,
             }],
+            ugc_season: None,
         };
         let (window, panel) = cx.update(|cx| {
             gpui_kit::open_window(
@@ -924,7 +1180,7 @@ mod tests {
                                 ..Default::default()
                             })
                             .collect();
-                        panel.related_selection = Some(0);
+                        panel.info_selection = Some(InfoSelection::Related(0));
                         panel
                     })
                 },
@@ -945,10 +1201,12 @@ mod tests {
         }
 
         panel.read_with(cx, |panel, _| {
-            let selection = panel.related_selection.expect("related selection");
+            let Some(InfoSelection::Related(selection)) = panel.info_selection else {
+                panic!("expected related selection, got {:?}", panel.info_selection);
+            };
             let row = panel
                 .info_list
-                .bounds_for_item(selection + 1)
+                .bounds_for_item(selection + panel.related_row_start())
                 .expect("related row bounds");
             let viewport = panel.info_list.viewport_bounds();
             assert!(row.top() >= viewport.top(), "row starts above the panel");
@@ -967,7 +1225,7 @@ mod tests {
         draw(cx, window);
 
         panel.update(cx, |panel, cx| {
-            assert_eq!(panel.related_selection, Some(last));
+            assert_eq!(panel.info_selection, Some(InfoSelection::Related(last)));
             assert!(panel.info_list.logical_scroll_top().item_ix > 0);
             append_unique_related(
                 &mut panel.related,
@@ -985,8 +1243,11 @@ mod tests {
                 draw(cx, window);
             }
             panel.read_with(cx, |panel, _| {
-                assert_eq!(panel.related_selection, Some(index));
-                let row = panel.info_list.bounds_for_item(index + 1).expect("selected row");
+                assert_eq!(panel.info_selection, Some(InfoSelection::Related(index)));
+                let row = panel
+                    .info_list
+                    .bounds_for_item(index + panel.related_row_start())
+                    .expect("selected row");
                 let viewport = panel.info_list.viewport_bounds();
                 assert!(row.top() >= viewport.top() && row.bottom() <= viewport.bottom());
             });
@@ -995,13 +1256,12 @@ mod tests {
         panel.update(cx, |panel, cx| panel.step_related(-((last + 2) as isize), cx));
         draw(cx, window);
         panel.update(cx, |panel, cx| {
-            assert_eq!(panel.related_selection, Some(0));
+            assert_eq!(panel.info_selection, Some(InfoSelection::Related(0)));
             panel.step_related(-1, cx);
         });
         draw(cx, window);
         panel.read_with(cx, |panel, _| {
-            assert!(panel.intro_selected);
-            assert_eq!(panel.related_selection, None);
+            assert_eq!(panel.info_selection, Some(InfoSelection::Intro));
             assert_eq!(panel.info_list.logical_scroll_top().item_ix, 0);
             let intro = panel.info_list.bounds_for_item(0).expect("intro");
             assert_eq!(intro.top(), panel.info_list.viewport_bounds().top());
@@ -1107,15 +1367,14 @@ mod tests {
                 },
                 ..Default::default()
             }];
-            panel.intro_selected = true;
+            panel.info_selection = Some(InfoSelection::Intro);
             panel.open_related_author(cx);
         });
 
         assert_eq!(opened.borrow().last(), Some(&(42, "up".to_owned())));
 
         panel.update(cx, |panel, cx| {
-            panel.intro_selected = false;
-            panel.related_selection = Some(0);
+            panel.info_selection = Some(InfoSelection::Related(0));
             panel.open_related_author(cx);
         });
 
@@ -1210,8 +1469,7 @@ mod tests {
         draw(cx, window);
 
         panel.read_with(cx, |panel, _| {
-            assert!(panel.intro_selected);
-            assert_eq!(panel.related_selection, None);
+            assert_eq!(panel.info_selection, Some(InfoSelection::Intro));
             assert_eq!(panel.info_list.logical_scroll_top().item_ix, 0);
             let intro = panel
                 .info_list
@@ -1219,6 +1477,162 @@ mod tests {
                 .expect("intro row should be visible at the top");
             assert_eq!(intro.top(), panel.info_list.viewport_bounds().top());
         });
+    }
+
+    #[gpui_kit::test]
+    fn enters_steps_plays_and_exits_ugc_season_with_hjkl(cx: &mut TestAppContext) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use rigili_bilibili::{UgcSeason, UgcSeasonArc, UgcSeasonEpisode, UgcSeasonSection};
+
+        use super::InfoEvent;
+
+        cx.update(gpui_kit::init);
+        cx.update(rigili_core::image_cache::init);
+        let (window, panel) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(500.), px(600.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    let selections = InfoSelections::new(window, cx);
+                    cx.new(|cx| InfoPanel::new(selections, cx))
+                },
+            )
+            .expect("open info panel window")
+        });
+
+        let episodes: Vec<UgcSeasonEpisode> = (0..15)
+            .map(|index| UgcSeasonEpisode {
+                id: index as u64 + 1,
+                aid: index as u64 + 100,
+                cid: index as u64 + 1000,
+                title: format!("第 {} 集", index + 1),
+                bvid: format!("BVep{index}"),
+                arc: UgcSeasonArc {
+                    duration: 180,
+                    title: format!("第 {} 集", index + 1),
+                },
+                pages: Vec::new(),
+            })
+            .collect();
+        let info = VideoInfo {
+            bvid: "BVep10".into(),
+            aid: 110,
+            cid: 1010,
+            title: "第 11 集".into(),
+            ugc_season: Some(UgcSeason {
+                id: 55,
+                title: "新宿决战".into(),
+                ep_count: 15,
+                sections: vec![UgcSeasonSection {
+                    id: 1,
+                    title: "正片".into(),
+                    episodes,
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let played = Rc::new(RefCell::new(Vec::new()));
+        let sink = played.clone();
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&panel, move |_, event: &InfoEvent, _| {
+                if let InfoEvent::SelectSeasonEpisode {
+                    bvid,
+                    cid,
+                    title,
+                    new_tab,
+                } = event
+                {
+                    sink.borrow_mut()
+                        .push((bvid.clone(), *cid, title.clone(), *new_tab));
+                }
+            })
+        });
+
+        panel.update(cx, |panel, cx| {
+            panel.set(info, 1010, cx);
+            panel.set_related(vec![related_video("BVrel0")], cx);
+            panel.related_more = false;
+            panel.focus_related(cx);
+        });
+        draw(cx, window);
+
+        panel.update(cx, |panel, cx| {
+            assert_eq!(panel.info_selection, Some(InfoSelection::Intro));
+
+            panel.step_related(1, cx);
+            assert_eq!(
+                panel.info_selection,
+                Some(InfoSelection::Season { episode: None })
+            );
+
+            panel.step_related(1, cx);
+            assert_eq!(panel.info_selection, Some(InfoSelection::Related(0)));
+
+            panel.step_related(-1, cx);
+            assert_eq!(
+                panel.info_selection,
+                Some(InfoSelection::Season { episode: None })
+            );
+
+            panel.enter_season(cx);
+            assert_eq!(
+                panel.info_selection,
+                Some(InfoSelection::Season { episode: Some(10) })
+            );
+        });
+        draw(cx, window);
+
+        panel.read_with(cx, |panel, _| {
+            let row = panel
+                .season_list
+                .bounds_for_item(10)
+                .expect("current episode visible after entering season");
+            let viewport = panel.season_list.viewport_bounds();
+            assert!(row.top() >= viewport.top() && row.bottom() <= viewport.bottom());
+        });
+
+        panel.update(cx, |panel, cx| {
+            panel.play_related(false, cx);
+            assert!(played.borrow().is_empty());
+
+            panel.step_related(1, cx);
+            assert_eq!(
+                panel.info_selection,
+                Some(InfoSelection::Season { episode: Some(11) })
+            );
+            panel.play_related(false, cx);
+
+            panel.step_related(-100, cx);
+            assert_eq!(
+                panel.info_selection,
+                Some(InfoSelection::Season { episode: Some(0) })
+            );
+
+            assert!(panel.exit_season(cx));
+            assert_eq!(
+                panel.info_selection,
+                Some(InfoSelection::Season { episode: None })
+            );
+            assert!(!panel.exit_season(cx));
+
+            panel.step_related(-1, cx);
+            assert_eq!(panel.info_selection, Some(InfoSelection::Intro));
+        });
+
+        assert_eq!(
+            played.borrow().as_slice(),
+            &[("BVep11".to_owned(), Some(1011), "第 12 集".to_owned(), false)]
+        );
     }
 
     fn draw(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle) {

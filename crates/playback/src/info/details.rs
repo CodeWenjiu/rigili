@@ -19,8 +19,8 @@ use rigili_core::{format_count, format_duration};
 use super::coin::CoinDialog;
 use super::favorite::FavoriteDialog;
 use super::{
-    INFO_WIDTH, InfoEvent, InfoPanel, RELATED_THUMB_HEIGHT, RELATED_THUMB_WIDTH, VideoDetails,
-    dialog,
+    INFO_WIDTH, InfoEvent, InfoPanel, InfoSelection, RELATED_THUMB_HEIGHT, RELATED_THUMB_WIDTH,
+    SeasonRow, VideoDetails, dialog,
 };
 use crate::request::PlaybackSource;
 
@@ -30,6 +30,7 @@ const TRIPLE_POP: Duration = Duration::from_millis(600);
 const RING_STROKE: Pixels = px(2.);
 const RING_STEP: f32 = 2.5;
 const TITLE_LINES: usize = 2;
+const SEASON_LIST_MAX_HEIGHT: Pixels = px(240.);
 
 fn folded_title(title: &str, window: &Window, cx: &App) -> SharedString {
     if title.is_empty() {
@@ -306,6 +307,225 @@ impl InfoPanel {
             .into_any_element()
     }
 
+    fn render_ugc_season(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(details) = self.details.as_deref() else {
+            return div().into_any_element();
+        };
+        let Some(season) = details.ugc_season.as_ref() else {
+            return div().into_any_element();
+        };
+        let total = season.episodes().len();
+        let selected = season.current_episode_index(&details.bvid, details.aid, self.selected_cid);
+        let count = match selected {
+            Some(index) => format!("{}/{}", index + 1, total),
+            None => format!("共 {total} 集"),
+        };
+        let heading: SharedString = if season.title.is_empty() {
+            "合集".into()
+        } else {
+            format!("合集 · {}", season.title).into()
+        };
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let border = theme.border;
+        let primary = theme.primary;
+        let radius = theme.radius;
+        let related_active = self.related_focus.focused(window);
+        let outer_selected = self.info_selection == Some(InfoSelection::Season { episode: None });
+        let entered = matches!(
+            self.info_selection,
+            Some(InfoSelection::Season { episode: Some(_) })
+        );
+        let outline_color = if related_active {
+            primary
+        } else {
+            primary.opacity(0.4)
+        };
+
+        v_flex()
+            .child(
+                v_flex()
+                    .relative()
+                    .my_2()
+                    .p_2()
+                    .gap_2()
+                    .rounded(radius)
+                    .when(outer_selected, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded(radius)
+                                .border_2()
+                                .border_color(outline_color),
+                        )
+                    })
+                    .when(entered, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded(radius)
+                                .border_1()
+                                .border_color(primary.opacity(0.35)),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate()
+                                    .child(heading),
+                            )
+                            .child(div().flex_shrink_0().text_xs().text_color(muted).child(count)),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .child(
+                                list(
+                                    self.season_list.clone(),
+                                    cx.processor(Self::render_season_row),
+                                )
+                                .w_full()
+                                .pr_3()
+                                .max_h(SEASON_LIST_MAX_HEIGHT)
+                                .with_sizing_behavior(ListSizingBehavior::Infer),
+                            )
+                            .child(Scrollbar::vertical(&self.season_list)),
+                    ),
+            )
+            .child(div().h(px(1.)).w_full().bg(border))
+            .into_any_element()
+    }
+
+    fn render_season_row(
+        &mut self,
+        row: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(entry) = self.season_rows.get(row) else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let primary = theme.primary;
+        let radius = theme.radius;
+        match entry {
+            SeasonRow::Heading(title) => div()
+                .px_2()
+                .pt_1()
+                .pb_1()
+                .text_xs()
+                .text_color(muted)
+                .truncate()
+                .child(title.clone())
+                .into_any_element(),
+            SeasonRow::Episode(ep_index) => {
+                let ep_index = *ep_index;
+                let Some(details) = self.details.as_deref() else {
+                    return div().into_any_element();
+                };
+                let Some(season) = details.ugc_season.as_ref() else {
+                    return div().into_any_element();
+                };
+                let episodes = season.episodes();
+                let Some(episode) = episodes.get(ep_index).copied() else {
+                    return div().into_any_element();
+                };
+                let current =
+                    season.current_episode_index(&details.bvid, details.aid, self.selected_cid)
+                        == Some(ep_index);
+                let focused = self.info_selection
+                    == Some(InfoSelection::Season {
+                        episode: Some(ep_index),
+                    });
+                let active = self.related_focus.focused(window);
+                let bvid = episode.bvid.clone();
+                let cid = (episode.cid != 0).then_some(episode.cid);
+                let title = episode.display_title().to_owned();
+                let duration = episode.duration();
+                let panel = cx.entity().downgrade();
+
+                div()
+                    .when(row + 1 < self.season_rows.len(), |this| this.pb_1())
+                    .child(
+                        ListItem::new(("season-ep", ep_index))
+                            .relative()
+                            .text_sm()
+                            .px_2()
+                            .py_1()
+                            .rounded(radius)
+                            .selected(current)
+                            .disabled(self.busy)
+                            .accessibility_label(title.clone())
+                            .on_click(move |event, _, cx| {
+                                let new_tab = rigili_core::opens_new_tab(event);
+                                if current && !new_tab {
+                                    return;
+                                }
+                                let _ = panel.update(cx, |_, cx| {
+                                    cx.emit(InfoEvent::SelectSeasonEpisode {
+                                        bvid: bvid.clone(),
+                                        cid,
+                                        title: title.clone(),
+                                        new_tab,
+                                    });
+                                });
+                            })
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .when(current, |this| this.text_color(primary))
+                                            .child(episode.display_title().to_owned()),
+                                    )
+                                    .when(duration > 0, |this| {
+                                        this.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(format_duration(duration)),
+                                        )
+                                    }),
+                            )
+                            .when(focused, |this| {
+                                let color = if active {
+                                    primary
+                                } else {
+                                    primary.opacity(0.4)
+                                };
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .rounded(radius)
+                                        .border_2()
+                                        .border_color(color),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+
     fn schedule_related_more(&self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.related_more || self.related_more_loading || self.related_more_error.is_some() {
             return;
@@ -371,8 +591,11 @@ impl InfoPanel {
         )));
     }
 
-    fn sync_info_list(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let count = self.related.len() + 2;
+    fn sync_info_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_season() && self.season_rows.is_empty() {
+            self.rebuild_season_rows();
+        }
+        let count = self.related_row_start() + self.related.len() + 1;
         let previous = self.info_list.item_count();
         if count == previous {
             return;
@@ -403,7 +626,7 @@ impl InfoPanel {
     }
 
     pub(super) fn render_info_tab(
-        &self,
+        &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -436,7 +659,10 @@ impl InfoPanel {
         if row == 0 {
             return self.render_intro(window, cx);
         }
-        let index = row - 1;
+        if row == 1 && self.has_season() {
+            return self.render_ugc_season(window, cx);
+        }
+        let index = row - self.related_row_start();
         let Some(video) = self.related.get(index) else {
             return self.render_related_footer(cx);
         };
@@ -459,7 +685,7 @@ impl InfoPanel {
                 index,
                 video,
                 RelatedRowView {
-                    selected: self.related_selection == Some(index),
+                    selected: self.info_selection == Some(InfoSelection::Related(index)),
                     active: self.related_focus.focused(window),
                     queued,
                 },
@@ -537,7 +763,7 @@ impl InfoPanel {
         let danger = theme.danger;
         let primary = theme.primary;
         let radius = theme.radius;
-        let intro_selected = self.intro_selected;
+        let intro_selected = self.info_selection == Some(InfoSelection::Intro);
 
         let weak = cx.entity().downgrade();
         let aid = details.aid;
@@ -1706,5 +1932,134 @@ mod tests {
             })
             .expect("select bvid");
         assert_eq!(selected, BVID);
+    }
+
+    #[gpui_kit::test]
+    fn renders_ugc_season_and_emits_episode_selection(cx: &mut TestAppContext) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use crate::info::{InfoEvent, InfoPanel, InfoSelections, VideoDetails};
+        use crate::request::PlaybackSource;
+        use rigili_bilibili::{
+            UgcSeason, UgcSeasonArc, UgcSeasonEpisode, UgcSeasonSection, VideoInfo,
+        };
+
+        cx.update(gpui_kit::init);
+        cx.update(rigili_core::image_cache::init);
+        let info = VideoInfo {
+            bvid: "BV1ep1".into(),
+            aid: 10,
+            cid: 101,
+            title: "前传".into(),
+            ugc_season: Some(UgcSeason {
+                id: 88,
+                title: "新宿决战".into(),
+                ep_count: 2,
+                sections: vec![UgcSeasonSection {
+                    id: 1,
+                    title: "正片".into(),
+                    episodes: vec![
+                        UgcSeasonEpisode {
+                            id: 1,
+                            aid: 10,
+                            cid: 101,
+                            title: "前传".into(),
+                            bvid: "BV1ep1".into(),
+                            arc: UgcSeasonArc {
+                                duration: 120,
+                                title: "前传".into(),
+                            },
+                            pages: Vec::new(),
+                        },
+                        UgcSeasonEpisode {
+                            id: 2,
+                            aid: 20,
+                            cid: 202,
+                            title: "E01".into(),
+                            bvid: "BV1ep2".into(),
+                            arc: UgcSeasonArc {
+                                duration: 240,
+                                title: "E01".into(),
+                            },
+                            pages: Vec::new(),
+                        },
+                    ],
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (window, panel) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            size(px(500.), px(700.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    |window, cx| {
+                        let selections = InfoSelections::new(window, cx);
+                        cx.new(|cx| {
+                            let mut panel = InfoPanel::new(selections, cx);
+                            panel.details = Some(Arc::new(VideoDetails::new(info)));
+                            panel.selected_cid = Some(101);
+                            panel
+                        })
+                    },
+                )
+            })
+            .expect("open info panel window");
+
+        let selected = Rc::new(RefCell::new(Vec::new()));
+        let sink = selected.clone();
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&panel, move |_, event: &InfoEvent, _| {
+                if let InfoEvent::SelectSeasonEpisode {
+                    bvid,
+                    cid,
+                    title,
+                    new_tab,
+                } = event
+                {
+                    sink.borrow_mut()
+                        .push((bvid.clone(), *cid, title.clone(), *new_tab));
+                }
+            })
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.find(("season-ep", 0usize)).visible());
+            assert!(window.find(("season-ep", 1usize)).visible());
+            window.click(("season-ep", 0usize), cx);
+            window.click(("season-ep", 1usize), cx);
+        })
+        .expect("click season episodes");
+
+        assert_eq!(
+            selected.borrow().as_slice(),
+            &[("BV1ep2".to_owned(), Some(202), "E01".to_owned(), false)]
+        );
+
+        panel.read_with(cx, |panel, _| {
+            assert!(panel.adjacent_season_episode(-1).is_none());
+            let next = panel
+                .adjacent_season_episode(1)
+                .expect("next season episode");
+            assert_eq!(next.title, "E01");
+            assert_eq!(
+                next.source,
+                PlaybackSource::Video {
+                    bvid: "BV1ep2".into(),
+                    cid: Some(202),
+                    episode: None,
+                }
+            );
+        });
     }
 }
