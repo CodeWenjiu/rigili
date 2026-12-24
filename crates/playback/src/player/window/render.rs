@@ -16,7 +16,7 @@ use crate::shortcuts::{
     NextVideo, OpenCommentImage, OpenRelatedAuthor, OpenVideoAuthor, PlayPlaylistEntry,
     PlayRelated, PlayRelatedInNewTab, PlaylistChild, PlaylistParent, PreviousComment,
     PreviousInfoTab, PreviousPage, PreviousPlaylistEntry, PreviousRelated, PreviousTab,
-    PreviousVideo, Reload, RemovePlaylistEntry, Restart, SeekBack, SpeedDown, SpeedUp,
+    PreviousVideo, Reload, RemovePlaylistEntry, Restart, SeekBack, SeekForward, SpeedDown, SpeedUp,
     SwitchToMain, ToggleCommentExpand, ToggleComments, ToggleDanmaku, ToggleDescription, ToggleFullscreen, ToggleInfo, ToggleMute, TogglePanel,
     TogglePanelNavigation, TogglePlayback, TogglePlaylist, ToggleSubtitles, WriteComment,
 };
@@ -148,6 +148,9 @@ impl Render for PlayerWindow {
             }))
             .on_action(cx.listener(|this, _: &SeekBack, _, cx| {
                 this.player.update(cx, |player, cx| player.seek_by(-5., cx));
+            }))
+            .on_action(cx.listener(|this, _: &SeekForward, _, cx| {
+                this.player.update(cx, |player, cx| player.seek_by(5., cx));
             }))
             .on_action(cx.listener(|this, _: &Restart, _, cx| {
                 this.player.update(cx, |player, cx| player.restart(cx));

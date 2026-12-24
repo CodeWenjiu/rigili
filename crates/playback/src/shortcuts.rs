@@ -15,6 +15,8 @@ actions!(
         TogglePlayback,
         /// 后退 5 秒
         SeekBack,
+        /// 前进 5 秒
+        SeekForward,
         /// 从头播放
         Restart,
         /// 上一个视频
@@ -326,6 +328,16 @@ const COMMANDS: &[Command] = &[
         action: || Box::new(RemovePlaylistEntry),
     },
     Command {
+        keys: "left",
+        context: COMMENTS,
+        action: || Box::new(SeekBack),
+    },
+    Command {
+        keys: "right",
+        context: COMMENTS,
+        action: || Box::new(SeekForward),
+    },
+    Command {
         keys: "k",
         context: COMMENTS,
         action: || Box::new(PreviousComment),
@@ -483,7 +495,7 @@ mod tests {
     #[test]
     fn list_commands_only_apply_in_their_own_context() {
         let player = KeyContext::parse(PLAYER).expect("player context");
-        for (context, expected) in [(COMMENTS, 7), (PLAYLIST, 6), (RELATED, 8)] {
+        for (context, expected) in [(COMMENTS, 9), (PLAYLIST, 6), (RELATED, 8)] {
             let panel = KeyContext::parse(context).expect("panel context");
             let commands = COMMANDS
                 .iter()
@@ -514,6 +526,20 @@ mod tests {
                 .find(|command| command.context == COMMENTS && command.keys == keys)
                 .map(|command| (command.action)().name())
         };
+        assert_eq!(
+            COMMANDS
+                .iter()
+                .find(|command| command.context == COMMENTS && command.keys == "left")
+                .map(|command| (command.action)().name()),
+            Some("player::SeekBack")
+        );
+        assert_eq!(
+            COMMANDS
+                .iter()
+                .find(|command| command.context == COMMENTS && command.keys == "right")
+                .map(|command| (command.action)().name()),
+            Some("player::SeekForward")
+        );
         assert_eq!(action("u"), Some("player::LikeComment"));
         assert_eq!(
             action("e"),
