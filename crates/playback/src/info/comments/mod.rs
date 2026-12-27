@@ -33,12 +33,6 @@ const COMMENT_LIST_PADDING: Edges<Pixels> = Edges {
     left: LIST_PADDING.left,
 };
 
-/// The replies of one comment, shown in their own view.
-///
-/// The reply endpoint returns the whole chain under a root as one flat page of
-/// comments, so this needs no nested list: every reply, including a reply to a
-/// reply, is a row of the same list.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CommentAction {
     OpenThread,
@@ -131,16 +125,7 @@ impl InfoPanel {
         let Some(thread) = &self.thread else {
             return;
         };
-        let row = if thread.root.rpid == rpid {
-            Some(0)
-        } else {
-            thread
-                .replies
-                .iter()
-                .position(|reply| reply.rpid == rpid)
-                .map(|index| index + 1)
-        };
-        if let Some(row) = row
+        if let Some(row) = thread.row_of(rpid)
             && row < self.thread_list.item_count()
         {
             self.thread_list.remeasure_items(row..row + 1);
@@ -433,6 +418,8 @@ impl InfoPanel {
             }
             return;
         }
+        self.thread_generation = self.thread_generation.wrapping_add(1);
+        self.comments_selection = Some(index);
         self.reply_target = target;
         self.composer_error = None;
         self.emote_open = false;
@@ -447,8 +434,10 @@ impl InfoPanel {
         }
         if focus {
             self.focus_composer(window, cx);
+        } else {
+            self.comments_focus.request_focus();
         }
-        self.load_thread_page(1, cx);
+        self.load_thread_page(cx);
         cx.notify();
     }
 
@@ -470,12 +459,22 @@ impl InfoPanel {
     }
 
     fn close_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.thread = None;
-        self.thread_selection = None;
         self.reply_target = None;
         self.composer_error = None;
         self.pending_reveal = None;
         self.close_emote_picker();
+        self.comments_focus.request_focus();
+        if let Some(thread) = &mut self.thread
+            && let Some(row) = thread.back()
+        {
+            self.thread_selection = Some(row);
+            self.thread_list.reset(thread.row_count());
+            self.reveal_comment_row(&self.thread_list.clone(), row, true);
+            cx.notify();
+            return;
+        }
+        self.thread = None;
+        self.thread_selection = None;
         self.thread_list.reset(1);
         if let Some(draft) = &self.draft {
             draft.update(cx, |state, cx| {
@@ -600,8 +599,32 @@ impl InfoPanel {
         })
     }
 
+    fn open_nested_replies(&mut self, rpid: u64, cx: &mut Context<Self>) {
+        let Some(thread) = &mut self.thread else {
+            return;
+        };
+        if !thread.open(rpid) {
+            return;
+        }
+        let needs_page = thread.visible_replies().is_empty() && thread.more();
+        self.thread_list.reset(thread.row_count());
+        self.thread_selection = Some(0);
+        self.reply_target = None;
+        self.composer_error = None;
+        self.pending_reveal = None;
+        self.close_emote_picker();
+        self.comments_focus.request_focus();
+        if needs_page {
+            self.load_thread_page(cx);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn open_selected_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.thread.is_some() {
+        if let Some(thread) = &self.thread {
+            if let Some(reply) = self.thread_selection.and_then(|row| thread.row(row)) {
+                self.open_nested_replies(reply.rpid, cx);
+            }
             return;
         }
         let Some(index) = self.comments_selection else {
@@ -657,16 +680,7 @@ impl InfoPanel {
 
     fn select_comment_by_rpid(&mut self, rpid: u64, cx: &mut Context<Self>) {
         if let Some(thread) = &self.thread {
-            let row = if thread.root.rpid == rpid {
-                Some(0)
-            } else {
-                thread
-                    .replies
-                    .iter()
-                    .position(|reply| reply.rpid == rpid)
-                    .map(|index| index + 1)
-            };
-            if let Some(row) = row {
+            if let Some(row) = thread.row_of(rpid) {
                 let downward = self.thread_selection.is_some_and(|prev| row > prev);
                 self.thread_selection = Some(row);
                 let list = self.thread_list.clone();
@@ -728,15 +742,7 @@ impl InfoPanel {
     /// must ask to be revealed again with its expanded bounds.
     fn reveal_toggled_row(&mut self, rpid: u64) {
         if let Some(thread) = &self.thread {
-            let row = if thread.root.rpid == rpid {
-                Some(0)
-            } else {
-                thread
-                    .replies
-                    .iter()
-                    .position(|reply| reply.rpid == rpid)
-                    .map(|index| index + 1)
-            };
+            let row = thread.row_of(rpid);
             if row == self.thread_selection {
                 self.pending_reveal = row;
             }
@@ -767,14 +773,6 @@ impl InfoPanel {
         self.comments_selection = clamp_selection(self.comments_selection, self.comments.len());
     }
 
-    fn clamp_thread_selection(&mut self) {
-        let selectable = self
-            .thread
-            .as_ref()
-            .map_or(0, |thread| thread.row_count() - 1);
-        self.thread_selection = clamp_selection(self.thread_selection, selectable);
-    }
-
     /// Applies the like to every copy the views can show: the comment row in
     /// the list, its preview replies, and the thread's own root clone.
     fn set_comment_liked(&mut self, rpid: u64, like: bool) -> bool {
@@ -798,7 +796,7 @@ impl InfoPanel {
                 thread.root.set_liked(like);
                 found = true;
             }
-            if let Some(reply) = thread.replies.iter_mut().find(|reply| reply.rpid == rpid) {
+            if let Some(reply) = thread.replies.get_mut(&rpid) {
                 reply.set_liked(like);
                 found = true;
             }
@@ -850,12 +848,7 @@ fn selected_comment<'a>(
     comments_selection: Option<usize>,
 ) -> Option<&'a Comment> {
     if let Some(thread) = thread {
-        let index = thread_selection?;
-        if index == 0 {
-            Some(&thread.root)
-        } else {
-            thread.replies.get(index - 1)
-        }
+        thread.row(thread_selection?)
     } else {
         comments.get(comments_selection?)
     }
@@ -883,9 +876,8 @@ fn picture_groups(thread: Option<&CommentThread>, comments: &[Comment]) -> Vec<P
         }
     };
     if let Some(thread) = thread {
-        push(&thread.root);
-        for reply in &thread.replies {
-            push(reply);
+        for comment in (0..thread.tail_row()).filter_map(|row| thread.row(row)) {
+            push(comment);
         }
     } else {
         for comment in comments {
@@ -957,8 +949,10 @@ mod tests {
         Bounds, Entity, ListState, Pixels, TestAppContext, Window, WindowBounds, WindowOptions, div,
         point, px, size,
     };
-    use rigili_bilibili::api::comment::CommentSort;
-    use rigili_bilibili::{Comment, CommentPicture, EmoteItem, EmotePackage, EmotePanel};
+    use rigili_bilibili::api::comment::{CommentReply, CommentSort};
+    use rigili_bilibili::{
+        Comment, CommentPage, CommentPicture, EmoteItem, EmotePackage, EmotePanel,
+    };
     use std::collections::VecDeque;
 
     fn comment(rpid: u64, rcount: u64) -> Comment {
@@ -976,6 +970,21 @@ mod tests {
         }
     }
 
+    fn reply_page(total: u64, replies: Vec<Comment>) -> CommentPage {
+        let mut page = CommentPage {
+            replies: Some(replies),
+            ..Default::default()
+        };
+        page.page.count = total;
+        page
+    }
+
+    fn loaded_thread(root: Comment, replies: Vec<Comment>) -> CommentThread {
+        let mut thread = CommentThread::new(root);
+        thread.append_page(reply_page(replies.len() as u64, replies));
+        thread
+    }
+
     #[test]
     fn finds_the_selected_comment() {
         let list = [plain(1), plain(2)];
@@ -985,14 +994,7 @@ mod tests {
         );
         assert!(selected_comment(None, None, &list, None).is_none());
 
-        let thread = CommentThread {
-            root: plain(1),
-            replies: vec![plain(2), plain(3)],
-            page: 1,
-            total: 2,
-            loading: false,
-            error: None,
-        };
+        let thread = loaded_thread(plain(1), vec![plain(2), plain(3)]);
         assert_eq!(
             selected_comment(Some(&thread), Some(0), &list, None).map(|comment| comment.rpid),
             Some(1)
@@ -1021,14 +1023,7 @@ mod tests {
         assert!(selected_comment_pictures(None, None, &list, Some(1)).is_none());
         assert!(selected_comment_pictures(None, None, &list, None).is_none());
 
-        let thread = CommentThread {
-            root: pictured(1),
-            replies: vec![plain(2), pictured(3)],
-            page: 1,
-            total: 2,
-            loading: false,
-            error: None,
-        };
+        let thread = loaded_thread(pictured(1), vec![plain(2), pictured(3)]);
         assert!(selected_comment_pictures(Some(&thread), Some(0), &list, None).is_some());
         assert!(selected_comment_pictures(Some(&thread), Some(1), &list, None).is_none());
         assert!(selected_comment_pictures(Some(&thread), Some(2), &list, None).is_some());
@@ -1064,17 +1059,133 @@ mod tests {
         assert_eq!(thread.tail_row(), 1);
         assert_eq!(thread.row_count(), 2);
 
-        thread.replies.push(plain(2));
+        thread.append_page(reply_page(3, vec![plain(2)]));
         assert_eq!(thread.tail_row(), 2);
         assert_eq!(thread.row_count(), 3);
         assert!(thread.more());
 
-        thread.replies.extend([plain(3), plain(4)]);
+        thread.append_page(reply_page(3, vec![plain(3), plain(4)]));
         assert!(!thread.more());
     }
 
+    #[test]
+    fn shows_all_replies_and_flattens_only_the_selected_branch_across_pages() {
+        let mut thread = CommentThread::new(comment(10, 6));
+        thread.append_page(reply_page(6, vec![comment(11, 2), plain(12)]));
+        assert!(!thread.open(10));
+        assert!(!thread.open(12));
+        assert!(thread.open(11));
+        assert_eq!(thread.parent().rpid, 11);
+        assert!(thread.more());
+
+        let replies =
+            serde_json::from_str(r#"[{"rpid":13,"parent":"11"},{"rpid":14,"parent":12}]"#)
+                .expect("different branches on the second page");
+        assert_eq!(thread.append_page(reply_page(6, replies)), 1);
+        assert_eq!(thread.row_count(), 3);
+        assert_eq!(thread.row_of(13), Some(1));
+        assert_eq!(thread.row_of(14), None);
+        assert!(!thread.open(12));
+        assert!(!thread.open(13));
+
+        let replies = serde_json::from_str(r#"[{"rpid":15,"parent":13},{"rpid":16,"parent":11}]"#)
+            .expect("a grandchild and a second direct reply");
+        assert_eq!(thread.append_page(reply_page(6, replies)), 2);
+        assert!(!thread.more());
+        assert_eq!(thread.visible_replies(), &[13, 15, 16]);
+        assert!(!thread.can_open(13));
+        assert!(!thread.open(13));
+        assert_eq!(thread.parent().rpid, 11);
+        assert_eq!(thread.back(), Some(1));
+        assert_eq!(thread.parent().rpid, 10);
+        assert_eq!(thread.visible_replies(), &[11, 12, 13, 14, 15, 16]);
+        assert!(thread.open(13));
+        assert_eq!(thread.visible_replies(), &[15]);
+        assert_eq!(thread.parent().rpid, 13);
+        assert_eq!(
+            thread.reply_to(None),
+            CommentReply {
+                root: 10,
+                parent: 13
+            }
+        );
+        assert_eq!(
+            thread.reply_to(Some(15)),
+            CommentReply {
+                root: 10,
+                parent: 15
+            }
+        );
+        assert_eq!(thread.back(), Some(3));
+        assert_eq!(thread.parent().rpid, 10);
+        assert_eq!(thread.row_count(), 8);
+        assert_eq!(thread.row_of(13), Some(3));
+        assert!(thread.open(12));
+        assert_eq!(thread.row_of(14), Some(1));
+        assert_eq!(thread.back(), Some(2));
+        assert_eq!(thread.back(), None);
+    }
+
+    #[test]
+    fn duplicate_pages_do_not_hide_later_replies() {
+        let mut thread = CommentThread::new(comment(10, 3));
+        assert_eq!(thread.append_page(reply_page(3, vec![plain(11)])), 1);
+        assert_eq!(thread.append_page(reply_page(3, vec![plain(11)])), 0);
+        assert!(thread.more());
+        assert_eq!(thread.root.rcount, 3);
+        assert_eq!(thread.row_count(), 3);
+
+        let replies = serde_json::from_str(r#"[{"rpid":12,"parent":11},{"rpid":13}]"#)
+            .expect("replies after the repeated page");
+        thread.append_page(reply_page(3, replies));
+        assert!(!thread.more());
+        assert_eq!(thread.visible_replies(), &[11, 12, 13]);
+        assert!(thread.open(11));
+        assert_eq!(thread.row_of(12), Some(1));
+    }
+
+    #[test]
+    fn replies_can_arrive_before_their_parent() {
+        let mut thread = CommentThread::new(comment(10, 3));
+        let replies = serde_json::from_str(r#"[{"rpid":13,"parent":11},{"rpid":14,"parent":13}]"#)
+            .expect("children on the first page");
+        thread.append_page(reply_page(3, replies));
+        assert!(thread.more());
+        assert_eq!(thread.visible_replies(), &[13, 14]);
+        assert!(thread.open(13));
+        assert_eq!(thread.visible_replies(), &[14]);
+        assert_eq!(thread.back(), Some(1));
+
+        thread.append_page(reply_page(3, vec![plain(11)]));
+        assert!(!thread.more());
+        assert_eq!(thread.visible_replies(), &[13, 14, 11]);
+        assert!(thread.open(11));
+        assert_eq!(thread.visible_replies(), &[13, 14]);
+        assert!(!thread.open(13));
+        assert_eq!(thread.back(), Some(3));
+        assert!(!thread.open(14));
+    }
+
+    #[test]
+    fn a_late_parent_connects_earlier_replies_without_moving_visible_rows() {
+        let mut thread = CommentThread::new(comment(10, 5));
+        let replies = serde_json::from_str(
+            r#"[{"rpid":11},{"rpid":14,"parent":13},{"rpid":12,"parent":11}]"#,
+        )
+        .expect("a missing intermediate reply");
+        thread.append_page(reply_page(5, replies));
+        assert!(thread.open(11));
+        assert_eq!(thread.visible_replies(), &[12]);
+        let replies = serde_json::from_str(r#"[{"rpid":13,"parent":11},{"rpid":15}]"#)
+            .expect("the intermediate reply and a sibling");
+        assert_eq!(thread.append_page(reply_page(5, replies)), 2);
+        assert_eq!(thread.visible_replies(), &[12, 13, 14]);
+        assert_eq!(thread.back(), Some(1));
+        assert_eq!(thread.visible_replies(), &[11, 14, 12, 13, 15]);
+    }
+
     #[gpui_kit::test]
-    fn renders_a_thread_with_its_root_and_replies(cx: &mut TestAppContext) {
+    fn opens_a_single_flat_reply_view_from_the_card_header(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         cx.update(rigili_core::image_cache::init);
         cx.update(rigili_core::client::init);
@@ -1083,7 +1194,7 @@ mod tests {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                         Default::default(),
-                        size(px(500.), px(300.)),
+                        size(px(500.), px(800.)),
                     ))),
                     ..Default::default()
                 },
@@ -1096,33 +1207,70 @@ mod tests {
             .expect("open info panel window")
         });
 
-        panel.update(cx, |panel, _| {
-            panel.details = Some(std::sync::Arc::new(crate::info::VideoDetails::new(
-                Default::default(),
-            )));
-            panel.tab = crate::info::InfoTab::Comments;
-            panel.comments = vec![comment(10, 2)];
+        let replies: Vec<Comment> = serde_json::from_str(
+            r#"[{"rpid":11,"parent":10,"member":{"mid":1,"uname":"这是一条很长很长的用户名，用来验证展开回复按钮不会被挤掉"}},
+                {"rpid":12,"parent":10},{"rpid":13,"parent":"11"},{"rpid":14,"parent":13}]"#,
+        )
+        .expect("flat reply fixture");
+        panel.update(cx, |panel, cx| {
+            let mut details = crate::info::VideoDetails::new(Default::default());
+            details.owner_mid = 1;
+            panel.details = Some(std::sync::Arc::new(details));
+            panel.tab = InfoTab::Comments;
+            let mut root = comment(10, 4);
+            root.replies = Some(replies[..2].to_vec());
+            panel.comments = vec![root];
             panel.comments_list.reset(2);
-            panel.thread = Some(CommentThread {
-                root: comment(10, 2),
-                replies: vec![plain(11), plain(12)],
-                page: 1,
-                total: 2,
-                loading: false,
-                error: None,
-            });
-            panel.thread_list.reset(4);
+            cx.notify();
         });
-
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            window.render_frame(cx);
+            assert!(window.find(("comment-replies", 10u64)).visible());
+            assert!(window.try_find(("comment-open-replies", 10u64)).is_none());
         })
-        .expect("render thread");
+        .expect("only the original footer opens the main thread");
 
-        panel.update(cx, |panel, _| {
-            assert_eq!(panel.thread_list.item_count(), 4);
+        panel.update(cx, |panel, cx| {
+            let thread = loaded_thread(panel.comments[0].clone(), replies);
+            panel.thread_list.reset(thread.row_count());
+            panel.thread = Some(thread);
+            panel.thread_selection = Some(0);
+            cx.notify();
         });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(("comment-open-replies", 10u64)).is_none());
+            assert!(window.try_find(("comment-open-replies", 12u64)).is_none());
+            let button = window.find(("comment-open-replies", 11u64)).bounds();
+            let badge = window.find(("comment-up-badge", 11u64)).bounds();
+            let actions = window.find(("comment-actions", 11u64)).bounds();
+            assert!(button.left() >= badge.right());
+            assert!(button.top() <= badge.bottom() && button.bottom() >= badge.top());
+            assert!((button.right() - actions.right()).abs() <= px(1.));
+            assert!(button.bottom() <= actions.top());
+            assert!(window.find(("comment-open-replies", 13u64)).visible());
+            assert!(window.find(("comment-actions", 14u64)).visible());
+            window.click(("comment-open-replies", 11u64), cx);
+            assert!(window.try_find(("comment-open-replies", 11u64)).is_none());
+            assert!(window.try_find(("comment-actions", 12u64)).is_none());
+            assert!(window.find(("comment-actions", 13u64)).visible());
+            assert!(window.find(("comment-actions", 14u64)).visible());
+            assert!(window.try_find(("comment-open-replies", 13u64)).is_none());
+            window.click("comment-thread-back", cx);
+            assert!(window.find(("comment-open-replies", 11u64)).visible());
+            assert_eq!(panel.read(cx).thread_selection, Some(1));
+            window.click(("comment-open-replies", 13u64), cx);
+            assert!(window.try_find(("comment-actions", 11u64)).is_none());
+            assert!(window.find(("comment-actions", 14u64)).visible());
+            window.click("comment-thread-back", cx);
+            assert_eq!(panel.read(cx).thread_selection, Some(3));
+        })
+        .expect("open either reply from the full list and return in one step");
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            assert!(panel.read(cx).comments_focused(window));
+        })
+        .expect("return focus to the comment list");
     }
 
     #[gpui_kit::test]
@@ -1471,17 +1619,39 @@ mod tests {
 
                 let count = {
                     let thread = panel.thread.as_mut().expect("open thread");
-                    thread.replies = vec![plain(11), plain(12)];
-                    thread.total = 2;
+                    let mut first = plain(11);
+                    first.rcount = 1;
+                    let mut child = plain(111);
+                    child.replies = Some(vec![plain(112)]);
+                    first.replies = Some(vec![child]);
+                    thread.append_page(reply_page(4, vec![first, plain(12)]));
+                    assert_eq!(thread.visible_replies(), &[11, 111, 112, 12]);
                     thread.row_count()
                 };
                 panel.thread_list.reset(count);
+                panel.open_selected_thread(window, cx);
+                assert_eq!(panel.thread_list.item_count(), count);
 
                 panel.step_comment_selection(1, cx);
                 assert_eq!(panel.thread_selection, Some(1));
                 assert_eq!(panel.comments_selection, Some(0));
+                panel.open_selected_thread(window, cx);
+                let thread = panel.thread.as_ref().expect("nested replies");
+                assert_eq!(thread.parent().rpid, 11);
+                assert_eq!(thread.visible_replies(), &[111, 112]);
+                assert_eq!(panel.thread_list.item_count(), 4);
+                panel.step_comment_selection(1, cx);
+                panel.open_selected_thread(window, cx);
+                assert_eq!(panel.thread_selection, Some(1));
+                assert_eq!(panel.thread_list.item_count(), 4);
+                assert!(panel.back_in_comments(window, cx));
+                assert_eq!(
+                    panel.thread.as_ref().map(|thread| thread.parent().rpid),
+                    Some(10)
+                );
+                assert_eq!(panel.thread_selection, Some(1));
                 panel.step_comment_selection(3, cx);
-                assert_eq!(panel.thread_selection, Some(2));
+                assert_eq!(panel.thread_selection, Some(4));
                 panel.step_comment_selection(-5, cx);
                 assert_eq!(panel.thread_selection, Some(0));
 
@@ -1529,14 +1699,7 @@ mod tests {
             panel.toggle_selected_comment_expand(cx);
             assert!(!panel.expanded_comments.contains(&20));
 
-            panel.thread = Some(CommentThread {
-                root: comment(10, 1),
-                replies: vec![comment(30, 0)],
-                page: 1,
-                total: 1,
-                loading: false,
-                error: None,
-            });
+            panel.thread = Some(loaded_thread(comment(10, 1), vec![comment(30, 0)]));
             panel.thread_selection = Some(1);
             panel.toggle_selected_comment_expand(cx);
             assert!(panel.expanded_comments.contains(&30));
@@ -1805,14 +1968,10 @@ mod tests {
                 Default::default(),
             )));
             panel.tab = InfoTab::Comments;
-            panel.thread = Some(CommentThread {
-                root: long_comment(1),
-                replies: (2..=4u64).map(long_comment).collect(),
-                page: 1,
-                total: 3,
-                loading: false,
-                error: None,
-            });
+            panel.thread = Some(loaded_thread(
+                long_comment(1),
+                (2..=4u64).map(long_comment).collect(),
+            ));
             panel.thread_selection = Some(0);
             panel.thread_list.reset(5);
             cx.notify();

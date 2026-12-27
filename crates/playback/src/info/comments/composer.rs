@@ -392,7 +392,6 @@ impl InfoPanel {
             .into_any_element()
     }
 
-
     fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.composer_sending {
             return;
@@ -401,10 +400,10 @@ impl InfoPanel {
             return;
         };
         let content = draft.read(cx).value().trim().to_owned();
-        let replying = self.thread.as_ref().map(|thread| {
-            let root = thread.root.rpid;
-            (root, self.reply_target.unwrap_or(root))
-        });
+        let replying = self
+            .thread
+            .as_ref()
+            .map(|thread| thread.reply_to(self.reply_target));
         if content.is_empty() {
             self.composer_error = Some(if replying.is_some() {
                 "请输入回复内容"
@@ -444,10 +443,7 @@ impl InfoPanel {
 
         spawn_api(
             cx,
-            async move {
-                let reply = replying.map(|(root, parent)| CommentReply { root, parent });
-                client.add_comment(aid, &content, reply).await
-            },
+            async move { client.add_comment(aid, &content, replying).await },
             move |this, result, cx| {
                 if this.details.as_ref().map(|details| details.aid) != Some(aid) {
                     return;
@@ -467,7 +463,7 @@ impl InfoPanel {
                             toast::push(window, cx, Notification::success(message));
                         });
                         match replying {
-                            Some((root, _)) => {
+                            Some(CommentReply { root, .. }) => {
                                 this.reply_target = None;
                                 this.close_emote_picker();
                                 if let Some(thread) = &mut this.thread

@@ -49,6 +49,7 @@ pub struct CommentCard<'a> {
     open: Option<user::Open>,
     like: Option<CommentLike>,
     reply: Option<Action>,
+    open_replies: Option<Action>,
     collapse: Option<CommentCollapse>,
     open_picture: Option<comment_picture::OpenPicture>,
     footer: Vec<AnyElement>,
@@ -91,6 +92,7 @@ impl<'a> CommentCard<'a> {
             open: None,
             like: Some(CommentLike::new(comment.liked(), comment.like)),
             reply: None,
+            open_replies: None,
             collapse: None,
             open_picture: None,
             footer: Vec::new(),
@@ -127,6 +129,11 @@ impl<'a> CommentCard<'a> {
         self
     }
 
+    pub fn open_replies(mut self, open_replies: Option<Action>) -> Self {
+        self.open_replies = open_replies;
+        self
+    }
+
     pub fn collapse(mut self, collapse: Option<CommentCollapse>) -> Self {
         self.collapse = collapse;
         self
@@ -151,6 +158,7 @@ impl<'a> CommentCard<'a> {
             open,
             like,
             reply,
+            open_replies,
             collapse,
             open_picture,
             footer,
@@ -167,6 +175,25 @@ impl<'a> CommentCard<'a> {
             .open(open.clone());
         let identity = if up {
             identity.badge(up_badge(comment.rpid, cx))
+        } else {
+            identity
+        };
+
+        let identity = identity.render(cx);
+        let header = if let Some(open_replies) = open_replies {
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().min_w_0().child(identity))
+                .child(
+                    Button::new(("comment-open-replies", comment.rpid))
+                        .text()
+                        .small()
+                        .label("展开回复")
+                        .on_click(move |_, window, cx| open_replies(window, cx)),
+                )
+                .into_any_element()
         } else {
             identity
         };
@@ -301,7 +328,7 @@ impl<'a> CommentCard<'a> {
                     .flex_1()
                     .min_w_0()
                     .gap_1()
-                    .child(identity.render(cx))
+                    .child(header)
                     .child(message)
                     .when(!comment.content.pictures.is_empty(), |this| {
                         this.child(comment_picture::grid(

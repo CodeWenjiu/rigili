@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::*;
 use gpui_kit::component::scroll::Scrollbar;
@@ -5,6 +7,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::*;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use rigili_bilibili::api::comment::CommentReply;
 use rigili_bilibili::{Comment, CommentPage};
 use rigili_core::client;
 use rigili_core::runtime::spawn_api;
@@ -15,32 +18,186 @@ use super::{COMMENT_LIST_PADDING, CommentPlacement, selection_outline};
 
 pub(crate) struct CommentThread {
     pub(super) root: Comment,
-    pub(super) replies: Vec<Comment>,
-    pub(super) page: u32,
+    pub(super) replies: HashMap<u64, Comment>,
+    order: Vec<u64>,
+    children: HashMap<u64, Vec<u64>>,
+    expanded: Option<ExpandedReplies>,
+    page: u32,
+    page_added_rows: bool,
     pub(super) total: u64,
-    pub(super) loading: bool,
-    pub(super) error: Option<String>,
+    loading: bool,
+    error: Option<String>,
+}
+
+struct ExpandedReplies {
+    parent: u64,
+    ids: Vec<u64>,
+    included: HashSet<u64>,
+}
+
+impl ExpandedReplies {
+    fn include(&mut self, id: u64) {
+        if self.included.insert(id) {
+            self.ids.push(id);
+        }
+    }
 }
 
 impl CommentThread {
     pub(super) fn new(root: Comment) -> Self {
-        let total = root.rcount;
         Self {
+            total: root.rcount,
             root,
-            replies: Vec::new(),
+            replies: HashMap::new(),
+            order: Vec::new(),
+            children: HashMap::new(),
+            expanded: None,
             page: 0,
-            total,
+            page_added_rows: false,
             loading: false,
             error: None,
         }
+    }
+
+    pub(super) fn append_page(&mut self, page: CommentPage) -> usize {
+        let previous = self.visible_replies().len();
+        let start = self.order.len();
+        let replies = page.replies.unwrap_or_default();
+        let empty = replies.is_empty();
+        for reply in replies {
+            self.insert_reply(reply, self.root.rpid);
+        }
+        self.page = page.page.num.max(self.page + 1);
+        self.extend_expanded(start);
+        self.page_added_rows = self.order.len() > start;
+        let loaded = self.replies.len() as u64;
+        let reported = page.page.count.max(page.page.acount);
+        self.total = if empty {
+            loaded
+        } else if reported == 0 {
+            self.total.max(loaded)
+        } else {
+            reported.max(loaded)
+        };
+        self.root.rcount = self.total;
+        self.visible_replies().len() - previous
+    }
+
+    fn insert_reply(&mut self, mut reply: Comment, container: u64) {
+        let id = reply.rpid;
+        if reply.parent == 0 {
+            reply.parent = container;
+        }
+        if id == 0 || id == self.root.rpid || id == reply.parent {
+            return;
+        }
+        let embedded = reply.replies.take();
+        self.replies.entry(id).or_insert_with(|| {
+            self.order.push(id);
+            self.children.entry(reply.parent).or_default().push(id);
+            reply
+        });
+        for child in embedded.into_iter().flatten() {
+            self.insert_reply(child, id);
+        }
+    }
+
+    fn extend_expanded(&mut self, start: usize) {
+        let Some(expanded) = &mut self.expanded else {
+            return;
+        };
+        let mut next = expanded.ids.len();
+        for &id in &self.order[start..] {
+            if expanded.included.contains(&self.replies[&id].parent) {
+                expanded.include(id);
+            }
+        }
+        // A newly visible parent can connect replies from an earlier page.
+        while let Some(&id) = expanded.ids.get(next) {
+            if let Some(children) = self.children.get(&id) {
+                for &child in children {
+                    expanded.include(child);
+                }
+            }
+            next += 1;
+        }
+    }
+
+    pub(super) fn parent(&self) -> &Comment {
+        match &self.expanded {
+            Some(expanded) => &self.replies[&expanded.parent],
+            None => &self.root,
+        }
+    }
+
+    pub(super) fn reply_to(&self, target: Option<u64>) -> CommentReply {
+        CommentReply {
+            root: self.root.rpid,
+            parent: target.unwrap_or_else(|| self.parent().rpid),
+        }
+    }
+
+    pub(super) fn visible_replies(&self) -> &[u64] {
+        match &self.expanded {
+            Some(expanded) => &expanded.ids,
+            None => &self.order,
+        }
+    }
+
+    pub(super) fn row(&self, index: usize) -> Option<&Comment> {
+        if index == 0 {
+            Some(self.parent())
+        } else {
+            self.replies.get(self.visible_replies().get(index - 1)?)
+        }
+    }
+
+    pub(super) fn row_of(&self, rpid: u64) -> Option<usize> {
+        if self.parent().rpid == rpid {
+            Some(0)
+        } else {
+            self.visible_replies()
+                .iter()
+                .position(|&id| id == rpid)
+                .map(|index| index + 1)
+        }
+    }
+
+    pub(super) fn can_open(&self, rpid: u64) -> bool {
+        self.expanded.is_none()
+            && self.replies.get(&rpid).is_some_and(|reply| {
+                self.children.contains_key(&rpid) || (reply.rcount > 0 && self.more())
+            })
+    }
+
+    pub(super) fn open(&mut self, rpid: u64) -> bool {
+        if !self.can_open(rpid) {
+            return false;
+        }
+        self.expanded = Some(ExpandedReplies {
+            parent: rpid,
+            ids: Vec::new(),
+            included: HashSet::from([rpid]),
+        });
+        self.extend_expanded(0);
+        true
+    }
+
+    pub(super) fn back(&mut self) -> Option<usize> {
+        let expanded = self.expanded.take()?;
+        self.row_of(expanded.parent)
     }
 
     pub(super) fn more(&self) -> bool {
         (self.replies.len() as u64) < self.total
     }
 
+    fn auto_load_more(&self) -> bool {
+        self.expanded.is_none() && self.page_added_rows
+    }
+
     pub(super) fn tail_row(&self) -> usize {
-        1 + self.replies.len()
+        1 + self.visible_replies().len()
     }
 
     pub(super) fn row_count(&self) -> usize {
@@ -49,17 +206,19 @@ impl CommentThread {
 }
 
 impl InfoPanel {
-    pub(super) fn load_thread_page(&mut self, page: u32, cx: &mut Context<Self>) {
+    pub(super) fn load_thread_page(&mut self, cx: &mut Context<Self>) {
         let Some(details) = self.details.clone() else {
             return;
         };
         let Some(thread) = &self.thread else {
             return;
         };
-        if thread.loading {
+        if thread.loading || (thread.page > 0 && !thread.more()) {
             return;
         }
         let root = thread.root.rpid;
+        let page = thread.page + 1;
+        let generation = self.thread_generation;
         let client = match client::get(cx) {
             Ok(client) => client,
             Err(error) => {
@@ -83,7 +242,9 @@ impl InfoPanel {
             cx,
             async move { client.comment_replies(aid, root, page).await },
             move |this, result, cx| {
-                if this.details.as_ref().map(|details| details.aid) != Some(aid) {
+                if this.thread_generation != generation
+                    || this.details.as_ref().map(|details| details.aid) != Some(aid)
+                {
                     return;
                 }
                 let Some(thread) = this.thread.as_mut() else {
@@ -93,48 +254,17 @@ impl InfoPanel {
                     return;
                 }
                 thread.loading = false;
-                let mut reset = None;
-                let mut splice = None;
                 match result {
-                    Ok(CommentPage {
-                        page: info,
-                        replies,
-                    }) => {
-                        let replies = replies.unwrap_or_default();
-                        let added = replies.len();
-                        if page <= 1 {
-                            thread.replies = replies;
-                            thread.page = if info.num == 0 { page } else { info.num };
-                            thread.total = if added == 0 {
-                                0
-                            } else {
-                                info.count.max(info.acount).max(thread.replies.len() as u64)
-                            };
-                            thread.root.rcount = thread.total;
-                            reset = Some(thread.row_count());
-                        } else {
-                            let previous = thread.replies.len();
-                            thread.replies.extend(replies);
-                            thread.page = if info.num == 0 { page } else { info.num };
-                            thread.total = if added == 0 {
-                                thread.replies.len() as u64
-                            } else {
-                                info.count.max(info.acount).max(thread.replies.len() as u64)
-                            };
-                            thread.root.rcount = thread.total;
-                            splice = Some((1 + previous, added));
+                    Ok(page) => {
+                        let tail = thread.tail_row();
+                        let added = thread.append_page(page);
+                        if added > 0 {
+                            this.thread_list.splice(tail..tail, added);
                         }
                     }
                     Err(error) => thread.error = Some(api_task_error_message(error, cx)),
                 }
                 let total = thread.total;
-                if let Some(count) = reset {
-                    this.thread_list.reset(count);
-                    this.clamp_thread_selection();
-                }
-                if let Some((at, added)) = splice {
-                    this.thread_list.splice(at..at, added);
-                }
                 if let Some(comment) = this
                     .comments
                     .iter_mut()
@@ -149,32 +279,29 @@ impl InfoPanel {
         );
     }
 
-    fn retry_thread(&mut self, cx: &mut Context<Self>) {
-        let page = self.thread.as_ref().map_or(1, |thread| {
-            if thread.replies.is_empty() {
-                1
-            } else {
-                thread.page + 1
-            }
-        });
-        self.load_thread_page(page, cx);
-    }
-
     fn maybe_load_more_replies(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(thread) = &self.thread else {
             return;
         };
-        if thread.loading || thread.error.is_some() || !thread.more() {
+        if !thread.auto_load_more() || thread.loading || thread.error.is_some() || !thread.more() {
             return;
         }
-        let page = thread.page + 1;
+        let generation = self.thread_generation;
         let weak = cx.entity().downgrade();
         window.defer(cx, move |_, cx| {
-            let _ = weak.update(cx, |this, cx| this.load_thread_page(page, cx));
+            let _ = weak.update(cx, |this, cx| {
+                if this.thread_generation == generation {
+                    this.load_thread_page(cx);
+                }
+            });
         });
     }
 
-    pub(super) fn render_thread_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_thread_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         self.list_viewport = self.thread_list.viewport_bounds();
         let composer = self.render_composer(window, cx);
         let header = self.render_thread_header(cx);
@@ -212,7 +339,10 @@ impl InfoPanel {
 
     fn render_thread_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
-        let total = self.thread.as_ref().map_or(0, |thread| thread.total);
+        let (title, total) = match &self.thread {
+            Some(thread) if thread.expanded.is_none() => ("全部回复", thread.total),
+            _ => ("展开回复", 0),
+        };
         h_flex()
             .w_full()
             .items_center()
@@ -224,11 +354,11 @@ impl InfoPanel {
                     .ghost()
                     .small()
                     .icon(IconName::ChevronLeft)
-                    .accessibility_label("返回评论")
-                    .tooltip("返回评论")
+                    .accessibility_label("返回上一级")
+                    .tooltip("返回上一级")
                     .on_click(cx.listener(|this, _, window, cx| this.close_thread(window, cx))),
             )
-            .child(div().text_sm().child("全部回复"))
+            .child(div().text_sm().child(title))
             .when(total > 0, |this| {
                 this.child(div().text_xs().text_color(muted).child(format_count(total)))
             })
@@ -258,7 +388,7 @@ impl InfoPanel {
                 .border_b_1()
                 .border_color(border)
                 .child(self.render_comment(
-                    &thread.root,
+                    thread.parent(),
                     CommentPlacement::ThreadRoot,
                     thread.root.rpid,
                     width,
@@ -272,7 +402,7 @@ impl InfoPanel {
                 .reveal_on_prepaint(row, index, selected, cx)
                 .into_any_element();
         }
-        if let Some(reply) = thread.replies.get(index - 1) {
+        if let Some(reply) = thread.row(index) {
             let row = div()
                 .relative()
                 .w_full()
@@ -302,7 +432,7 @@ impl InfoPanel {
         let Some(thread) = &self.thread else {
             return div().into_any_element();
         };
-        if thread.loading && thread.replies.is_empty() {
+        if thread.loading && thread.visible_replies().is_empty() {
             return h_flex()
                 .w_full()
                 .py_6()
@@ -321,11 +451,25 @@ impl InfoPanel {
                     Button::new("comment-replies-retry")
                         .small()
                         .label("重试")
-                        .on_click(cx.listener(|this, _, _, cx| this.retry_thread(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.load_thread_page(cx))),
                 )
                 .into_any_element();
         }
-        if thread.replies.is_empty() && !thread.loading {
+        if !thread.auto_load_more() && thread.more() && !thread.loading {
+            return h_flex()
+                .w_full()
+                .py_2()
+                .justify_center()
+                .child(
+                    Button::new("comment-replies-more")
+                        .text()
+                        .small()
+                        .label("加载更多回复")
+                        .on_click(cx.listener(|this, _, _, cx| this.load_thread_page(cx))),
+                )
+                .into_any_element();
+        }
+        if thread.visible_replies().is_empty() && !thread.loading {
             return h_flex()
                 .w_full()
                 .py_4()

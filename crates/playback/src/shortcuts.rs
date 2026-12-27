@@ -105,7 +105,7 @@ actions!(
         LikeComment,
         /// 打开评论图片
         OpenCommentImage,
-        /// 返回评论列表
+        /// 返回上一级
         BackComments,
         /// 关闭当前标签页
         CloseTab,
@@ -540,6 +540,8 @@ mod tests {
                 .map(|command| (command.action)().name()),
             Some("player::SeekForward")
         );
+        assert_eq!(action("l"), Some("player::ExpandReplies"));
+        assert_eq!(action("h"), Some("player::BackComments"));
         assert_eq!(action("u"), Some("player::LikeComment"));
         assert_eq!(
             action("e"),

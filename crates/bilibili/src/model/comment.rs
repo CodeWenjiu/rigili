@@ -52,6 +52,8 @@ pub struct CommentPageInfo {
 pub struct Comment {
     #[serde(default, deserialize_with = "deserialize_id")]
     pub rpid: u64,
+    #[serde(default, deserialize_with = "deserialize_id")]
+    pub parent: u64,
     #[serde(default)]
     pub member: CommentMember,
     #[serde(default)]
@@ -211,6 +213,7 @@ mod tests {
                     "reply_control": {"time_desc": "1天前发布", "location": "IP属地：北京"},
                     "replies": [{
                         "rpid": 2,
+                        "parent": "3546918709889670",
                         "member": {"uname": "回复者"},
                         "content": {"message": "回复内容"},
                         "like": 1
@@ -250,7 +253,9 @@ mod tests {
         assert_eq!(items[0].reply_control.time_desc, "1天前发布");
         assert_eq!(items[0].reply_control.location, "IP属地：北京");
         assert_eq!(items[0].replies().len(), 1);
+        assert_eq!(items[0].parent, 0);
         assert_eq!(items[0].replies()[0].rpid, 2);
+        assert_eq!(items[0].replies()[0].parent, items[0].rpid);
         assert_eq!(items[0].replies()[0].content.message, "回复内容");
 
         let empty: CommentPage =

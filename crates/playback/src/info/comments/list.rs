@@ -282,6 +282,17 @@ impl InfoPanel {
             }
             None => CommentLike::new(liked, comment.like),
         };
+        let open_replies = (placement == CommentPlacement::ThreadReply
+            && self
+                .thread
+                .as_ref()
+                .is_some_and(|thread| thread.can_open(rpid)))
+        .then(|| {
+            let weak = weak.clone();
+            std::rc::Rc::new(move |_: &mut Window, cx: &mut App| {
+                let _ = weak.update(cx, |this, cx| this.open_nested_replies(rpid, cx));
+            }) as CardAction
+        });
         let reply: Option<CardAction> = (logged_in && !hidden).then(|| {
             let weak = weak.clone();
             let action: CardAction = std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
@@ -353,6 +364,7 @@ impl InfoPanel {
                     .open(open)
                     .like(Some(like))
                     .reply(reply)
+                    .open_replies(open_replies)
                     .collapse(Some(collapse))
                     .open_picture(open_picture)
                     .render(window, cx),
