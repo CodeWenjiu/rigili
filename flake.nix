@@ -1,5 +1,5 @@
 {
-  description = "Rigili - a native Bilibili desktop client for Linux, built with Rust and GPUI Kit";
+  description = "Rigili - a native Bilibili desktop client for Linux, built with Rust and CPUI";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -29,51 +29,11 @@
             extensions = [ "rust-src" "llvm-tools" ];
           };
 
-          # Libraries linked or dlopen()ed by GPUI, winit, blade, FFmpeg/VA-API and wry.
-          runtimeLibs = with pkgs; [
-            # Windowing and input
-            wayland
-            wayland-protocols
-            libxkbcommon
-            libx11
-            libxcb
-            libxcb-util
-            libxcb-wm
-            libxcursor
-            libxrandr
-            libxi
-            libxinerama
-            libxext
-            libxrender
-
-            # GPUI and video/danmaku renderers use pure Vulkan on Linux
-            vulkan-headers
-            vulkan-loader
+          runtimeLibs = appLibs ++ (with pkgs; [
             vulkan-validation-layers
-            mesa
-            libdrm
-
-            # Fonts and text shaping
-            fontconfig
-            freetype
-            harfbuzz
-
-            # Video playback and audio
-            ffmpeg-headless
-            libva
-            pipewire
-            alsa-lib
-
-            # Networking and compression
             openssl
             zstd
-
-            # WebView, for login and optional embedded pages
-            webkitgtk_4_1
-            libsoup_3
-            gtk3
-            glib
-          ];
+          ]);
 
           # Keep the package closure limited to what the native Vulkan + FFmpeg app loads.
           appLibs = with pkgs; [
@@ -187,14 +147,13 @@
                 ./README.md
                 ./LICENSE
                 ./crates
-                ./patches
                 ./packaging
                 ./.cargo
               ];
             };
 
             cargoLock.lockFile = ./Cargo.lock;
-            cargoBuildFlags = [ "-p" "rigili_app" ];
+            cargoBuildFlags = [ "-p" "rigili_cpui" ];
             doCheck = false;
 
             nativeBuildInputs = with pkgs; [
@@ -223,7 +182,7 @@
             preFixup = ''
               wrapProgram $out/bin/rigili \
                 --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath ctx.appLibs} \
-                --prefix PATH : ${lib.makeBinPath [ pkgs.wl-clipboard ]} \
+                --prefix PATH : ${lib.makeBinPath [ pkgs.wl-clipboard pkgs.xdg-utils ]} \
                 --run 'if [ -z "''${VK_ICD_FILENAMES:-}" ] && [ -d /run/opengl-driver/share/vulkan/icd.d ]; then export VK_ICD_FILENAMES="$(find /run/opengl-driver/share/vulkan/icd.d -name "*.json" -print | paste -sd: -)"; fi'
             '';
 

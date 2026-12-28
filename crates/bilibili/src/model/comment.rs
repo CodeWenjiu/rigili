@@ -63,6 +63,8 @@ pub struct Comment {
     /// Bit 0 reports whether the signed-in user already liked the comment.
     #[serde(default)]
     pub action: u8,
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub up_action: CommentUpAction,
     #[serde(default)]
     pub ctime: i64,
     #[serde(default)]
@@ -96,6 +98,12 @@ impl Comment {
             self.like = self.like.saturating_sub(1);
         }
     }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct CommentUpAction {
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub like: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -266,6 +274,35 @@ mod tests {
             serde_json::from_str(r#"{"content": {"message": "纯文字", "pictures": null}}"#)
                 .expect("null pictures fixture");
         assert!(null.content.pictures.is_empty());
+    }
+
+    #[test]
+    fn uploader_likes_are_independent_of_viewer_likes_and_replies() {
+        let mut comment: Comment = serde_json::from_str(
+            r#"{
+                "up_action": {"like": true},
+                "replies": [
+                    {"action": 1, "up_action": {"like": false, "reply": true}},
+                    {"up_action": {"like": true}},
+                    {"up_action": null},
+                    {"up_action": {"like": null}},
+                    {}
+                ]
+            }"#,
+        )
+        .expect("uploader likes fixture");
+
+        assert!(comment.up_action.like);
+        assert!(!comment.liked());
+        comment.set_liked(true);
+        comment.set_liked(false);
+        assert!(comment.up_action.like);
+
+        let replies = comment.replies();
+        assert!(replies[0].liked());
+        assert!(!replies[0].up_action.like);
+        assert!(replies[1].up_action.like);
+        assert!(replies[2..].iter().all(|reply| !reply.up_action.like));
     }
 
     #[test]

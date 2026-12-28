@@ -20,12 +20,11 @@ export RUSTFLAGS="${RUSTFLAGS:-} -Cinstrument-coverage -Cdebuginfo=line-tables-o
 # 构建脚本也会被插桩；把它们的计数写到单独目录，避免混入应用报告。
 export LLVM_PROFILE_FILE="$target_dir/build/build-%p.profraw"
 echo "building instrumented binary (incremental) ..."
-cargo build --release -p rigili_app
+cargo build --release -p rigili_cpui
 rm -f "$target_dir"/build/*.profraw
 
 stamp="$(date +%Y%m%d-%H%M%S)"
 export LLVM_PROFILE_FILE="$raw_dir/rigili-$stamp-%p.profraw"
-export RIGILI_FRAME_LOG=1
 printf 'run: %s\n' "$stamp" > "$frame_log"
 echo "profile: use the app normally, then close the main window when done."
 echo "runtime log: $frame_log"
@@ -34,7 +33,7 @@ status=0
 if command -v perf >/dev/null 2>&1 && perf stat -e cycles:u true >/dev/null 2>&1; then
     perf record -e cycles:u --user-callchains -g -F 999 -o "$perf_data" -- "$binary" >> "$frame_log" 2>&1 || status=$?
 else
-    echo "perf sampling unavailable; collecting coverage and frame rate only" >&2
+    echo "perf sampling unavailable, collecting coverage only" >&2
     "$binary" >> "$frame_log" 2>&1 || status=$?
 fi
 

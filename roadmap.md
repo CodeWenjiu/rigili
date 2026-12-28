@@ -1,11 +1,18 @@
 # Rigili Roadmap
 
-> 用 Rust + GPUI Kit 重写 `bilibili-linux`，做一个原生、GPU 加速的 Linux 哔哩哔哩桌面客户端。
+> 用 Rust + CPUI 重写 `bilibili-linux`，做一个原生、GPU 加速的 Linux 哔哩哔哩桌面客户端。
 >
 > 本文记录阶段性目标和已确认的架构决策；具体实现以代码、`Cargo.toml` 和 `flake.nix` 为准。
-> 最后更新：2026-12-05
+> 最后更新：2026-12-28
 
 ## 当前状态
+
+- `crates/cpui` 是唯一的桌面前端和 Nix 打包目标。它使用 `rigili_bilibili` 访问站点，使用 `rigili_player` 播放视频，负责 Wayland 视频呈现及 Vulkan 弹幕渲染。
+- 关闭主页会同时停止前台和后台播放并退出应用。只关闭播放器时保留主页。
+- 已接入浏览、搜索、扫码登录、个人空间、动态、收藏、消息、播放标签、弹幕、字幕和评论。下一步在真实账号和不同合成器上回归验证，并比较完整客户端的内存与 CPU 开销。
+- 旧 GPUI 前端及专用依赖补丁已移除。下文有关 GPUI、libmpv 和旧工作区结构的内容仅作历史记录。
+
+## 历史里程碑
 
 - Rust workspace 已建立：`crates/macro`、`crates/app`、`crates/bilibili`、`crates/player`
 - M0 已完成：`rigili_player` 通过 raw libmpv FFI 做 software render，`rigili_app` 能把帧显示为 `RenderImage` 并提供基础播放控件
@@ -22,7 +29,7 @@
 
 - 以 `bilibili-linux` 为行为参考，实现核心功能对等
 - 原生 Rust 实现，不复刻 Electron / 网页注入架构
-- Linux 优先，UI 使用 GPUI Kit，视频使用系统原生媒体能力
+- Linux 优先，UI 使用 CPUI，视频使用系统原生媒体能力
 - 默认安全、合规：不打包 B 站专有资源，不绕过付费/会员内容
 
 ### 非目标

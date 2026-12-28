@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "ui-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+
+[dependencies]
+cpui = "=0.4.3"
+mimalloc = "=0.1.52"
+
+[[bin]]
+name = "cpui-grid"
+path = "src/cpu.rs"
+
+[profile.release]
+opt-level = "s"
+lto = "off"
+codegen-units = 16
+panic = "abort"

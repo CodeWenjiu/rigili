@@ -1,17 +1,16 @@
 use std::{
     collections::HashMap,
-    fs::File,
-    io::{Read, Seek, SeekFrom},
-    sync::{
-        Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+    sync::{Arc, Condvar, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
-use reqwest::header::{
-    ACCEPT_RANGES, CONTENT_RANGE, HeaderMap, HeaderValue, ORIGIN, RANGE, REFERER,
+use reqwest::{
+    StatusCode,
+    header::{ACCEPT_RANGES, CONTENT_RANGE, HeaderMap, HeaderValue, ORIGIN, RANGE, REFERER},
 };
+use tokio::sync::Notify;
+
+use crate::playback::{IoInterrupt, lock};
 
 pub(super) const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 pub(super) const REFERER_URL: &str = "https://www.bilibili.com/";
@@ -19,6 +18,8 @@ const ORIGIN_URL: &str = "https://www.bilibili.com";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
+const INTERRUPT_INTERVAL: Duration = Duration::from_millis(40);
+const MAX_RETRIES: u32 = 2;
 const CHUNK_SIZE: usize = 256 * 1024;
 
 fn shared_http() -> &'static (tokio::runtime::Runtime, reqwest::Client) {
@@ -49,11 +50,11 @@ fn shared_http() -> &'static (tokio::runtime::Runtime, reqwest::Client) {
     })
 }
 
-pub(super) fn is_http_url(url: &str) -> bool {
+fn is_http_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
 
-pub(super) fn is_hls_url(url: &str) -> bool {
+fn is_hls_url(url: &str) -> bool {
     let base = url.split('?').next().unwrap_or(url);
     base.len() >= 5 && base[base.len() - 5..].eq_ignore_ascii_case(".m3u8")
 }
@@ -66,103 +67,34 @@ pub(super) struct BufferProgress {
     pub(super) eof: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum StreamKind {
+    Video,
+    Audio,
+    Preview,
+}
+
 pub(super) enum StreamSource {
-    File {
-        file: File,
-        len: u64,
-        pos: u64,
-    },
+    Url(String),
     Http(Box<HttpStream>),
 }
 
 impl StreamSource {
-    pub(super) fn open(url: &str, max_buffer_bytes: usize) -> Result<Self, String> {
-        if is_http_url(url) {
-            Ok(Self::Http(Box::new(HttpStream::open(
-                url.to_owned(),
-                max_buffer_bytes,
-            )?)))
-        } else {
-            let file = File::open(url).map_err(|error| format!("open {url}: {error}"))?;
-            let len = file
-                .metadata()
-                .map_err(|error| format!("stat {url}: {error}"))?
-                .len();
-            Ok(Self::File { file, len, pos: 0 })
+    pub(super) fn start(url: &str, kind: StreamKind, interrupt: &Arc<IoInterrupt>) -> Self {
+        if !is_http_url(url) || is_hls_url(url) {
+            return Self::Url(url.to_owned());
         }
-    }
-
-    pub(super) fn abort(&self) {
-        if let Self::Http(http) = self {
-            http.abort();
-        }
-    }
-
-    pub(super) fn buffer_progress(&self) -> BufferProgress {
-        match self {
-            Self::File { len, pos, .. } => BufferProgress {
-                read_pos: *pos,
-                queued_bytes: 0,
-                total_len: Some(*len),
-                eof: true,
-            },
-            Self::Http(http) => http.buffer_progress(),
-        }
-    }
-
-    pub(super) fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
-        match self {
-            Self::File { file, pos, .. } => {
-                let n = file.read(buf).map_err(|error| error.to_string())?;
-                *pos += n as u64;
-                Ok(n)
-            }
-            Self::Http(http) => http.read(buf),
-        }
-    }
-
-    pub(super) fn seek(&mut self, offset: i64, whence: i32) -> Result<i64, String> {
-        const AVSEEK_SIZE: i32 = 0x10000;
-        const SEEK_SET: i32 = 0;
-        const SEEK_CUR: i32 = 1;
-        const SEEK_END: i32 = 2;
-
-        if whence & AVSEEK_SIZE != 0 {
-            return match self {
-                Self::File { len, .. } => Ok(*len as i64),
-                Self::Http(http) => Ok(http.total_len().map_or(-1, |len| len as i64)),
-            };
-        }
-
-        let base_whence = whence & !0x20000;
-        match self {
-            Self::File { file, len, pos } => {
-                let target = match base_whence {
-                    SEEK_SET => SeekFrom::Start(offset.max(0) as u64),
-                    SEEK_CUR => SeekFrom::Current(offset),
-                    SEEK_END => SeekFrom::End(offset),
-                    _ => return Err(format!("unsupported seek whence {whence}")),
-                };
-                let next = file.seek(target).map_err(|error| error.to_string())?;
-                *pos = next.min(*len);
-                Ok(next as i64)
-            }
-            Self::Http(http) => {
-                let target = match base_whence {
-                    SEEK_SET => offset.max(0) as u64,
-                    SEEK_CUR => http.pos().saturating_add_signed(offset),
-                    SEEK_END => {
-                        let Some(total) = http.total_len() else {
-                            return Err("cannot seek from end on unknown-length stream".into());
-                        };
-                        total.saturating_add_signed(offset)
-                    }
-                    _ => return Err(format!("unsupported seek whence {whence}")),
-                };
-                http.seek_to(target)?;
-                Ok(target as i64)
-            }
-        }
+        let max_buffer_bytes = match kind {
+            StreamKind::Video => 24 * 1024 * 1024,
+            StreamKind::Audio => 3 * 1024 * 1024,
+            StreamKind::Preview => 2 * 1024 * 1024,
+        };
+        Self::Http(Box::new(HttpStream::start(
+            url.to_owned(),
+            kind,
+            max_buffer_bytes,
+            Arc::clone(interrupt),
+        )))
     }
 }
 
@@ -332,7 +264,6 @@ struct SharedBuffer {
     read_pos: u64,
     fetch_offset: u64,
     fetcher_active: bool,
-    eof_offset: Option<u64>,
     error: Option<String>,
     total_len: Option<u64>,
     seekable: bool,
@@ -341,19 +272,27 @@ struct SharedBuffer {
 }
 
 impl SharedBuffer {
-    fn end_limit(&self) -> Option<u64> {
-        self.eof_offset.or(self.total_len)
+    fn set_total_len(&mut self, total: u64) -> Result<(), FetchError> {
+        if self.total_len.is_some_and(|known| known != total) {
+            return Err(FetchError::Invalid("HTTP file length changed".into()));
+        }
+        self.total_len = Some(total);
+        Ok(())
     }
 
     fn is_eof_at(&self, pos: u64) -> bool {
-        self.eof_offset.is_some_and(|eof| pos >= eof)
-            || self.total_len.is_some_and(|total| pos >= total)
+        self.total_len.is_some_and(|total| pos >= total)
     }
 
-    fn ensure_fetcher(&mut self, from_pos: u64) -> Option<(u64, u64)> {
-        let limit = self.end_limit();
-        let next_missing = self.cache.first_missing_from(from_pos, limit);
-        if limit.is_some_and(|end| next_missing >= end) {
+    fn prefetch_space(&self) -> usize {
+        self.read_pos
+            .saturating_add(self.cache.prefetch_ahead as u64)
+            .saturating_sub(self.fetch_offset) as usize
+    }
+
+    fn ensure_fetcher(&mut self, from_pos: u64) -> Option<u64> {
+        let next_missing = self.cache.first_missing_from(from_pos, self.total_len);
+        if self.is_eof_at(next_missing) {
             return None;
         }
         if self.fetcher_active && self.fetch_offset == next_missing {
@@ -363,33 +302,68 @@ impl SharedBuffer {
         self.fetch_offset = next_missing;
         self.fetcher_active = true;
         self.generation = self.generation.wrapping_add(1);
-        Some((next_missing, self.generation))
+        Some(self.generation)
     }
 }
 
 struct HttpControl {
+    kind: StreamKind,
     state: Mutex<SharedBuffer>,
     readable: Condvar,
-    writable: Condvar,
-    aborted: AtomicBool,
+    writable: Notify,
+}
+
+impl HttpControl {
+    async fn next_offset(&self, generation: u64) -> Option<u64> {
+        loop {
+            {
+                let mut state = lock(&self.state);
+                if state.generation != generation || state.closed {
+                    return None;
+                }
+                if state.is_eof_at(state.fetch_offset) {
+                    state.fetcher_active = false;
+                    self.readable.notify_all();
+                    return None;
+                }
+                if state.prefetch_space() > 0 {
+                    return Some(state.fetch_offset);
+                }
+            }
+            self.writable.notified().await;
+        }
+    }
 }
 
 pub(super) struct HttpStream {
     url: String,
     pos: u64,
     control: Arc<HttpControl>,
+    interrupt: Arc<IoInterrupt>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl HttpStream {
+    #[cfg(test)]
     fn open(url: String, max_buffer_bytes: usize) -> Result<Self, String> {
+        let stream = Self::start(url, StreamKind::Video, max_buffer_bytes, Arc::default());
+        stream.wait_for_data()?;
+        Ok(stream)
+    }
+
+    fn start(
+        url: String,
+        kind: StreamKind,
+        max_buffer_bytes: usize,
+        interrupt: Arc<IoInterrupt>,
+    ) -> Self {
         let control = Arc::new(HttpControl {
+            kind,
             state: Mutex::new(SharedBuffer {
                 cache: BlockCache::new(max_buffer_bytes),
                 read_pos: 0,
                 fetch_offset: 0,
                 fetcher_active: true,
-                eof_offset: None,
                 error: None,
                 total_len: None,
                 seekable: false,
@@ -397,45 +371,47 @@ impl HttpStream {
                 generation: 1,
             }),
             readable: Condvar::new(),
-            writable: Condvar::new(),
-            aborted: AtomicBool::new(false),
+            writable: Notify::new(),
         });
 
         let mut stream = Self {
             url,
             pos: 0,
             control,
+            interrupt,
             task: None,
         };
-        stream.spawn_reader(0, 1);
+        stream.spawn_reader(1);
+        stream
+    }
 
-        // Wait briefly for response headers / first chunk so content-length is known
-        // before FFmpeg probes the container.
-        let mut guard = stream
-            .control
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    pub(super) fn wait_for_data(&self) -> Result<(), String> {
+        let mut guard = lock(&self.control.state);
         while !guard.cache.has_byte(0)
             && !guard.is_eof_at(0)
             && guard.error.is_none()
             && !guard.closed
-            && !stream.control.aborted.load(Ordering::Relaxed)
+            && !self.interrupt.pending()
         {
-            guard = stream
+            guard = self
                 .control
                 .readable
-                .wait(guard)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .wait_timeout(guard, INTERRUPT_INTERVAL)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
         }
-        if let Some(error) = guard.error.clone() {
+        if guard.closed || self.interrupt.pending() {
+            return Err("stream aborted".into());
+        }
+        if !guard.cache.has_byte(0)
+            && let Some(error) = guard.error.clone()
+        {
             return Err(error);
         }
-        drop(guard);
-        Ok(stream)
+        Ok(())
     }
 
-    fn spawn_reader(&mut self, offset: u64, generation: u64) {
+    fn spawn_reader(&mut self, generation: u64) {
         if let Some(old) = self.task.take() {
             old.abort();
         }
@@ -445,7 +421,7 @@ impl HttpStream {
         let control = Arc::clone(&self.control);
 
         self.task = Some(runtime.spawn(async move {
-            run_http_fetch(client, url, offset, generation, control).await;
+            run_http_fetch(client, url, generation, control).await;
         }));
     }
 
@@ -454,22 +430,15 @@ impl HttpStream {
     }
 
     fn total_len(&self) -> Option<u64> {
-        self.control
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .total_len
+        lock(&self.control.state).total_len
     }
 
-    fn buffer_progress(&self) -> BufferProgress {
-        let state = self
-            .control
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let limit = state.end_limit();
-        let queued_bytes = state.cache.contiguous_cached_ahead(self.pos, limit);
-        let eof = limit.is_some_and(|end| self.pos.saturating_add(queued_bytes as u64) >= end);
+    pub(super) fn buffer_progress(&self) -> BufferProgress {
+        let state = lock(&self.control.state);
+        let queued_bytes = state
+            .cache
+            .contiguous_cached_ahead(self.pos, state.total_len);
+        let eof = state.is_eof_at(self.pos.saturating_add(queued_bytes as u64));
         BufferProgress {
             read_pos: self.pos,
             queued_bytes,
@@ -478,74 +447,85 @@ impl HttpStream {
         }
     }
 
-    fn abort(&self) {
-        self.control.aborted.store(true, Ordering::Relaxed);
-        let mut state = self
-            .control
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    pub(super) fn abort(&self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+        let mut state = lock(&self.control.state);
         state.closed = true;
         state.fetcher_active = false;
         self.control.readable.notify_all();
-        self.control.writable.notify_all();
+        self.control.writable.notify_one();
     }
 
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+    pub(super) fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
         if buf.is_empty() {
             return Ok(0);
         }
         loop {
-            let mut respawn = None;
-            {
-                let mut state = self
-                    .control
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let read = state.cache.read_at(self.pos, buf);
-                if read > 0 {
-                    self.pos += read as u64;
-                    state.read_pos = self.pos;
-                    self.control.writable.notify_one();
-                    return Ok(read);
-                }
-                if self.control.aborted.load(Ordering::Relaxed) || state.closed {
-                    return Err("stream aborted".into());
-                }
-                if state.is_eof_at(self.pos) {
-                    return Ok(0);
-                }
-                if let Some(error) = state.error.clone() {
-                    return Err(error);
-                }
-                if !state.fetcher_active {
-                    respawn = state.ensure_fetcher(self.pos);
-                }
-                if respawn.is_none() {
-                    let _guard = self
-                        .control
-                        .readable
-                        .wait(state)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                }
+            let mut state = lock(&self.control.state);
+            if state.closed || self.interrupt.pending() {
+                return Err("stream aborted".into());
             }
-            if let Some((offset, generation)) = respawn {
-                self.spawn_reader(offset, generation);
+            let read = state.cache.read_at(self.pos, buf);
+            if read > 0 {
+                self.pos += read as u64;
+                state.read_pos = self.pos;
+                self.control.writable.notify_one();
+                return Ok(read);
+            }
+            if state.is_eof_at(self.pos) {
+                return Ok(0);
+            }
+            if let Some(error) = state.error.clone() {
+                return Err(error);
+            }
+            if let Some(generation) = state.ensure_fetcher(self.pos) {
+                drop(state);
+                self.spawn_reader(generation);
+            } else {
+                let _guard = self
+                    .control
+                    .readable
+                    .wait_timeout(state, INTERRUPT_INTERVAL)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
             }
         }
     }
 
+    pub(super) fn seek(&mut self, offset: i64, whence: i32) -> Result<i64, String> {
+        const AVSEEK_SIZE: i32 = 0x10000;
+        const SEEK_SET: i32 = 0;
+        const SEEK_CUR: i32 = 1;
+        const SEEK_END: i32 = 2;
+
+        if whence & AVSEEK_SIZE != 0 {
+            return Ok(self.total_len().map_or(-1, |len| len as i64));
+        }
+        let target = match whence & !0x20000 {
+            SEEK_SET => offset.max(0) as u64,
+            SEEK_CUR => self.pos().saturating_add_signed(offset),
+            SEEK_END => {
+                let Some(total) = self.total_len() else {
+                    return Err("cannot seek from end on unknown-length stream".into());
+                };
+                total.saturating_add_signed(offset)
+            }
+            _ => return Err(format!("unsupported seek whence {whence}")),
+        };
+        self.seek_to(target)?;
+        Ok(target as i64)
+    }
+
     fn seek_to(&mut self, target: u64) -> Result<(), String> {
+        if self.interrupt.pending() {
+            return Err("stream aborted".into());
+        }
         if target == self.pos {
             return Ok(());
         }
         let respawn = {
-            let mut state = self
-                .control
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = lock(&self.control.state);
 
             if !state.seekable && target > 0 && !state.cache.has_byte(target) {
                 return Err("stream is not seekable".into());
@@ -561,12 +541,12 @@ impl HttpStream {
             self.pos = target;
             state.read_pos = target;
             let respawn = state.ensure_fetcher(target);
-            self.control.writable.notify_all();
+            self.control.writable.notify_one();
             respawn
         };
 
-        if let Some((offset, generation)) = respawn {
-            self.spawn_reader(offset, generation);
+        if let Some(generation) = respawn {
+            self.spawn_reader(generation);
         }
         Ok(())
     }
@@ -575,282 +555,861 @@ impl HttpStream {
 impl Drop for HttpStream {
     fn drop(&mut self) {
         self.abort();
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
+    }
+}
+
+enum FetchError {
+    Transient(String),
+    Invalid(String),
+}
+
+impl From<reqwest::Error> for FetchError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Transient(error.without_url().to_string())
     }
 }
 
 async fn run_http_fetch(
     client: reqwest::Client,
     url: String,
-    initial_offset: u64,
     generation: u64,
     control: Arc<HttpControl>,
 ) {
-    let mut offset = initial_offset;
-    let mut attempts = 0u32;
-
-    loop {
-        if control.aborted.load(Ordering::Relaxed) {
-            return;
-        }
-
-        // Skip over already-cached chunks and park cleanly if prefetch budget ahead
-        // of read_pos is already satisfied before issuing a Range request.
-        loop {
-            let (full, stale, skip_to, finished) = {
-                let mut state = control
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if state.generation != generation || state.closed {
-                    (false, true, offset, false)
-                } else {
-                    let limit = state.end_limit();
-                    let next_missing = state.cache.first_missing_from(offset, limit);
-                    if next_missing != offset {
-                        state.fetch_offset = next_missing;
-                    }
-                    if limit.is_some_and(|end| next_missing >= end) {
-                        state.fetcher_active = false;
-                        control.readable.notify_all();
-                        (false, false, next_missing, true)
-                    } else {
-                        let ahead = next_missing.saturating_sub(state.read_pos);
-                        let full = next_missing >= state.read_pos
-                            && ahead >= state.cache.prefetch_ahead as u64;
-                        (full, false, next_missing, false)
-                    }
-                }
-            };
-            offset = skip_to;
-            if stale || finished || control.aborted.load(Ordering::Relaxed) {
-                return;
-            }
-            if !full {
-                break;
-            }
-            let ctrl = Arc::clone(&control);
-            let _ = tokio::task::spawn_blocking(move || {
-                let state = ctrl
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if state.generation == generation && !state.closed {
-                    let ahead = state.fetch_offset.saturating_sub(state.read_pos);
-                    if state.fetch_offset >= state.read_pos
-                        && ahead >= state.cache.prefetch_ahead as u64
-                    {
-                        let _ = ctrl.writable.wait_timeout(state, Duration::from_millis(200));
-                    }
-                }
-            })
-            .await;
-        }
-
-        let mut req = client.get(&url);
-        if offset > 0 {
-            req = req.header(RANGE, format!("bytes={offset}-"));
-        }
-
-        let response = match req.send().await {
-            Ok(resp) => resp,
-            Err(error) => {
-                attempts += 1;
-                if attempts <= 2 && !control.aborted.load(Ordering::Relaxed) {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    continue;
-                }
-                fail_stream(&control, generation, format!("HTTP error: {error}"));
-                return;
-            }
+    let mut retries = 0;
+    while let Some(start) = control.next_offset(generation).await {
+        let Err(error) = fetch_range(&client, &url, start, generation, &control).await else {
+            retries = 0;
+            continue;
         };
-
-        let status = response.status();
-        if !status.is_success() {
-            fail_stream(&control, generation, format!("HTTP status {status}"));
-            return;
-        }
-        if offset > 0 && status != reqwest::StatusCode::PARTIAL_CONTENT {
-            fail_stream(
-                &control,
-                generation,
-                format!("HTTP server ignored Range request (status {status})"),
-            );
-            return;
-        }
-
-        let accepts_ranges = response
-            .headers()
-            .get(ACCEPT_RANGES)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.eq_ignore_ascii_case("bytes"));
-        let total_len = parse_total_length(response.headers())
-            .or_else(|| (offset == 0).then(|| response.content_length()).flatten());
-        let seekable = status == reqwest::StatusCode::PARTIAL_CONTENT
-            || accepts_ranges
-            || total_len.is_some();
-
         {
-            let mut state = control
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = lock(&control.state);
             if state.generation != generation || state.closed {
                 return;
             }
-            if state.total_len.is_none() {
-                state.total_len = total_len;
+            let offset = state.fetch_offset;
+            // A long-lived connection may break repeatedly over a whole video. A
+            // few bytes from a broken response must not replenish the retry budget.
+            if offset.saturating_sub(start) >= CHUNK_SIZE as u64 {
+                retries = 0;
             }
-            state.seekable = state.seekable || seekable;
-        }
-
-        let mut resp = response;
-        let mut bridged_cached = false;
-        let error = loop {
-            if control.aborted.load(Ordering::Relaxed) {
+            let retry = matches!(error, FetchError::Transient(_))
+                && retries < MAX_RETRIES
+                && (offset == 0 || state.seekable);
+            let (FetchError::Transient(message) | FetchError::Invalid(message)) = error;
+            rigili_monitor::monitor!(
+                "player",
+                "HTTP {:?} offset={offset} retry={retry}: {message}",
+                control.kind
+            );
+            if !retry {
+                state.error = Some(message);
+                state.fetcher_active = false;
+                control.readable.notify_all();
                 return;
             }
-            loop {
-                let (full, stale) = {
-                    let state = control
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let ahead = offset.saturating_sub(state.read_pos);
-                    (
-                        offset >= state.read_pos && ahead >= state.cache.prefetch_ahead as u64,
-                        state.generation != generation || state.closed,
-                    )
-                };
-                if stale || control.aborted.load(Ordering::Relaxed) {
-                    return;
-                }
-                if !full {
-                    break;
-                }
-                let ctrl = Arc::clone(&control);
-                let _ = tokio::task::spawn_blocking(move || {
-                    let state = ctrl
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let ahead = offset.saturating_sub(state.read_pos);
-                    if offset >= state.read_pos
-                        && ahead >= state.cache.prefetch_ahead as u64
-                        && state.generation == generation
-                        && !state.closed
-                    {
-                        let _ = ctrl.writable.wait_timeout(state, Duration::from_millis(200));
-                    }
-                })
-                .await;
-            }
-
-            match resp.chunk().await {
-                Ok(Some(chunk)) => {
-                    attempts = 0;
-                    let write_offset = offset;
-                    offset += chunk.len() as u64;
-                    let mut state = control
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if state.generation != generation || state.closed {
-                        return;
-                    }
-                    let read_pos = state.read_pos;
-                    state.cache.insert(write_offset, &chunk, read_pos);
-                    let limit = state.end_limit();
-                    let next_missing = state.cache.first_missing_from(offset, limit);
-                    state.fetch_offset = next_missing;
-                    control.readable.notify_all();
-                    if next_missing > offset {
-                        offset = next_missing;
-                        bridged_cached = true;
-                        break String::new();
-                    }
-                }
-                Ok(None) => {
-                    let mut state = control
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if state.generation != generation || state.closed {
-                        return;
-                    }
-                    state.eof_offset = Some(offset);
-                    if state.total_len.is_none() {
-                        state.total_len = Some(offset);
-                    }
-                    state.fetcher_active = false;
-                    control.readable.notify_all();
-                    return;
-                }
-                Err(error) => {
-                    break error.to_string();
-                }
-            }
-        };
-
-        if bridged_cached {
-            continue;
         }
-
-        attempts += 1;
-        let can_resume = seekable && attempts <= 2 && !control.aborted.load(Ordering::Relaxed);
-        if can_resume {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            continue;
-        }
-        fail_stream(&control, generation, format!("HTTP read error: {error}"));
-        return;
+        retries += 1;
+        tokio::time::sleep(Duration::from_millis(250) * retries).await;
     }
 }
 
-fn fail_stream(control: &HttpControl, generation: u64, message: String) {
-    let mut state = control
-        .state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if state.generation == generation && !state.closed {
-        state.error = Some(message);
-        state.fetcher_active = false;
+async fn fetch_range(
+    client: &reqwest::Client,
+    url: &str,
+    mut offset: u64,
+    generation: u64,
+    control: &HttpControl,
+) -> Result<(), FetchError> {
+    let mut started = rigili_monitor::enabled().then(Instant::now);
+    let mut req = client.get(url);
+    if offset > 0 {
+        req = req.header(RANGE, format!("bytes={offset}-"));
+    }
+    let mut response = req.send().await?;
+    let status = response.status();
+    let headers = response.headers();
+    let length = response.content_length();
+
+    let end = {
+        let mut state = lock(&control.state);
+        if state.generation != generation || state.closed {
+            return Ok(());
+        }
+        match status {
+            StatusCode::OK if offset == 0 => {
+                // Some CDN nodes include a redundant full-file Content-Range on 200 OK.
+                if headers.contains_key(CONTENT_RANGE)
+                    && !parse_content_range(headers).is_some_and(|range| {
+                        range.start == 0 && range.total == Some(range.end) && range.total == length
+                    })
+                {
+                    return Err(FetchError::Invalid(
+                        "Invalid HTTP Content-Range for full response".into(),
+                    ));
+                }
+                if let Some(total) = length {
+                    state.set_total_len(total)?;
+                }
+                state.seekable = headers
+                    .get(ACCEPT_RANGES)
+                    .map_or(length.is_some(), |value| {
+                        value.as_bytes().eq_ignore_ascii_case(b"bytes")
+                    });
+                state.total_len
+            }
+            StatusCode::PARTIAL_CONTENT => {
+                let range = parse_content_range(headers)
+                    .ok_or_else(|| FetchError::Invalid("Invalid HTTP Content-Range".into()))?;
+                if range.start != offset || length.is_some_and(|len| len != range.end - offset) {
+                    return Err(FetchError::Invalid("Mismatched HTTP byte range".into()));
+                }
+                if let Some(total) = range.total {
+                    state.set_total_len(total)?;
+                }
+                if state.total_len.is_some_and(|total| range.end > total) {
+                    return Err(FetchError::Invalid("HTTP range exceeds file length".into()));
+                }
+                state.seekable = true;
+                Some(range.end)
+            }
+            StatusCode::RANGE_NOT_SATISFIABLE
+                if offset > 0
+                    && headers
+                        .get(CONTENT_RANGE)
+                        .is_some_and(|value| value == format!("bytes */{offset}").as_str()) =>
+            {
+                state.set_total_len(offset)?;
+                return Ok(());
+            }
+            _ if status.is_server_error()
+                || matches!(
+                    status,
+                    StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+                ) =>
+            {
+                return Err(FetchError::Transient(format!("HTTP status {status}")));
+            }
+            _ => {
+                return Err(FetchError::Invalid(format!(
+                    "Unexpected HTTP status {status} at {offset}"
+                )));
+            }
+        }
+    };
+
+    let mut chunk;
+    let mut pending: &[u8] = &[];
+    while control.next_offset(generation).await == Some(offset) {
+        if pending.is_empty() {
+            let Some(data) = response.chunk().await? else {
+                if end.is_some() {
+                    return Err(FetchError::Transient("Incomplete HTTP response".into()));
+                }
+                let mut state = lock(&control.state);
+                if state.generation == generation && !state.closed {
+                    state.set_total_len(offset)?;
+                }
+                break;
+            };
+            offset
+                .checked_add(data.len() as u64)
+                .filter(|&next| end.is_none_or(|end| next <= end))
+                .ok_or_else(|| FetchError::Invalid("HTTP body exceeds byte range".into()))?;
+            if !data.is_empty()
+                && let Some(started) = started.take()
+            {
+                rigili_monitor::monitor!(
+                    "player",
+                    "HTTP {:?} offset={offset} first bytes in {:?}",
+                    control.kind,
+                    started.elapsed()
+                );
+            }
+            chunk = data;
+            pending = &chunk;
+        }
+        let mut state = lock(&control.state);
+        if state.generation != generation || state.closed {
+            break;
+        }
+        // A single HTTP chunk can overflow the prefetch window and evict unread blocks.
+        let (part, rest) = pending.split_at(pending.len().min(state.prefetch_space()));
+        let read_pos = state.read_pos;
+        state.cache.insert(offset, part, read_pos);
+        pending = rest;
+        offset += part.len() as u64;
+        state.fetch_offset = state.cache.first_missing_from(offset, state.total_len);
         control.readable.notify_all();
+        // A complete 206 only ends this response, not necessarily the file.
+        if end == Some(offset) || state.fetch_offset != offset {
+            break;
+        }
     }
+    Ok(())
 }
 
-fn parse_total_length(headers: &HeaderMap) -> Option<u64> {
+struct ContentRange {
+    start: u64,
+    end: u64,
+    total: Option<u64>,
+}
+
+fn parse_content_range(headers: &HeaderMap) -> Option<ContentRange> {
     let value = headers.get(CONTENT_RANGE)?.to_str().ok()?;
-    let total = value.rsplit('/').next()?;
-    if total == "*" {
-        return None;
-    }
-    total.parse().ok()
+    let (unit, range) = value.split_once(' ')?;
+    let (bounds, total) = range.split_once('/')?;
+    let (start, last) = bounds.split_once('-')?;
+    let start = start.parse().ok()?;
+    let end = last.parse::<u64>().ok()?.checked_add(1)?;
+    let total = if total == "*" {
+        None
+    } else {
+        Some(total.parse().ok()?)
+    };
+    (unit.eq_ignore_ascii_case("bytes") && start < end && total.is_none_or(|size| end <= size))
+        .then_some(ContentRange { start, end, total })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::{TcpListener, TcpStream},
+        sync::{Arc, mpsc},
+        time::{Duration, Instant},
+    };
+
     use reqwest::header::{CONTENT_RANGE, HeaderMap, HeaderValue};
 
-    use super::{BlockCache, CHUNK_SIZE, is_hls_url, parse_total_length};
+    use super::{BlockCache, CHUNK_SIZE, HttpStream, is_hls_url, parse_content_range};
+    use crate::engine::{AudioSink, EngineState, RenderBackend, WorkerSlots, lock};
+    use crate::{AudioState, PlaybackPhase, Player, PlayerStatus};
+
+    fn serve_responses(
+        responses: Vec<impl AsRef<[u8]> + Send + 'static>,
+    ) -> (String, std::sync::mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let (tx, requests) = mpsc::channel();
+        std::thread::spawn(move || {
+            for response in responses {
+                let (mut conn, _) = listener.accept().expect("accept");
+                let range = BufReader::new(&conn)
+                    .lines()
+                    .map_while(Result::ok)
+                    .take_while(|line| !line.is_empty())
+                    .find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("range")
+                            .then(|| value.trim().to_owned())
+                    })
+                    .unwrap_or_default();
+                let _ = tx.send(range);
+                conn.write_all(response.as_ref()).expect("write response");
+            }
+        });
+        (format!("http://{addr}/video.m4s"), requests)
+    }
+
+    fn partial(start: usize, total: usize, body: &str) -> String {
+        let end = start + body.len() - 1;
+        format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn read_stream(stream: &mut HttpStream) -> Result<Vec<u8>, String> {
+        let mut data = Vec::new();
+        let mut buf = [0; 4096];
+        loop {
+            let n = stream.read(&mut buf)?;
+            if n == 0 {
+                return Ok(data);
+            }
+            data.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    fn test_video() -> Vec<u8> {
+        let frame = format!("FRAME\n{}", "x".repeat(64 * 48 * 3 / 2));
+        format!(
+            "YUV4MPEG2 W64 H48 F24:1 Ip A1:1 C420jpeg\n{}",
+            frame.repeat(72)
+        )
+        .into_bytes()
+    }
+
+    fn test_audio() -> Vec<u8> {
+        let rate = 48_000u32;
+        let data_len = rate * 4;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + data_len).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(2u16.to_le_bytes());
+        wav.extend(rate.to_le_bytes());
+        wav.extend((rate * 4).to_le_bytes());
+        wav.extend(4u16.to_le_bytes());
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(data_len.to_le_bytes());
+        wav.extend([0, 32, 0, 32].repeat(rate as usize));
+        wav
+    }
+
+    fn wait_for_phase(
+        player: &Player,
+        phase: PlaybackPhase,
+        timeout: Duration,
+    ) -> Arc<PlayerStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let status = player.status();
+            if status.phase == phase {
+                return status;
+            }
+            assert!(
+                status.error.is_none() && Instant::now() < deadline,
+                "expected {phase:?}, got {status:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn stalled_server(path: &str, count: usize) -> (String, mpsc::Receiver<TcpStream>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let (tx, requests) = mpsc::channel();
+        std::thread::spawn(move || {
+            for conn in listener.incoming().take(count) {
+                let conn = conn.expect("accept");
+                conn.set_read_timeout(Some(Duration::from_secs(3)))
+                    .expect("read timeout");
+                for line in BufReader::new(&conn).lines() {
+                    if line.expect("read headers").is_empty() {
+                        break;
+                    }
+                }
+                if tx.send(conn).is_err() {
+                    break;
+                }
+            }
+        });
+        (format!("http://{addr}/{path}"), requests)
+    }
+
+    fn stalled_requests(player: &Player, path: &str, count: usize) -> mpsc::Receiver<TcpStream> {
+        let (url, requests) = stalled_server(path, count);
+        player.load(&url, None, None);
+        requests
+    }
+
+    #[test]
+    fn parallel_audio_fetch_is_cancelled_when_video_open_fails() {
+        let (video, video_requests) = stalled_server("video.m4s", 1);
+        let (audio, audio_requests) = stalled_server("audio.m4s", 1);
+        let player = Player::new();
+        player.load(&video, Some(&audio), None);
+        let mut video = video_requests
+            .recv_timeout(Duration::from_secs(3))
+            .expect("video request");
+        let mut audio = audio_requests
+            .recv_timeout(Duration::from_secs(3))
+            .expect("audio request must not wait for the video response");
+        video
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .expect("reject video");
+        let failed = wait_for_phase(&player, PlaybackPhase::Idle, Duration::from_secs(3));
+        assert!(failed.error.is_some());
+        assert_eq!(failed.audio_state, AudioState::Absent);
+        assert_eq!(audio.read(&mut [0]).expect("audio connection closed"), 0);
+    }
+
+    #[test]
+    fn decoded_audio_gates_video_and_paused_seeks() {
+        let video = test_video();
+        let audio = test_audio();
+        let (url, _) = serve_responses(vec![response_until(&video, 0, video.len())]);
+        let (track, _) = serve_responses(vec![response_until(&audio, 0, audio.len())]);
+        let slots = WorkerSlots::default();
+        let mut state = EngineState::new(RenderBackend::GpuPreferred);
+        state.audio_sink = Some(AudioSink::empty());
+        state.begin_load(0, url, Some(track), 0., false, &slots);
+        state.open_streams(&slots);
+
+        for position in [0., 0.5] {
+            if position > 0. {
+                state.seek(position, &slots);
+                state.toggle_pause(&slots.status);
+            }
+            let waiting = slots.status.read();
+            assert!(waiting.audio_codec.is_some(), "{waiting:?}");
+            assert_eq!(waiting.audio_state, AudioState::Loading);
+            assert_eq!(waiting.phase, PlaybackPhase::Buffering);
+            assert_eq!(waiting.time_pos, position);
+            assert!(state.pending_video.is_some());
+            state.pump_video(&slots.frame, &slots.native, &slots.status);
+            assert!(lock(&slots.frame).is_none());
+
+            state.pump_audio(&slots.status);
+            let mut out = [1.0; 960];
+            let sink = state.audio_sink.as_ref().expect("sink");
+            assert!(!sink.can_accept());
+            sink.fill_output(&mut out, 0.);
+            assert_eq!(out, [0.; 960]);
+            state.finish_preroll(&slots);
+            let ready = slots.status.read();
+            assert_eq!(ready.audio_state, AudioState::Ready);
+            assert_eq!(ready.phase, PlaybackPhase::Playing);
+            assert_eq!(ready.time_pos, position);
+            if position > 0. {
+                assert!(ready.paused);
+                state
+                    .audio_sink
+                    .as_ref()
+                    .expect("sink")
+                    .fill_output(&mut out, 0.);
+                assert_eq!(out, [0.; 960]);
+                assert_eq!(state.master_clock(), position);
+                state.toggle_pause(&slots.status);
+            } else {
+                state.pump_video(&slots.frame, &slots.native, &slots.status);
+            }
+            assert!(lock(&slots.frame).take().is_some());
+            state
+                .audio_sink
+                .as_ref()
+                .expect("sink")
+                .fill_output(&mut out, 0.);
+            assert_eq!(out, [0.25; 960]);
+            assert!(state.master_clock() > position);
+        }
+    }
+
+    #[test]
+    fn replacing_stalled_audio_preserves_pause_and_start_position() {
+        let video = test_video();
+        let response = response_until(&video, 0, video.len());
+        let (url, _) = serve_responses(vec![response.clone(), response]);
+        let (audio, requests) = stalled_server("audio.m4s", 1);
+        let (backup, retries) = stalled_server("backup.m4s", 1);
+        let player = Player::new();
+        player.load(&url, Some(&audio), Some(0.5));
+        let _blocked = requests
+            .recv_timeout(Duration::from_secs(3))
+            .expect("audio request");
+        wait_for_phase(&player, PlaybackPhase::Buffering, Duration::from_secs(3));
+        player.toggle_pause();
+        player.replace_audio(&backup);
+        let _retry = retries
+            .recv_timeout(Duration::from_secs(3))
+            .expect("backup request");
+        let waiting = wait_for_phase(&player, PlaybackPhase::Buffering, Duration::from_secs(3));
+        assert_eq!(waiting.phase, PlaybackPhase::Buffering);
+        assert_eq!(waiting.audio_state, AudioState::Loading);
+        assert!(waiting.paused);
+        assert_eq!(waiting.time_pos, 0.5);
+        assert!(player.take_frame().is_none());
+    }
+
+    #[test]
+    fn missing_external_audio_never_starts_silent_playback() {
+        let video = test_video();
+        let response = response_until(&video, 0, video.len());
+        let (url, _) = serve_responses(vec![response.clone()]);
+        let (audio, requests) = stalled_server("audio.m4s", 1);
+        let player = Player::new();
+        player.load(&url, Some(&audio), None);
+        let mut connection = requests
+            .recv_timeout(Duration::from_secs(3))
+            .expect("audio request");
+        let waiting = wait_for_phase(&player, PlaybackPhase::Buffering, Duration::from_secs(3));
+        assert!(waiting.video_size.is_some());
+        assert_eq!(waiting.phase, PlaybackPhase::Buffering);
+        assert_eq!(waiting.audio_state, AudioState::Loading);
+        assert_eq!(waiting.time_pos, 0.0);
+        assert!(player.take_frame().is_none());
+
+        connection
+            .write_all(&response)
+            .expect("stream without audio");
+        let failed = wait_for_phase(&player, PlaybackPhase::Idle, Duration::from_secs(3));
+        assert_eq!(failed.audio_state, AudioState::Failed);
+        assert!(failed.error.is_some());
+        assert_eq!(failed.time_pos, waiting.time_pos);
+        assert!(player.take_frame().is_none());
+
+        let (silent, _) = serve_responses(vec![response]);
+        player.load(&silent, None, None);
+        let playing = wait_for_phase(&player, PlaybackPhase::Playing, Duration::from_secs(3));
+        assert_eq!(playing.audio_state, AudioState::Absent);
+        assert!(player.take_frame().is_some());
+    }
+
+    #[test]
+    fn switching_streams_interrupts_http_and_ffmpeg_open() {
+        let video = test_video();
+        for path in ["video.m4s", "playlist.m3u8"] {
+            let player = Player::new_software();
+            let requests = stalled_requests(&player, path, 1);
+            let _blocked = requests
+                .recv_timeout(Duration::from_secs(3))
+                .expect("initial request");
+            let first = player.status();
+            assert_eq!(first.phase, PlaybackPhase::Loading);
+            let (fresh, _) = serve_responses(vec![response_until(&video, 0, video.len())]);
+            player.switch_video(&fresh, None, 0.5, true);
+            let switched = wait_for_phase(&player, PlaybackPhase::Playing, Duration::from_secs(2));
+            assert_ne!(switched.stream_id, first.stream_id);
+            assert!(switched.paused && switched.error.is_none());
+            assert_eq!(switched.time_pos, 0.5);
+            assert!(player.take_frame().is_some());
+        }
+    }
+
+    #[test]
+    fn stop_and_shutdown_do_not_wait_for_http_timeout() {
+        let player = Player::new_software();
+        let _blocked = stalled_requests(&player, "video.m4s", 1)
+            .recv_timeout(Duration::from_secs(3))
+            .expect("initial request");
+        player.stop();
+        let stopped = wait_for_phase(&player, PlaybackPhase::Idle, Duration::from_secs(2));
+        assert!(stopped.error.is_none());
+        let _playlist = stalled_requests(&player, "playlist.m3u8", 1)
+            .recv_timeout(Duration::from_secs(3))
+            .expect("playlist request");
+        let (done, joined) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(player);
+            let _ = done.send(());
+        });
+        joined
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stalled shutdown");
+    }
+
+    #[test]
+    fn stalled_input_buffers_then_resumes_or_seeks() {
+        let video = test_video();
+        let cut = video.len() / 2;
+        for seek in [false, true] {
+            let player = Player::new_software();
+            player.set_speed(2.0);
+            let requests = stalled_requests(&player, "video.m4s", if seek { 2 } else { 1 });
+            let mut stream = requests
+                .recv_timeout(Duration::from_secs(3))
+                .expect("initial request");
+            stream
+                .write_all(&response_until(&video, 0, cut))
+                .expect("first half");
+            let stalled = wait_for_phase(&player, PlaybackPhase::Buffering, Duration::from_secs(5));
+            assert!(
+                stalled.time_pos > 0. && stalled.time_pos < stalled.duration,
+                "{stalled:?}"
+            );
+            assert!(player.take_frame().is_some());
+            if seek {
+                player.toggle_pause();
+                player.seek(0.5);
+                let mut reopened = requests
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("reopen after interrupted read");
+                reopened
+                    .write_all(&response_until(&video, 0, video.len()))
+                    .expect("full response");
+            } else {
+                stream.write_all(&video[cut..]).expect("second half");
+            }
+            let resumed = wait_for_phase(&player, PlaybackPhase::Playing, Duration::from_secs(2));
+            assert_eq!(resumed.stream_id, stalled.stream_id);
+            assert_eq!(resumed.paused, seek);
+            assert!(resumed.error.is_none());
+            if seek {
+                assert_eq!(resumed.time_pos, 0.5);
+                assert!(player.take_frame().is_some());
+            } else {
+                let end = wait_for_phase(&player, PlaybackPhase::Ended, Duration::from_secs(3));
+                assert!(end.time_pos > stalled.time_pos && end.error.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_playback_resumes_without_a_false_end() {
+        check_interrupted_playback(&test_video());
+    }
+
+    #[test]
+    #[ignore = "requires a short fast-start MP4 in RIGILI_TEST_VIDEO"]
+    fn interrupted_mp4_resumes_without_a_false_end() {
+        let path = std::env::var("RIGILI_TEST_VIDEO").expect("RIGILI_TEST_VIDEO");
+        check_interrupted_playback(&std::fs::read(path).expect("read test MP4"));
+    }
+
+    fn response_until(data: &[u8], start: usize, cut: usize) -> Vec<u8> {
+        let total = data.len();
+        let header = if start == 0 {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+            )
+        } else {
+            format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                total - 1,
+                total - start
+            )
+        };
+        let mut response = header.into_bytes();
+        response.extend_from_slice(&data[start..cut]);
+        response
+    }
+
+    fn check_interrupted_playback(video: &[u8]) {
+        let cut = video.len() / 2;
+        let prefix = response_until(video, 0, cut);
+        let (expired, attempts) = serve_responses(vec![
+            prefix.clone(),
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        ]);
+        let player = Player::new_software();
+        let wait = |phase| wait_for_phase(&player, phase, Duration::from_secs(8));
+        player.set_speed(2.0);
+        player.set_volume(35.0);
+        player.set_muted(true);
+        player.load(&expired, None, None);
+        let failed = wait(PlaybackPhase::Idle);
+        assert!(failed.error.is_some());
+        assert!(
+            failed.time_pos > 0. && failed.time_pos < failed.duration,
+            "{failed:?}"
+        );
+        assert!(player.take_frame().is_some());
+        let range = format!("bytes={cut}-");
+        assert_eq!(attempts.try_iter().collect::<Vec<_>>(), ["", &range]);
+
+        let suffix = response_until(video, cut, video.len());
+        let (fresh, attempts) = serve_responses(vec![prefix, suffix]);
+        player.switch_video(&fresh, None, failed.time_pos, true);
+        let resumed = wait(PlaybackPhase::Playing);
+        assert_ne!(resumed.stream_id, failed.stream_id);
+        assert_eq!(resumed.time_pos, failed.time_pos);
+        assert!(resumed.paused && resumed.muted && resumed.error.is_none());
+        assert_eq!((resumed.speed, resumed.volume), (2.0, 35.0));
+        assert!(player.take_frame().is_some());
+        player.toggle_pause();
+        let end = wait(PlaybackPhase::Ended);
+        assert!(end.error.is_none() && end.time_pos > failed.time_pos);
+        assert_eq!(attempts.try_iter().collect::<Vec<_>>(), ["", &range]);
+    }
+
+    #[test]
+    fn full_prefetch_survives_repeated_disconnects_without_gaps() {
+        use std::time::Duration;
+
+        let data: Vec<_> = (0..5 * CHUNK_SIZE + 123).map(|i| (i % 251) as u8).collect();
+        let cuts = [
+            0,
+            CHUNK_SIZE,
+            2 * CHUNK_SIZE - 8,
+            3 * CHUNK_SIZE + 17,
+            data.len(),
+        ];
+        let responses = cuts
+            .windows(2)
+            .map(|w| response_until(&data, w[0], w[1]))
+            .collect();
+        let (url, requests) = serve_responses(responses);
+        let mut stream = HttpStream::open(url, 2 * CHUNK_SIZE).expect("open");
+        let mut buf = vec![0; CHUNK_SIZE - 1];
+        let mut pos = 0;
+        while pos < data.len() {
+            let ahead = CHUNK_SIZE.min(data.len() - pos);
+            let control = &stream.control;
+            let (state, _) = control
+                .readable
+                .wait_timeout_while(
+                    super::lock(&control.state),
+                    Duration::from_secs(5),
+                    |state| state.fetcher_active && state.fetch_offset < (pos + ahead) as u64,
+                )
+                .expect("wait for prefetch");
+            assert_eq!(
+                state
+                    .cache
+                    .contiguous_cached_ahead(pos as u64, state.total_len),
+                ahead,
+                "at {pos}"
+            );
+            drop(state);
+            let n = stream.read(&mut buf).expect("read");
+            assert!(n > 0 && buf[..n] == data[pos..pos + n], "at {pos}");
+            pos += n;
+        }
+        assert_eq!(stream.read(&mut buf), Ok(0));
+        assert!(stream.buffer_progress().eof);
+        let mut ranges = requests.try_iter();
+        assert_eq!(ranges.next().as_deref(), Some(""));
+        for offset in &cuts[1..cuts.len() - 1] {
+            assert_eq!(ranges.next(), Some(format!("bytes={offset}-")));
+        }
+        assert_eq!(ranges.next(), None);
+    }
+
+    #[test]
+    fn http_stream_continues_after_a_complete_partial_response() {
+        let (url, requests) = serve_responses(vec![
+            partial(0, 10, "abc"),
+            partial(3, 10, "defg"),
+            partial(7, 10, "hij"),
+        ]);
+        let mut stream = HttpStream::open(url, CHUNK_SIZE * 2).expect("open");
+        assert_eq!(read_stream(&mut stream).expect("read"), b"abcdefghij");
+        assert!(stream.buffer_progress().eof);
+        let ranges: Vec<_> = requests.try_iter().collect();
+        assert_eq!(ranges.len(), 3);
+        assert!(ranges[1].starts_with("bytes=3-"));
+        assert!(ranges[2].starts_with("bytes=7-"));
+    }
+
+    #[test]
+    fn http_stream_resumes_truncated_body_through_transient_server_error() {
+        let (url, requests) = serve_responses(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabc".into(),
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .into(),
+            partial(3, 10, "defghij"),
+        ]);
+        let mut stream = HttpStream::open(url, CHUNK_SIZE * 2).expect("open");
+        assert_eq!(read_stream(&mut stream).expect("read"), b"abcdefghij");
+        let ranges: Vec<_> = requests.try_iter().collect();
+        assert_eq!(ranges.len(), 3);
+        assert!(ranges[1].starts_with("bytes=3-"));
+        assert_eq!(ranges[1], ranges[2]);
+    }
+
+    #[test]
+    fn http_stream_rejects_misaligned_resume_before_caching_bytes() {
+        let (url, _) = serve_responses(vec![partial(0, 6, "abc"), partial(2, 6, "cdef")]);
+        let mut stream = HttpStream::open(url, CHUNK_SIZE * 2).expect("open");
+        assert!(read_stream(&mut stream).is_err());
+        assert_eq!(stream.pos(), 3);
+        assert!(!stream.buffer_progress().eof);
+    }
+
+    #[test]
+    fn http_stream_does_not_guess_the_total_from_a_partial_content_length() {
+        let (url, requests) = serve_responses(vec![
+            partial(0, 6, "abc").replace("/6", "/*"),
+            partial(3, 6, "def").replace("/6", "/*"),
+            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */6\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        ]);
+        let mut stream = HttpStream::open(url, CHUNK_SIZE * 2).expect("open");
+        assert_eq!(read_stream(&mut stream).expect("read"), b"abcdef");
+        assert_eq!(stream.total_len(), Some(6));
+        assert_eq!(
+            requests.try_iter().collect::<Vec<_>>(),
+            ["", "bytes=3-", "bytes=6-"]
+        );
+    }
+
+    #[test]
+    fn http_stream_rejects_inconsistent_responses_before_appending() {
+        for invalid in [
+            partial(3, 7, "def"),
+            partial(3, 6, "def").replace("3-5", "3-4"),
+            partial(3, 6, "def").replace("3-5", "5-3"),
+            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef".into(),
+            partial(0, 6, "abcdef").replace("206 Partial Content", "200 OK"),
+            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        ] {
+            let (url, _) = serve_responses(vec![partial(0, 6, "abc"), invalid]);
+            let mut stream = HttpStream::open(url, CHUNK_SIZE * 2).expect("open");
+            assert!(read_stream(&mut stream).is_err());
+            assert_eq!(stream.pos(), 3);
+            assert_eq!(stream.total_len(), Some(6));
+            assert!(!stream.buffer_progress().eof);
+        }
+    }
+
+    #[test]
+    fn http_stream_limits_retries_even_if_each_broken_response_sends_a_byte() {
+        let (url, requests) = serve_responses(vec![
+            partial(0, 6, "abcdef").replace("abcdef", "a"),
+            partial(1, 6, "bcdef").replace("bcdef", "b"),
+            partial(2, 6, "cdef").replace("cdef", "c"),
+        ]);
+        let mut stream = HttpStream::open(url, CHUNK_SIZE * 2).expect("open");
+        assert!(read_stream(&mut stream).is_err());
+        assert_eq!(stream.pos(), 3);
+        assert_eq!(requests.try_iter().count(), 3);
+        assert!(!stream.buffer_progress().eof);
+    }
+
+    #[test]
+    fn http_stream_accepts_empty_and_complete_files() {
+        for body in ["", "abcdef"] {
+            let (url, _) = serve_responses(vec![format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )]);
+            let mut stream = HttpStream::open(url, CHUNK_SIZE * 2).expect("open");
+            assert_eq!(read_stream(&mut stream).expect("read"), body.as_bytes());
+            assert!(stream.buffer_progress().eof);
+        }
+    }
+
+    #[test]
+    fn http_stream_accepts_full_content_range_on_initial_200() {
+        let (url, _) = serve_responses(vec![
+            "HTTP/1.1 200 OK\r\nContent-Range: bytes 0-5/6\r\nContent-Length: 6\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\nabcdef",
+        ]);
+        let mut stream = HttpStream::open(url, CHUNK_SIZE * 2).expect("open");
+        assert_eq!(stream.total_len(), Some(6));
+        assert_eq!(read_stream(&mut stream).expect("read"), b"abcdef");
+        assert!(stream.buffer_progress().eof);
+    }
+
+    #[test]
+    fn http_stream_rejects_inconsistent_content_range_on_initial_200() {
+        for range in [
+            "bytes 1-6/7",
+            "bytes 0-5/7",
+            "bytes 0-4/5",
+            "bytes 0-5/*",
+            "invalid",
+        ] {
+            let (url, _) = serve_responses(vec![format!(
+                "HTTP/1.1 200 OK\r\nContent-Range: {range}\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef"
+            )]);
+            assert!(HttpStream::open(url, CHUNK_SIZE * 2).is_err(), "{range}");
+        }
+    }
 
     #[test]
     fn parses_content_range_total_length() {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_RANGE, HeaderValue::from_static("bytes 0-1023/4096"));
-        assert_eq!(parse_total_length(&headers), Some(4096));
+        assert_eq!(
+            parse_content_range(&headers).expect("range").total,
+            Some(4096)
+        );
 
         headers.insert(CONTENT_RANGE, HeaderValue::from_static("bytes 0-1023/*"));
-        assert_eq!(parse_total_length(&headers), None);
+        assert_eq!(parse_content_range(&headers).expect("range").total, None);
     }
 
     #[test]
     fn detects_hls_playlists_with_or_without_query() {
-        assert!(is_hls_url("https://live.bilivideo.com/stream.m3u8?token=abc"));
+        assert!(is_hls_url(
+            "https://live.bilivideo.com/stream.m3u8?token=abc"
+        ));
         assert!(is_hls_url("https://live.bilivideo.com/stream.M3U8"));
-        assert!(!is_hls_url("https://upos.bilivideo.com/video.m4s?token=abc"));
+        assert!(!is_hls_url(
+            "https://upos.bilivideo.com/video.m4s?token=abc"
+        ));
     }
 
     #[test]

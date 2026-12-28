@@ -8,15 +8,15 @@ use std::{
 use reqwest::{
     Client as HttpClient, RequestBuilder, Response, StatusCode, Url,
     cookie::{CookieStore, Jar},
-    header::{ACCEPT, ACCEPT_LANGUAGE, HeaderMap, HeaderValue, ORIGIN, RANGE, REFERER},
+    header::{ACCEPT, ACCEPT_LANGUAGE, HeaderMap, HeaderValue, ORIGIN, REFERER},
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use tokio::sync::{Mutex, OnceCell, Semaphore};
 
 use super::error::ApiError;
 use super::session::{Session, SessionError};
-use crate::store;
 use super::wbi::WbiSigner;
+use crate::store;
 
 pub(crate) const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const API_REFERER: &str = "https://www.bilibili.com/";
@@ -28,18 +28,6 @@ const RETRY_DELAY: Duration = Duration::from_millis(250);
 const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_CONCURRENT_REQUESTS: usize = 8;
 const COOKIE_URL: &str = "https://api.bilibili.com/";
-
-#[derive(Clone, Copy, Debug)]
-pub struct StreamProbe {
-    pub bytes: usize,
-    pub elapsed: Duration,
-}
-
-impl StreamProbe {
-    pub fn bytes_per_second(&self) -> f64 {
-        self.bytes as f64 / self.elapsed.as_secs_f64().max(f64::EPSILON)
-    }
-}
 
 #[derive(Clone)]
 pub struct Client {
@@ -129,7 +117,7 @@ impl Client {
     }
 
     pub fn account_uid(&self) -> Result<u64, ApiError> {
-        self.cookie_values()
+        lock_cookies(&self.cookies)
             .get("DedeUserID")
             .and_then(|value| value.parse().ok())
             .ok_or_else(login_required)
@@ -163,7 +151,16 @@ impl Client {
     }
 
     pub fn clear_session(&self) -> Result<(), SessionError> {
-        lock_cookies(&self.cookies).clear();
+        let mut stored = lock_cookies(&self.cookies);
+        let url = Url::parse(COOKIE_URL).expect("cookie url is a constant");
+        for name in stored.keys() {
+            // Device cookies outlive the session; ensure_buvid only initializes once.
+            if !matches!(name.as_str(), "buvid3" | "buvid4") {
+                let expired = format!("{name}=; Max-Age=0; Domain=.bilibili.com; Path=/; Secure");
+                self.jar.add_cookie_str(&expired, &url);
+            }
+        }
+        stored.clear();
         match self.session_dir.as_deref() {
             Some(dir) => Session::clear(dir),
             None => Ok(()),
@@ -306,39 +303,6 @@ impl Client {
             started.elapsed()
         );
         Ok(body.to_vec())
-    }
-
-    pub async fn probe_stream(&self, url: &str, max_bytes: usize) -> Option<StreamProbe> {
-        const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
-        if max_bytes == 0 {
-            return None;
-        }
-
-        let started = Instant::now();
-        let mut response = self
-            .http
-            .get(url)
-            .header(RANGE, format!("bytes=0-{}", max_bytes - 1))
-            .timeout(PROBE_TIMEOUT)
-            .send()
-            .await
-            .ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
-
-        let mut received = 0;
-        while received < max_bytes {
-            match response.chunk().await {
-                Ok(Some(chunk)) => received += chunk.len(),
-                Ok(None) => break,
-                Err(_) => return None,
-            }
-        }
-        (received > 0).then_some(StreamProbe {
-            bytes: received,
-            elapsed: started.elapsed(),
-        })
     }
 
     async fn body(&self, url: &str, response: Response) -> Result<String, ApiError> {
@@ -680,11 +644,35 @@ mod tests {
         let restored = Client::with_data_dir(Some(dir.clone())).expect("client");
         assert_eq!(restored.cookie_values(), session_cookies());
 
+        let shared = restored.clone();
         restored.clear_session().expect("clear session");
         assert!(restored.cookie_values().is_empty());
+        assert!(shared.jar_cookies().is_empty());
         assert!(Session::load(&dir).expect("load").is_none());
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn logout_expires_all_stored_session_fields_but_not_the_device() {
+        let client = Client::with_data_dir(None).expect("client");
+        client.set_cookies(
+            [
+                "SESSDATA",
+                "bili_jct",
+                "DedeUserID",
+                "extra",
+                "buvid3",
+                "buvid4",
+            ]
+            .map(|name| (name.to_owned(), "fixture".to_owned())),
+        );
+        client.clear_session().expect("clear session");
+        assert!(!client.has_session());
+        assert_eq!(
+            client.jar_cookies().into_keys().collect::<Vec<_>>(),
+            ["buvid3", "buvid4"]
+        );
     }
 
     #[test]
@@ -711,6 +699,7 @@ mod tests {
             .expect_err("login required");
         assert!(error.is_login_required());
         assert!(client.cookie_values().is_empty());
+        assert!(client.jar_cookies().is_empty());
         assert!(Session::load(&dir).expect("load").is_none());
 
         fs::remove_dir_all(&dir).ok();

@@ -246,7 +246,7 @@ pub struct SubtitleTrack {
 }
 
 impl SubtitleInfo {
-    /// Subtitle tracks mpv can load, in the order the API returned them.
+    /// Subtitle tracks with a URL, in the order returned by the API.
     pub fn tracks(&self) -> impl Iterator<Item = &SubtitleTrack> {
         self.subtitles
             .iter()
@@ -1094,12 +1094,25 @@ mod tests {
         assert_eq!(season.episodes()[1].display_title(), "E01");
         assert_eq!(season.episodes()[1].duration(), 240);
 
-        assert_eq!(season.current_episode_index("BV1ep1", 100, Some(1001)), Some(0));
-        assert_eq!(season.current_episode_index("BV1ep2", 101, Some(1002)), Some(1));
-        assert_eq!(season.current_episode_index("BV1ep2", 101, Some(1003)), Some(2));
+        assert_eq!(
+            season.current_episode_index("BV1ep1", 100, Some(1001)),
+            Some(0)
+        );
+        assert_eq!(
+            season.current_episode_index("BV1ep2", 101, Some(1002)),
+            Some(1)
+        );
+        assert_eq!(
+            season.current_episode_index("BV1ep2", 101, Some(1003)),
+            Some(2)
+        );
         assert_eq!(season.current_episode_index("BV1ep2", 101, None), Some(1));
 
-        assert!(season.adjacent_episode("BV1ep1", 100, Some(1001), -1).is_none());
+        assert!(
+            season
+                .adjacent_episode("BV1ep1", 100, Some(1001), -1)
+                .is_none()
+        );
         assert_eq!(
             season
                 .adjacent_episode("BV1ep1", 100, Some(1001), 1)
@@ -1112,6 +1125,10 @@ mod tests {
                 .map(|ep| (ep.bvid.as_str(), ep.cid)),
             Some(("BV1ep2", 1003))
         );
-        assert!(season.adjacent_episode("BV1ep2", 101, Some(1003), 1).is_none());
+        assert!(
+            season
+                .adjacent_episode("BV1ep2", 101, Some(1003), 1)
+                .is_none()
+        );
     }
 }

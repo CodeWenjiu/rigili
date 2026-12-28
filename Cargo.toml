@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-default-members = ["crates/app"]
+default-members = ["crates/cpui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -21,7 +21,6 @@ codegen-units = 1
 panic = "abort"
 
 [workspace.dependencies]
-gpui-kit = { version = "0.10.0", features = ["gpui-fast"] }
 anyhow = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
@@ -39,11 +38,5 @@ ash = "0.38"
 naga = { version = "30.0", features = ["wgsl-in", "spv-out"] }
 rigili_macro = { path = "crates/macro" }
 rigili_bilibili = { path = "crates/bilibili" }
-rigili_core = { path = "crates/core" }
 rigili_monitor = { path = "crates/monitor" }
-rigili_playback = { path = "crates/playback" }
 rigili_player = { path = "crates/player" }
-
-[patch.crates-io]
-gpui-fast-wgpu = { path = "patches/gpui-fast-wgpu" }
-wgpu-hal = { path = "patches/wgpu-hal" }

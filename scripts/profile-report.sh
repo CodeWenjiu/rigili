@@ -85,25 +85,6 @@ else
     printf 'no perf.data; run just profile to sample time\n' > "$report_dir/perf-summary.txt"
 fi
 
-if [ -f "$frame_log" ]; then
-    awk '/^fps: / { print $2 }' "$frame_log" > "$report_dir/fps-values.txt"
-    if [ -s "$report_dir/fps-values.txt" ]; then
-        sort -n "$report_dir/fps-values.txt" -o "$report_dir/fps-values.txt"
-        awk '
-            { values[NR] = $1; sum += $1 }
-            END {
-                if (NR == 0) exit
-                median = (NR % 2 == 1) ? values[(NR + 1) / 2] : (values[NR / 2] + values[NR / 2 + 1]) / 2
-                printf "samples: %d\nmin: %.1f\nmedian: %.1f\nmean: %.1f\nmax: %.1f\n", NR, values[1], median, sum / NR, values[NR]
-            }
-        ' "$report_dir/fps-values.txt" > "$report_dir/fps-summary.txt"
-    else
-        printf 'no fps samples; set RIGILI_FRAME_LOG=1 while running the app\n' > "$report_dir/fps-summary.txt"
-    fi
-else
-    printf 'no frame.log; run just profile to collect frame rate\n' > "$report_dir/fps-summary.txt"
-fi
-
 tab=$'\t'
 {
     printf 'count\tlocation\tfunction\n'

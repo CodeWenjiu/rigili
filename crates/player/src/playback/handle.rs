@@ -9,12 +9,12 @@ use std::{
 
 use crate::{
     VideoSize,
-    native::{HdrCapabilities, NATIVE_SLOTS, NativeFrame},
+    native::{HdrCapabilities, NATIVE_SLOTS, NativeBufferId, NativeFrame},
 };
 
 use super::{
-    status::{PlayerStatus, StatusSlot, VideoFrame},
-    sync::{RenderWake, lock, mutate_status},
+    status::{AudioState, PlaybackPhase, PlayerStatus, StatusSlot, VideoFrame},
+    sync::{IoInterrupt, RenderWake, lock},
 };
 
 #[derive(Clone)]
@@ -24,6 +24,7 @@ pub struct Player {
 
 struct PlayerInner {
     sender: Mutex<Sender<Command>>,
+    interrupt: Arc<IoInterrupt>,
     frame: Arc<Mutex<Option<VideoFrame>>>,
     status: Arc<StatusSlot>,
     viewport: Mutex<VideoSize>,
@@ -32,7 +33,9 @@ struct PlayerInner {
     native: Arc<NativeSlot>,
 }
 
+#[derive(Default)]
 pub(crate) struct WorkerSlots {
+    pub(crate) interrupt: Arc<IoInterrupt>,
     pub(crate) frame: Arc<Mutex<Option<VideoFrame>>>,
     pub(crate) status: Arc<StatusSlot>,
     pub(crate) native: Arc<NativeSlot>,
@@ -46,16 +49,16 @@ pub(crate) enum RenderBackend {
 
 pub(crate) enum Command {
     Load {
+        stream_id: u64,
         video: String,
         audio: Option<String>,
-        start: Option<f64>,
+        start: f64,
         paused: bool,
     },
     TogglePause,
     ReplaceAudio {
         audio: String,
     },
-    ClearAudio,
     Stop,
     Seek(f64),
     Restart,
@@ -68,6 +71,20 @@ pub(crate) enum Command {
     SetHdrCapabilities(HdrCapabilities),
     Redraw,
     Shutdown,
+}
+
+impl Command {
+    pub(crate) fn interrupts_io(&self) -> bool {
+        matches!(
+            self,
+            Self::Load { .. }
+                | Self::Stop
+                | Self::Shutdown
+                | Self::Seek(_)
+                | Self::Restart
+                | Self::ReplaceAudio { .. }
+        )
+    }
 }
 
 impl Player {
@@ -83,29 +100,28 @@ impl Player {
     fn spawn(backend: RenderBackend) -> Self {
         let (sender, receiver) = mpsc::channel();
         let frame = Arc::new(Mutex::new(None));
-        let status = Arc::new(StatusSlot::new(Arc::new(PlayerStatus::default())));
+        let status = Arc::new(StatusSlot::default());
+        let interrupt = Arc::new(IoInterrupt::default());
         let wake = Arc::new(RenderWake::default());
         let native = Arc::new(NativeSlot::default());
 
-        let worker_frame = Arc::clone(&frame);
-        let worker_status = Arc::clone(&status);
+        let slots = WorkerSlots {
+            interrupt: Arc::clone(&interrupt),
+            frame: Arc::clone(&frame),
+            status: Arc::clone(&status),
+            native: Arc::clone(&native),
+        };
         let worker_wake = Arc::clone(&wake);
-        let worker_native = Arc::clone(&native);
         let worker = thread::Builder::new()
             .name("rigili-player".into())
             .spawn(move || {
-                let slots = WorkerSlots {
-                    frame: worker_frame,
-                    status: worker_status,
-                    native: worker_native,
-                };
                 crate::engine::run_engine_worker(receiver, backend, worker_wake, slots);
             });
 
         let worker = match worker {
             Ok(worker) => Some(worker),
             Err(error) => {
-                mutate_status(&status, |status| {
+                status.update(None, |status| {
                     status.error = Some(format!("无法启动播放器线程：{error}"));
                 });
                 None
@@ -115,6 +131,7 @@ impl Player {
         Self {
             inner: Arc::new(PlayerInner {
                 sender: Mutex::new(sender),
+                interrupt,
                 frame,
                 status,
                 viewport: Mutex::new(VideoSize::default()),
@@ -126,20 +143,16 @@ impl Player {
     }
 
     pub fn load(&self, video: &str, audio: Option<&str>, start: Option<f64>) {
-        self.send(Command::Load {
-            video: video.to_owned(),
-            audio: audio.map(str::to_owned),
-            start: start.map(|start| start.max(0.0)),
-            paused: false,
-        });
+        self.switch_video(video, audio, start.unwrap_or_default(), false);
     }
 
     /// Reloads the video stream while keeping the current audio and position.
     pub fn switch_video(&self, video: &str, audio: Option<&str>, start: f64, paused: bool) {
         self.send(Command::Load {
+            stream_id: 0,
             video: video.to_owned(),
             audio: audio.map(str::to_owned),
-            start: Some(start.max(0.0)),
+            start: start.max(0.0),
             paused,
         });
     }
@@ -154,11 +167,7 @@ impl Player {
         });
     }
 
-    pub fn clear_audio(&self) {
-        self.send(Command::ClearAudio);
-    }
-
-    /// Unloads the current file so mpv releases its demuxer and decoder buffers.
+    /// Unloads the current stream and releases its decoder buffers.
     pub fn stop(&self) {
         self.send(Command::Stop);
     }
@@ -194,16 +203,6 @@ impl Player {
         self.send(Command::SetSpeed(speed.clamp(0.25, 4.0)));
     }
 
-    pub fn set_speed_smooth(&self, speed: f64) {
-        self.set_speed(speed);
-    }
-
-    pub fn set_hold_speed(&self, speed: f64) {
-        self.set_speed(speed);
-    }
-
-    pub fn set_hold_mode(&self, _enabled: bool) {}
-
     pub fn set_viewport(&self, size: VideoSize) {
         if size.width == 0 || size.height == 0 {
             return;
@@ -229,6 +228,17 @@ impl Player {
         self.inner.wake.signal();
     }
 
+    /// Wakes the consumer when native frames become available. Runs on the
+    /// worker thread outside the queue lock; the callback must not block.
+    pub fn set_native_frame_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.inner.native.set_wake(Some(wake));
+    }
+
+    /// Clears the registered native frame wake callback.
+    pub fn clear_native_frame_wake(&self) {
+        self.inner.native.set_wake(None);
+    }
+
     /// Advertises the compositor's native HDR passthrough capabilities to the renderer.
     pub fn set_hdr_capabilities(&self, caps: HdrCapabilities) {
         self.send(Command::SetHdrCapabilities(caps));
@@ -240,15 +250,16 @@ impl Player {
         self.send(Command::Redraw);
     }
 
-    /// Takes the newest frame rendered for direct GPU output.
+    /// Drains pending GPU frames in presentation order, newest last.
     pub fn take_native_frames(&self) -> Vec<NativeFrame> {
         self.inner.native.take()
     }
 
-    /// Tells the worker the compositor released a native frame.
-    pub fn native_frame_released(&self, slot: u8) {
-        self.inner.native.release(slot);
-        self.inner.wake.signal();
+    /// Releases a skipped frame or a buffer the compositor has finished reading.
+    pub fn native_frame_released(&self, buffer: NativeBufferId) {
+        if self.inner.native.release(buffer) {
+            self.inner.wake.signal();
+        }
     }
 
     pub fn native_output_failed(&self) -> bool {
@@ -256,12 +267,41 @@ impl Player {
     }
 
     pub fn status(&self) -> Arc<PlayerStatus> {
-        lock(&self.inner.status).clone()
+        self.inner.status.read()
     }
 
-    fn send(&self, command: Command) {
-        if let Err(error) = lock(&self.inner.sender).send(command) {
-            mutate_status(&self.inner.status, |status| {
+    fn send(&self, mut command: Command) {
+        let sender = lock(&self.inner.sender);
+        if command.interrupts_io() {
+            self.inner.interrupt.request();
+        }
+        if matches!(command, Command::Load { .. } | Command::Stop) {
+            self.inner.native.queue_stream_change();
+        }
+        if let Command::Load {
+            stream_id,
+            start,
+            paused,
+            ..
+        } = &mut command
+        {
+            *stream_id = self.inner.status.update(None, |status| {
+                status.stream_id = status.stream_id.wrapping_add(1);
+                status.phase = PlaybackPhase::Loading;
+                status.error = None;
+                status.time_pos = *start;
+                status.paused = *paused;
+                status.duration = 0.;
+                status.audio_state = AudioState::Absent;
+                status.audio_codec = None;
+                status.video_size = None;
+                status.buffered.clear();
+                status.stream_id
+            });
+        }
+        if let Err(error) = sender.send(command) {
+            self.inner.status.update(None, |status| {
+                status.phase = PlaybackPhase::Idle;
                 status.error.get_or_insert_with(|| {
                     format!("播放器线程已退出（{error}），请从终端启动查看详细错误")
                 });
@@ -280,6 +320,7 @@ impl Default for Player {
 impl Drop for PlayerInner {
     fn drop(&mut self) {
         self.native.fail();
+        self.interrupt.request();
         let _ = lock(&self.sender).send(Command::Shutdown);
         self.wake.signal();
         if let Some(worker) = lock(&self.worker).take() {
@@ -293,11 +334,20 @@ pub(crate) struct NativeSlot {
     condvar: Condvar,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BufferState {
+    Free,
+    Rendering,
+    Published(u64),
+}
+
 struct NativeState {
     requested: bool,
     failed: bool,
-    free: [bool; NATIVE_SLOTS],
+    pending_stream_changes: usize,
+    slots: [BufferState; NATIVE_SLOTS],
     frames: Vec<NativeFrame>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for NativeSlot {
@@ -306,23 +356,52 @@ impl Default for NativeSlot {
             state: Mutex::new(NativeState {
                 requested: false,
                 failed: false,
-                free: [true; NATIVE_SLOTS],
+                pending_stream_changes: 0,
+                slots: [BufferState::Free; NATIVE_SLOTS],
                 frames: Vec::new(),
+                wake: None,
             }),
             condvar: Condvar::new(),
         }
     }
 }
 
+impl NativeState {
+    fn discard_frames(&mut self) {
+        self.slots.fill(BufferState::Free);
+        self.frames.clear();
+    }
+
+    fn accepts_frames(&self) -> bool {
+        self.requested && !self.failed && self.pending_stream_changes == 0
+    }
+}
+
 impl NativeSlot {
-    pub(crate) fn request(&self, enabled: bool) {
+    fn request(&self, enabled: bool) {
         let mut state = lock(&self.state);
+        if state.requested == enabled && !state.failed {
+            return;
+        }
         state.requested = enabled;
         state.failed = false;
-        state.free = [true; NATIVE_SLOTS];
-        state.frames.clear();
+        state.discard_frames();
         drop(state);
         self.condvar.notify_all();
+    }
+
+    // Invalidate immediately, including a frame still rendering. Only the worker
+    // processing the last queued load/stop may start publishing again.
+    fn queue_stream_change(&self) {
+        let mut state = lock(&self.state);
+        state.pending_stream_changes += 1;
+        state.discard_frames();
+        drop(state);
+        self.condvar.notify_all();
+    }
+
+    pub(crate) fn start_stream_change(&self) {
+        lock(&self.state).pending_stream_changes -= 1;
     }
 
     pub(crate) fn enabled(&self) -> bool {
@@ -337,52 +416,76 @@ impl NativeSlot {
     /// Waits for a texture the compositor is no longer reading.
     pub(crate) fn acquire(&self) -> Option<usize> {
         let mut state = lock(&self.state);
-        let mut slot = free_slot(&state);
-        if slot.is_none() && state.requested && !state.failed {
+        if state.accepts_frames() && !state.slots.contains(&BufferState::Free) {
             let (guard, _) = self
                 .condvar
                 .wait_timeout(state, Duration::from_millis(20))
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state = guard;
-            slot = free_slot(&state);
         }
-        let slot = slot?;
-        state.free[slot] = false;
+        if !state.accepts_frames() {
+            return None;
+        }
+        let slot = state
+            .slots
+            .iter()
+            .position(|&slot| slot == BufferState::Free)?;
+        state.slots[slot] = BufferState::Rendering;
         Some(slot)
     }
 
-    pub(crate) fn publish(&self, frame: NativeFrame) {
-        lock(&self.state).frames.push(frame);
+    fn set_wake(&self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        lock(&self.state).wake = wake;
+    }
+
+    pub(crate) fn publish(&self, frame: NativeFrame) -> bool {
+        let wake = {
+            let mut state = lock(&self.state);
+            let Some(slot) = state.slots.get_mut(frame.slot as usize) else {
+                return false;
+            };
+            if *slot != BufferState::Rendering {
+                return false;
+            }
+            *slot = BufferState::Published(frame.dmabuf.generation);
+            state.frames.push(frame);
+            if state.frames.len() == 1 {
+                state.wake.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(wake) = wake {
+            wake();
+        }
+        true
     }
 
     pub(crate) fn take(&self) -> Vec<NativeFrame> {
         std::mem::take(&mut lock(&self.state).frames)
     }
 
-    pub(crate) fn release(&self, slot: u8) {
+    fn release(&self, buffer: NativeBufferId) -> bool {
         let mut state = lock(&self.state);
-        if let Some(free) = state.free.get_mut(slot as usize) {
-            *free = true;
+        let Some(slot) = state.slots.get_mut(buffer.slot as usize) else {
+            return false;
+        };
+        if *slot != BufferState::Published(buffer.generation) {
+            return false;
         }
+        *slot = BufferState::Free;
         drop(state);
-        self.condvar.notify_all();
+        self.condvar.notify_one();
+        true
     }
 
     pub(crate) fn fail(&self) {
         let mut state = lock(&self.state);
         state.failed = true;
-        state.free = [true; NATIVE_SLOTS];
-        state.frames.clear();
+        state.discard_frames();
         drop(state);
         self.condvar.notify_all();
     }
-}
-
-fn free_slot(state: &NativeState) -> Option<usize> {
-    if !state.requested || state.failed {
-        return None;
-    }
-    state.free.iter().position(|free| *free)
 }
 
 #[cfg(test)]
@@ -390,7 +493,88 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::PlaybackPhase;
+    use crate::{Dmabuf, PlaybackPhase};
+
+    fn native_frame(slot: u8, generation: u64) -> NativeFrame {
+        NativeFrame {
+            slot,
+            width: 640,
+            height: 360,
+            dmabuf: Dmabuf {
+                generation,
+                fourcc: u32::from_le_bytes(*b"AR24"),
+                modifier: 0,
+                planes: Vec::new(),
+            },
+            color: Default::default(),
+        }
+    }
+
+    #[test]
+    fn native_frames_wake_once_per_batch_and_reuse_released_slots() {
+        let native = Arc::new(NativeSlot::default());
+        let weak = Arc::downgrade(&native);
+        let (tx, rx) = mpsc::channel();
+        native.set_wake(Some(Arc::new(move || {
+            let native = weak.upgrade().expect("live queue");
+            let state = native
+                .state
+                .try_lock()
+                .expect("wake outside the queue lock");
+            let _ = tx.send(state.frames.len());
+        })));
+        assert_eq!(native.acquire(), None);
+        native.request(true);
+        for slot in 0..3 {
+            assert_eq!(native.acquire(), Some(slot));
+            assert!(native.publish(native_frame(slot as u8, slot as u64 + 1)));
+        }
+        assert_eq!(rx.try_recv(), Ok(1));
+        assert!(rx.try_recv().is_err());
+        let frames = native.take();
+        assert_eq!(frames.len(), 3);
+        assert!(native.release(frames[1].buffer_id()));
+        assert_eq!(native.acquire(), Some(1));
+        assert!(native.publish(native_frame(1, 2)));
+        assert_eq!(rx.try_recv(), Ok(1));
+        native.set_wake(None);
+        native.take();
+        assert!(native.release(frames[0].buffer_id()));
+        assert_eq!(native.acquire(), Some(0));
+        assert!(native.publish(native_frame(0, 1)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn stream_changes_reject_old_frames_and_late_compositor_releases() {
+        let native = NativeSlot::default();
+        native.request(true);
+        assert_eq!(native.acquire(), Some(0));
+        let previous = native_frame(0, 1);
+        let stale_release = previous.buffer_id();
+        assert!(native.publish(previous));
+        assert_eq!(native.acquire(), Some(1));
+        native.queue_stream_change();
+        native.queue_stream_change();
+        assert!(native.take().is_empty());
+        assert!(!native.publish(native_frame(1, 2)));
+        native.start_stream_change();
+        assert_eq!(native.acquire(), None);
+        native.start_stream_change();
+        assert_eq!(native.acquire(), Some(0));
+        assert!(!native.release(stale_release));
+        assert!(native.publish(native_frame(0, 3)));
+        assert!(!native.release(stale_release));
+        assert_eq!(native.acquire(), Some(1));
+        native.request(false);
+        assert!(!native.publish(native_frame(1, 4)));
+        assert!(native.take().is_empty());
+        native.request(true);
+        assert_eq!(native.acquire(), Some(0));
+        native.fail();
+        assert!(!native.publish(native_frame(0, 5)));
+        assert_eq!(native.acquire(), None);
+    }
 
     #[test]
     #[ignore = "requires RIGILI_TEST_VIDEO"]
@@ -404,12 +588,12 @@ mod tests {
         player.load(&path, audio.as_deref(), None);
 
         wait_until(&player, Duration::from_secs(5), |status| {
-            status.duration > 0.0
+            status.phase == PlaybackPhase::Playing
+                && status.duration > 0.0
+                && lock(&player.inner.frame).is_some()
         });
         if audio.is_some() {
-            wait_until(&player, Duration::from_secs(3), |status| {
-                status.audio_codec.is_some()
-            });
+            assert_eq!(player.status().audio_state, AudioState::Ready);
         }
 
         let frame = player.take_frame().expect("no video frame");
@@ -426,28 +610,15 @@ mod tests {
 
         player.seek(5.0);
         wait_until(&player, Duration::from_secs(3), |status| {
-            status.time_pos >= 4.5
+            status.phase == PlaybackPhase::Playing && status.time_pos >= 4.5
         });
 
-        player.set_speed(2.0);
-        wait_until(&player, Duration::from_secs(2), |status| {
-            (status.speed - 2.0).abs() < 0.01
-        });
-
-        player.set_hold_mode(true);
-        player.set_hold_speed(3.0);
-        wait_until(&player, Duration::from_secs(2), |status| {
-            (status.speed - 3.0).abs() < 0.01
-        });
-        player.set_speed(1.0);
-        wait_until(&player, Duration::from_secs(2), |status| {
-            (status.speed - 1.0).abs() < 0.01
-        });
-
-        player.set_speed_smooth(1.5);
-        wait_until(&player, Duration::from_secs(2), |status| {
-            (status.speed - 1.5).abs() < 0.01
-        });
+        for speed in [2.0, 3.0, 1.0, 1.5] {
+            player.set_speed(speed);
+            wait_until(&player, Duration::from_secs(2), |status| {
+                (status.speed - speed).abs() < 0.01
+            });
+        }
 
         player.set_volume(35.0);
         wait_until(&player, Duration::from_secs(2), |status| {
@@ -461,12 +632,10 @@ mod tests {
 
         player.switch_video(&path, audio.as_deref(), 3.0, false);
         wait_until(&player, Duration::from_secs(5), |status| {
-            status.duration > 0.0 && status.time_pos > 2.0
+            status.phase == PlaybackPhase::Playing && status.duration > 0.0 && status.time_pos > 2.0
         });
         if audio.is_some() {
-            wait_until(&player, Duration::from_secs(3), |status| {
-                status.audio_codec.is_some()
-            });
+            assert_eq!(player.status().audio_state, AudioState::Ready);
         }
 
         let status = player.status();
@@ -515,7 +684,9 @@ mod tests {
                 status.duration > 0. && player.take_frame().is_some()
             });
             player.stop();
-            wait_until(&player, Duration::from_secs(3), |status| status.duration == 0.);
+            wait_until(&player, Duration::from_secs(3), |status| {
+                status.duration == 0.
+            });
             thread::sleep(Duration::from_millis(400));
             assert!(player.take_frame().is_none());
         }

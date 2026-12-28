@@ -1,10 +1,11 @@
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
     os::fd::{FromRawFd, OwnedFd},
-    sync::Once,
+    sync::{Arc, Once},
 };
 
-use super::stream::{REFERER_URL, StreamSource, USER_AGENT, is_hls_url, is_http_url};
+use super::stream::{HttpStream, REFERER_URL, StreamSource, USER_AGENT};
+use crate::playback::IoInterrupt;
 
 pub(super) const PIX_VAAPI: i32 = 1;
 pub(super) const PIX_YUV420P: i32 = 2;
@@ -90,6 +91,7 @@ struct RawVaapiDmabuf {
     layer_pitch: [u32; 4],
 }
 
+type InterruptFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type AvioReadFn = unsafe extern "C" fn(*mut c_void, *mut u8, c_int) -> c_int;
 type AvioSeekFn = unsafe extern "C" fn(*mut c_void, i64, c_int) -> i64;
 
@@ -99,6 +101,8 @@ unsafe extern "C" {
         opaque: *mut c_void,
         read_fn: AvioReadFn,
         seek_fn: AvioSeekFn,
+        interrupt_fn: InterruptFn,
+        interrupt_opaque: *mut c_void,
         want_video: c_int,
         want_audio: c_int,
         want_hwdec: c_int,
@@ -112,6 +116,8 @@ unsafe extern "C" {
         url: *const c_char,
         user_agent: *const c_char,
         referer: *const c_char,
+        interrupt_fn: InterruptFn,
+        interrupt_opaque: *mut c_void,
         want_video: c_int,
         want_audio: c_int,
         want_hwdec: c_int,
@@ -176,6 +182,7 @@ pub(super) enum DemuxStep {
     VideoPacket,
     AudioPacket,
     Skipped,
+    Interrupted,
     Eof,
     Error,
 }
@@ -189,7 +196,8 @@ pub(super) enum ReceiveStatus {
 
 pub(super) struct AvSession {
     raw: *mut RigiliAv,
-    source: Option<Box<StreamSource>>,
+    interrupt: Arc<IoInterrupt>,
+    source: Option<Box<HttpStream>>,
     pub(super) info: StreamInfo,
 }
 
@@ -197,15 +205,14 @@ pub(super) struct AvSession {
 unsafe impl Send for AvSession {}
 
 impl AvSession {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn open(
-        url: &str,
+        input: StreamSource,
         want_video: bool,
         want_audio: bool,
         want_hwdec: bool,
         video_threads: i32,
         audio_out_rate: u32,
-        max_http_buffer: usize,
+        interrupt: &Arc<IoInterrupt>,
     ) -> Result<Self, String> {
         static LOG_ONCE: Once = Once::new();
         LOG_ONCE.call_once(|| {
@@ -213,63 +220,70 @@ impl AvSession {
             unsafe { rigili_av_init_logging() };
         });
 
+        if interrupt.pending() {
+            return Err("stream interrupted".into());
+        }
+        let interrupt_opaque = Arc::as_ptr(interrupt).cast_mut().cast::<c_void>();
         let mut raw_info = RawStreamInfo::default();
         let mut err_buf = [0 as c_char; 256];
 
-        if is_http_url(url) && !is_hls_url(url) {
-            let mut source = Box::new(StreamSource::open(url, max_http_buffer)?);
-            let opaque = (&mut *source as *mut StreamSource).cast::<c_void>();
-            // SAFETY: opaque stays valid until rigili_av_close in Drop.
-            let raw = unsafe {
-                rigili_av_open_custom(
-                    opaque,
-                    avio_read,
-                    avio_seek,
-                    c_int::from(want_video),
-                    c_int::from(want_audio),
-                    c_int::from(want_hwdec),
-                    video_threads,
-                    audio_out_rate as c_int,
-                    &mut raw_info,
-                    err_buf.as_mut_ptr(),
-                    err_buf.len(),
-                )
-            };
-            if raw.is_null() {
-                return Err(read_c_error(&err_buf));
+        let (raw, source) = match input {
+            StreamSource::Http(mut source) => {
+                source.wait_for_data()?;
+                let opaque = (&mut *source as *mut HttpStream).cast::<c_void>();
+                // SAFETY: opaque stays valid until rigili_av_close in Drop.
+                let raw = unsafe {
+                    rigili_av_open_custom(
+                        opaque,
+                        avio_read,
+                        avio_seek,
+                        io_interrupted,
+                        interrupt_opaque,
+                        c_int::from(want_video),
+                        c_int::from(want_audio),
+                        c_int::from(want_hwdec),
+                        video_threads,
+                        audio_out_rate as c_int,
+                        &mut raw_info,
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                };
+                (raw, Some(source))
             }
-            return Ok(Self {
-                raw,
-                source: Some(source),
-                info: convert_info(&raw_info),
-            });
-        }
-
-        let c_url = CString::new(url).map_err(|_| "invalid URL with interior NUL".to_owned())?;
-        let c_ua = CString::new(USER_AGENT).expect("static UA");
-        let c_ref = CString::new(REFERER_URL).expect("static referer");
-        // SAFETY: all CStrings live across rigili_av_open_url.
-        let raw = unsafe {
-            rigili_av_open_url(
-                c_url.as_ptr(),
-                c_ua.as_ptr(),
-                c_ref.as_ptr(),
-                c_int::from(want_video),
-                c_int::from(want_audio),
-                c_int::from(want_hwdec),
-                video_threads,
-                audio_out_rate as c_int,
-                &mut raw_info,
-                err_buf.as_mut_ptr(),
-                err_buf.len(),
-            )
+            StreamSource::Url(url) => {
+                let c_url =
+                    CString::new(url).map_err(|_| "invalid URL with interior NUL".to_owned())?;
+                let c_ua = CString::new(USER_AGENT).expect("static UA");
+                let c_ref = CString::new(REFERER_URL).expect("static referer");
+                // SAFETY: CStrings live across open; the Arc keeps the callback data alive through close.
+                let raw = unsafe {
+                    rigili_av_open_url(
+                        c_url.as_ptr(),
+                        c_ua.as_ptr(),
+                        c_ref.as_ptr(),
+                        io_interrupted,
+                        interrupt_opaque,
+                        c_int::from(want_video),
+                        c_int::from(want_audio),
+                        c_int::from(want_hwdec),
+                        video_threads,
+                        audio_out_rate as c_int,
+                        &mut raw_info,
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                };
+                (raw, None)
+            }
         };
         if raw.is_null() {
             return Err(read_c_error(&err_buf));
         }
         Ok(Self {
             raw,
-            source: None,
+            interrupt: Arc::clone(interrupt),
+            source,
             info: convert_info(&raw_info),
         })
     }
@@ -283,7 +297,7 @@ impl AvSession {
     pub(super) fn buffer_progress(&self) -> super::stream::BufferProgress {
         self.source
             .as_deref()
-            .map_or_default(StreamSource::buffer_progress)
+            .map_or_default(HttpStream::buffer_progress)
     }
 
     pub(super) fn step_demux(&mut self, decode_video: bool, decode_audio: bool) -> DemuxStep {
@@ -298,6 +312,7 @@ impl AvSession {
             1 => DemuxStep::VideoPacket,
             2 => DemuxStep::AudioPacket,
             0 => DemuxStep::Skipped,
+            _ if self.interrupt.pending() => DemuxStep::Interrupted,
             -1 => DemuxStep::Eof,
             _ => DemuxStep::Error,
         }
@@ -412,12 +427,18 @@ impl Drop for AvSession {
     }
 }
 
+unsafe extern "C" fn io_interrupted(opaque: *mut c_void) -> c_int {
+    // SAFETY: both open paths retain this Arc allocation until FFmpeg has closed the input.
+    let interrupt = unsafe { &*opaque.cast::<IoInterrupt>() };
+    c_int::from(interrupt.pending())
+}
+
 unsafe extern "C" fn avio_read(opaque: *mut c_void, buf: *mut u8, buf_size: c_int) -> c_int {
     if opaque.is_null() || buf.is_null() || buf_size <= 0 {
         return -libc::EINVAL;
     }
-    // SAFETY: opaque points to the live boxed StreamSource owned by AvSession.
-    let source = unsafe { &mut *opaque.cast::<StreamSource>() };
+    // SAFETY: opaque points to the live boxed HttpStream owned by AvSession.
+    let source = unsafe { &mut *opaque.cast::<HttpStream>() };
     // SAFETY: FFmpeg guarantees buf is valid for buf_size bytes.
     let slice = unsafe { std::slice::from_raw_parts_mut(buf, buf_size as usize) };
     match source.read(slice) {
@@ -431,15 +452,13 @@ unsafe extern "C" fn avio_seek(opaque: *mut c_void, offset: i64, whence: c_int) 
     if opaque.is_null() {
         return -1;
     }
-    // SAFETY: opaque points to the live boxed StreamSource owned by AvSession.
-    let source = unsafe { &mut *opaque.cast::<StreamSource>() };
+    // SAFETY: opaque points to the live boxed HttpStream owned by AvSession.
+    let source = unsafe { &mut *opaque.cast::<HttpStream>() };
     source.seek(offset, whence).unwrap_or(-1)
 }
 
-const AVERROR_EOF: c_int = -((b'E' as c_int)
-    | ((b'O' as c_int) << 8)
-    | ((b'F' as c_int) << 16)
-    | ((b' ' as c_int) << 24));
+const AVERROR_EOF: c_int =
+    -((b'E' as c_int) | ((b'O' as c_int) << 8) | ((b'F' as c_int) << 16) | ((b' ' as c_int) << 24));
 
 fn read_c_error(buf: &[c_char]) -> String {
     // SAFETY: C shim writes a NUL-terminated ASCII/UTF-8 error string.

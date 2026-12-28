@@ -1,27 +1,27 @@
 _default:
     @just --list
 
-# 构建 workspace（debug）
+# 构建 CPUI 客户端（debug）
 build:
-    @cargo build --workspace
+    @cargo build -p rigili_cpui
 
 # 构建应用（release）
 build-release:
-    @cargo build --release -p rigili_app
+    @cargo build --release -p rigili_cpui
 
-# 运行应用；参数透传给 rigili，例如 just run video.mp4
+# 运行应用；参数透传给 rigili，例如 just run --file video.mp4
 run *args:
-    @cargo run -p rigili_app -- {{args}}
+    @cargo run -p rigili_cpui -- {{args}}
 
 # 运行 release 应用，用于性能验证
 run-release *args:
-    @cargo run --release -p rigili_app -- {{args}}
+    @cargo run --release -p rigili_cpui -- {{args}}
 
 # 用 heaptrack 采样内存；关闭窗口后打印峰值/泄漏报告，并附 mimalloc 统计
 mem-profile *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    cargo build --release -p rigili_app
+    cargo build --release -p rigili_cpui
     mkdir -p target/mem
     rm -f target/mem/heaptrack.zst
     MIMALLOC_SHOW_STATS=1 heaptrack -o target/mem/heaptrack --record-only target/release/rigili {{args}}
@@ -30,15 +30,15 @@ mem-profile *args:
 # 运行应用并开启视频流监视，日志异步写入 $XDG_DATA_HOME/rigili/monitor.log
 # RIGILI_AV_LOG=debug just run-monitor 可提高 FFmpeg 日志级别
 run-monitor *args:
-    @cargo run -p rigili_app --features video-monitor -- {{args}}
+    @cargo run -p rigili_cpui --features video-monitor -- {{args}}
 
 # release 版视频流监视
 run-monitor-release *args:
-    @cargo run --release -p rigili_app --features video-monitor -- {{args}}
+    @cargo run --release -p rigili_cpui --features video-monitor -- {{args}}
 
 # dhat 堆剖析；正常关闭窗口后写入 $XDG_DATA_HOME/rigili/dhat-heap.json
 run-heap-profile *args:
-    @cargo run --release -p rigili_app --features heap-profile,video-monitor -- {{args}}
+    @cargo run --release -p rigili_cpui --features heap-profile,video-monitor -- {{args}}
 
 # 采集性能 profile：自动构建、在 perf 下运行并生成完整报告；正常关闭窗口即可
 profile:

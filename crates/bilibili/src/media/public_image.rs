@@ -1,0 +1,134 @@
+use std::time::Duration;
+
+use reqwest::{Client, Url, header::REFERER, redirect::Policy};
+use tokio::sync::Semaphore;
+
+use crate::{ApiError, http::USER_AGENT};
+
+const MAX_BYTES: usize = 512 * 1024;
+const MAX_REDIRECTS: usize = 2;
+
+/// Cookie-free, size-limited downloads from the public cover CDN.
+pub struct PublicImageClient {
+    http: Client,
+    slots: Semaphore,
+}
+
+impl PublicImageClient {
+    pub const MAX_IN_FLIGHT: usize = 4;
+
+    pub fn new() -> Result<Self, ApiError> {
+        let http = Client::builder()
+            .user_agent(USER_AGENT)
+            .cookie_store(false)
+            .https_only(true)
+            .referer(false)
+            .redirect(Policy::custom(|attempt| {
+                if attempt.previous().len() <= MAX_REDIRECTS && allowed(attempt.url()) {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            }))
+            .retry(reqwest::retry::never())
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(8))
+            .pool_max_idle_per_host(1)
+            .pool_idle_timeout(Duration::from_secs(20))
+            .build()?;
+        Ok(Self {
+            http,
+            slots: Semaphore::new(Self::MAX_IN_FLIGHT),
+        })
+    }
+
+    /// Accepts an HTTPS image URL, for example the result of [`crate::thumbnail`].
+    pub async fn fetch(&self, url: &str) -> Result<Vec<u8>, ApiError> {
+        let url = Url::parse(url)
+            .ok()
+            .filter(allowed)
+            .ok_or_else(|| ApiError::InvalidResponse("不支持的图片地址".into()))?;
+        let _permit = self
+            .slots
+            .try_acquire()
+            .map_err(|_| ApiError::InvalidResponse("图片请求已达并发上限".into()))?;
+        let mut response = self
+            .http
+            .get(url)
+            .header(REFERER, "https://www.bilibili.com/")
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(ApiError::Status(response.status()));
+        }
+        let length = response.content_length().unwrap_or(0);
+        if length > MAX_BYTES as u64 {
+            return Err(too_large());
+        }
+        let mut bytes = Vec::with_capacity(length as usize);
+        while let Some(chunk) = response.chunk().await? {
+            append_chunk(&mut bytes, &chunk)?;
+        }
+        Ok(bytes)
+    }
+}
+
+fn allowed(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && matches!(
+            url.host_str(),
+            Some("i0.hdslb.com" | "i1.hdslb.com" | "i2.hdslb.com")
+        )
+}
+
+fn too_large() -> ApiError {
+    ApiError::InvalidResponse("图片超过大小限制".into())
+}
+
+fn append_chunk(bytes: &mut Vec<u8>, chunk: &[u8]) -> Result<(), ApiError> {
+    if chunk.len() > MAX_BYTES - bytes.len() {
+        return Err(too_large());
+    }
+    bytes.extend_from_slice(chunk);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restricts_initial_and_redirect_targets() -> Result<(), Box<dyn std::error::Error>> {
+        for url in ["//i1.hdslb.com/a", "http://i2.hdslb.com/b", "bfs/archive/c"] {
+            assert!(allowed(&Url::parse(&crate::thumbnail(url, 320))?));
+        }
+        for url in [
+            "http://i0.hdslb.com/a",
+            "https://i0.hdslb.com.example.org/a",
+            "https://i0.hdslb.com@localhost/a",
+            "https://user:pass@i0.hdslb.com/a",
+            "https://i0.hdslb.com:8443/a",
+            "https://127.0.0.1/a",
+        ] {
+            assert!(!allowed(&Url::parse(url)?));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_limit_across_chunks_without_content_length() -> Result<(), ApiError> {
+        let mut bytes = Vec::with_capacity(MAX_BYTES);
+        bytes.resize(MAX_BYTES - 1, 0);
+        append_chunk(&mut bytes, &[1])?;
+        assert!(append_chunk(&mut bytes, &[2]).is_err());
+        assert_eq!(bytes.len(), MAX_BYTES);
+        Ok(())
+    }
+}

@@ -133,6 +133,7 @@ static int try_init_pipewire(RigiliAudioOut *out) {
         PW_ID_ANY,
         (enum pw_stream_flags)(
             PW_STREAM_FLAG_AUTOCONNECT |
+            PW_STREAM_FLAG_INACTIVE |
             PW_STREAM_FLAG_MAP_BUFFERS |
             PW_STREAM_FLAG_RT_PROCESS
         ),
@@ -225,7 +226,7 @@ RigiliAudioOut *rigili_audio_open(
     out->sample_rate = sample_rate > 0 ? sample_rate : 48000;
     out->fill_cb = fill_cb;
     out->userdata = userdata;
-    atomic_init(&out->active, 1);
+    atomic_init(&out->active, 0);
     atomic_init(&out->stop, 0);
 
     if (try_init_pipewire(out) || try_init_alsa(out)) {

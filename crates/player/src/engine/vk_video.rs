@@ -1,7 +1,10 @@
 use std::{
     os::fd::{AsFd, FromRawFd, IntoRawFd, OwnedFd},
     ptr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use ash::vk;
@@ -15,6 +18,9 @@ use crate::{
 use super::ffmpeg::{
     PIX_NV12, PIX_P010, PIX_YUV420P, PIX_YUV420P10, RawVideoFrame, TRC_HLG, TRC_PQ, VaapiDmabuf,
 };
+
+// The Wayland buffer cache outlives individual player workers.
+static NEXT_DMABUF_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
 const DRM_FORMAT_ABGR2101010: u32 = u32::from_le_bytes(*b"AB30");
@@ -317,8 +323,6 @@ pub(super) struct VkVideoRenderer {
     slots: [OutputSlot; NATIVE_SLOTS],
     slot_size: VideoSize,
     slot_format: OutputFormat,
-    slot_generation: u64,
-    next_generation: u64,
 }
 
 // SAFETY: VkVideoRenderer is exclusively owned by a single player worker thread.
@@ -370,13 +374,8 @@ impl VkVideoRenderer {
             std::mem::size_of::<VideoParams>(),
             vk::BufferUsageFlags::UNIFORM_BUFFER,
         )?;
-        let dummy_tex = create_sampled_image(
-            device,
-            &vk.memory_properties,
-            1,
-            1,
-            vk::Format::R8_UNORM,
-        )?;
+        let dummy_tex =
+            create_sampled_image(device, &vk.memory_properties, 1, 1, vk::Format::R8_UNORM)?;
         transition_image(
             &vk,
             cmd_buf,
@@ -408,8 +407,6 @@ impl VkVideoRenderer {
             slots: std::array::from_fn(|_| OutputSlot::empty()),
             slot_size: VideoSize::default(),
             slot_format: OutputFormat::SdrBgra8,
-            slot_generation: 0,
-            next_generation: 1,
         })
     }
 
@@ -478,25 +475,105 @@ impl VkVideoRenderer {
 
         let (mode, shift_scale) = match frame.pix_fmt {
             PIX_YUV420P => {
-                self.upload_sw_plane(0, w, h, vk::Format::R8_UNORM, 1, frame.planes[0], frame.linesize[0])?;
-                self.upload_sw_plane(1, cw, ch, vk::Format::R8_UNORM, 1, frame.planes[1], frame.linesize[1])?;
-                self.upload_sw_plane(2, cw, ch, vk::Format::R8_UNORM, 1, frame.planes[2], frame.linesize[2])?;
+                self.upload_sw_plane(
+                    0,
+                    w,
+                    h,
+                    vk::Format::R8_UNORM,
+                    1,
+                    frame.planes[0],
+                    frame.linesize[0],
+                )?;
+                self.upload_sw_plane(
+                    1,
+                    cw,
+                    ch,
+                    vk::Format::R8_UNORM,
+                    1,
+                    frame.planes[1],
+                    frame.linesize[1],
+                )?;
+                self.upload_sw_plane(
+                    2,
+                    cw,
+                    ch,
+                    vk::Format::R8_UNORM,
+                    1,
+                    frame.planes[2],
+                    frame.linesize[2],
+                )?;
                 (1u32, 1.0f32)
             }
             PIX_YUV420P10 => {
-                self.upload_sw_plane(0, w, h, vk::Format::R16_UNORM, 2, frame.planes[0], frame.linesize[0])?;
-                self.upload_sw_plane(1, cw, ch, vk::Format::R16_UNORM, 2, frame.planes[1], frame.linesize[1])?;
-                self.upload_sw_plane(2, cw, ch, vk::Format::R16_UNORM, 2, frame.planes[2], frame.linesize[2])?;
+                self.upload_sw_plane(
+                    0,
+                    w,
+                    h,
+                    vk::Format::R16_UNORM,
+                    2,
+                    frame.planes[0],
+                    frame.linesize[0],
+                )?;
+                self.upload_sw_plane(
+                    1,
+                    cw,
+                    ch,
+                    vk::Format::R16_UNORM,
+                    2,
+                    frame.planes[1],
+                    frame.linesize[1],
+                )?;
+                self.upload_sw_plane(
+                    2,
+                    cw,
+                    ch,
+                    vk::Format::R16_UNORM,
+                    2,
+                    frame.planes[2],
+                    frame.linesize[2],
+                )?;
                 (1u32, 64.0f32)
             }
             PIX_NV12 => {
-                self.upload_sw_plane(0, w, h, vk::Format::R8_UNORM, 1, frame.planes[0], frame.linesize[0])?;
-                self.upload_sw_plane(1, cw, ch, vk::Format::R8G8_UNORM, 2, frame.planes[1], frame.linesize[1])?;
+                self.upload_sw_plane(
+                    0,
+                    w,
+                    h,
+                    vk::Format::R8_UNORM,
+                    1,
+                    frame.planes[0],
+                    frame.linesize[0],
+                )?;
+                self.upload_sw_plane(
+                    1,
+                    cw,
+                    ch,
+                    vk::Format::R8G8_UNORM,
+                    2,
+                    frame.planes[1],
+                    frame.linesize[1],
+                )?;
                 (0u32, 1.0f32)
             }
             PIX_P010 => {
-                self.upload_sw_plane(0, w, h, vk::Format::R16_UNORM, 2, frame.planes[0], frame.linesize[0])?;
-                self.upload_sw_plane(1, cw, ch, vk::Format::R16G16_UNORM, 4, frame.planes[1], frame.linesize[1])?;
+                self.upload_sw_plane(
+                    0,
+                    w,
+                    h,
+                    vk::Format::R16_UNORM,
+                    2,
+                    frame.planes[0],
+                    frame.linesize[0],
+                )?;
+                self.upload_sw_plane(
+                    1,
+                    cw,
+                    ch,
+                    vk::Format::R16G16_UNORM,
+                    4,
+                    frame.planes[1],
+                    frame.linesize[1],
+                )?;
                 (0u32, 1.0f32)
             }
             other => return Err(format!("unsupported software pixel format {other}")),
@@ -608,10 +685,8 @@ impl VkVideoRenderer {
         let pipeline_layout = self.pipeline_layout;
         let descriptor_set = self.descriptor_set;
 
-        self.vk.run_one_shot(
-            self.cmd_buf,
-            self.fence,
-            |device, cmd| {
+        self.vk
+            .run_one_shot(self.cmd_buf, self.fence, |device, cmd| {
                 // SAFETY: all handles belong to device and stay alive until fence completes.
                 unsafe {
                     if transition_external {
@@ -683,8 +758,7 @@ impl VkVideoRenderer {
                         &[],
                     );
                 }
-            },
-        )?;
+            })?;
 
         let dmabuf = self.slots[slot_index]
             .dmabuf
@@ -726,9 +800,9 @@ impl VkVideoRenderer {
         if src.is_null() || linesize <= 0 {
             return Err("missing software video plane pointer".into());
         }
-        let needs_new = self.sw_planes[index].as_ref().is_none_or(|p| {
-            p.width != width || p.height != height || p.format != format
-        });
+        let needs_new = self.sw_planes[index]
+            .as_ref()
+            .is_none_or(|p| p.width != width || p.height != height || p.format != format);
         if needs_new {
             if let Some(old) = self.sw_planes[index].take() {
                 destroy_image_alloc(&self.vk.device, old);
@@ -780,10 +854,8 @@ impl VkVideoRenderer {
 
         let target_image = self.sw_planes[index].as_ref().ok_or("missing plane")?.image;
         let staging_buf = staging.buffer;
-        self.vk.run_one_shot(
-            self.cmd_buf,
-            self.fence,
-            |device, cmd| {
+        self.vk
+            .run_one_shot(self.cmd_buf, self.fence, |device, cmd| {
                 // SAFETY: target_image is in SHADER_READ_ONLY_OPTIMAL; staging_buf holds needed bytes.
                 unsafe {
                     cmd_image_barrier(
@@ -828,8 +900,7 @@ impl VkVideoRenderer {
                         vk::PipelineStageFlags::FRAGMENT_SHADER,
                     );
                 }
-            },
-        )
+            })
     }
 
     fn import_vaapi_layer(
@@ -888,15 +959,11 @@ impl VkVideoRenderer {
         let image = unsafe { self.vk.device.create_image(&img_info, None) }
             .map_err(|error| format!("create imported VA-API image: {error}"))?;
 
-        let dup_fd = object
-            .fd
-            .as_fd()
-            .try_clone_to_owned()
-            .map_err(|error| {
-                // SAFETY: clean up image on fd clone error.
-                unsafe { self.vk.device.destroy_image(image, None) };
-                format!("dup VA-API dmabuf fd: {error}")
-            })?;
+        let dup_fd = object.fd.as_fd().try_clone_to_owned().map_err(|error| {
+            // SAFETY: clean up image on fd clone error.
+            unsafe { self.vk.device.destroy_image(image, None) };
+            format!("dup VA-API dmabuf fd: {error}")
+        })?;
 
         let mut fd_props = vk::MemoryFdPropertiesKHR::default();
         // SAFETY: dup_fd is a valid DMA-BUF fd.
@@ -1031,12 +1098,8 @@ impl VkVideoRenderer {
                 continue;
             }
             match create_render_pass(&self.vk.device, fmt.vk_format()).and_then(|rp| {
-                match create_graphics_pipeline(
-                    &self.vk.device,
-                    rp,
-                    self.pipeline_layout,
-                    &self.spv,
-                ) {
+                match create_graphics_pipeline(&self.vk.device, rp, self.pipeline_layout, &self.spv)
+                {
                     Ok(pipeline) => Ok((rp, pipeline)),
                     Err(error) => {
                         // SAFETY: clean up render pass on pipeline error.
@@ -1085,8 +1148,6 @@ impl VkVideoRenderer {
         if self.slot_size != size || self.slot_format != format {
             self.vk.wait_queue_idle();
             self.destroy_slots();
-            self.slot_generation = self.next_generation;
-            self.next_generation = self.next_generation.wrapping_add(1);
             self.slot_size = size;
             self.slot_format = format;
         }
@@ -1094,12 +1155,7 @@ impl VkVideoRenderer {
             return Ok(());
         }
 
-        let (img, dmabuf) = self.create_exportable_slot(
-            size.width,
-            size.height,
-            self.slot_generation,
-            format,
-        )?;
+        let (img, dmabuf) = self.create_exportable_slot(size.width, size.height, format)?;
         if let Err(error) = transition_image(
             &self.vk,
             self.cmd_buf,
@@ -1160,7 +1216,6 @@ impl VkVideoRenderer {
         &self,
         width: u32,
         height: u32,
-        generation: u64,
         format: OutputFormat,
     ) -> Result<(VkImageAlloc, Dmabuf), String> {
         let vk_format = format.vk_format();
@@ -1176,8 +1231,7 @@ impl VkVideoRenderer {
         let mut mod_list_info = vk::ImageDrmFormatModifierListCreateInfoEXT::default()
             .drm_format_modifiers(export_modifiers);
 
-        let use_drm_modifier =
-            self.vk.ext_drm_modifier.is_some() && !export_modifiers.is_empty();
+        let use_drm_modifier = self.vk.ext_drm_modifier.is_some() && !export_modifiers.is_empty();
         let mut img_info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(vk_format)
@@ -1313,7 +1367,11 @@ impl VkVideoRenderer {
             array_layer: 0,
         };
         // SAFETY: image has 1 plane.
-        let layout = unsafe { self.vk.device.get_image_subresource_layout(image, subresource) };
+        let layout = unsafe {
+            self.vk
+                .device
+                .get_image_subresource_layout(image, subresource)
+        };
 
         let fd_info = vk::MemoryGetFdInfoKHR::default()
             .memory(memory)
@@ -1354,7 +1412,7 @@ impl VkVideoRenderer {
         // SAFETY: raw_fd is newly exported and owned by this process.
         let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
         let dmabuf = Dmabuf {
-            generation,
+            generation: NEXT_DMABUF_GENERATION.fetch_add(1, Ordering::Relaxed),
             fourcc: format.drm_fourcc(),
             modifier,
             planes: vec![DmabufPlane {
@@ -1517,9 +1575,7 @@ fn create_render_pass(device: &ash::Device, format: vk::Format) -> Result<vk::Re
         .map_err(|error| format!("create video render pass: {error}"))
 }
 
-fn create_descriptor_set_layout(
-    device: &ash::Device,
-) -> Result<vk::DescriptorSetLayout, String> {
+fn create_descriptor_set_layout(device: &ash::Device) -> Result<vk::DescriptorSetLayout, String> {
     let bindings = [
         vk::DescriptorSetLayoutBinding::default()
             .binding(0)
@@ -1873,19 +1929,18 @@ fn create_host_buffer(
         return Err(format!("bind video buffer memory: {error}"));
     }
     // SAFETY: memory is HOST_VISIBLE | HOST_COHERENT.
-    let mapped = match unsafe {
-        device.map_memory(memory, 0, size as u64, vk::MemoryMapFlags::empty())
-    } {
-        Ok(ptr) => ptr.cast::<u8>(),
-        Err(error) => {
-            // SAFETY: clean up on error.
-            unsafe {
-                device.destroy_buffer(buffer, None);
-                device.free_memory(memory, None);
+    let mapped =
+        match unsafe { device.map_memory(memory, 0, size as u64, vk::MemoryMapFlags::empty()) } {
+            Ok(ptr) => ptr.cast::<u8>(),
+            Err(error) => {
+                // SAFETY: clean up on error.
+                unsafe {
+                    device.destroy_buffer(buffer, None);
+                    device.free_memory(memory, None);
+                }
+                return Err(format!("map video buffer memory: {error}"));
             }
-            return Err(format!("map video buffer memory: {error}"));
-        }
-    };
+        };
     Ok(VkBufferAlloc {
         buffer,
         memory,
@@ -2038,7 +2093,12 @@ mod tests {
             ..RawVideoFrame::default()
         };
         let out = vk
-            .render_software(0, VideoSize::new(320, 180), &frame, HdrCapabilities::default())
+            .render_software(
+                0,
+                VideoSize::new(320, 180),
+                &frame,
+                HdrCapabilities::default(),
+            )
             .expect("render software YUV420P");
         assert_eq!((out.width, out.height), (320, 180));
         assert_eq!(out.dmabuf.fourcc, DRM_FORMAT_ARGB8888);
@@ -2070,7 +2130,12 @@ mod tests {
         };
 
         let sdr = vk
-            .render_software(0, VideoSize::new(320, 180), &frame, HdrCapabilities::default())
+            .render_software(
+                0,
+                VideoSize::new(320, 180),
+                &frame,
+                HdrCapabilities::default(),
+            )
             .expect("HDR10 -> SDR BT.2390 tonemap");
         assert_eq!(sdr.dmabuf.fourcc, DRM_FORMAT_ARGB8888);
         assert_eq!(sdr.color.transfer, TransferKind::Sdr);

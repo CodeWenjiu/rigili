@@ -10,13 +10,7 @@ pub fn normalize_url(url: &str) -> String {
 
 /// Builds a 16:9 thumbnail URL for a Bilibili cover image.
 pub fn thumbnail(url: &str, width: u32) -> String {
-    let (prefix, rest) = image_parts(url);
-    let height = width * 9 / 16;
-    let mut out = String::with_capacity(prefix.len() + rest.len() + 24);
-    out.push_str(prefix);
-    out.push_str(rest);
-    let _ = write!(out, "@{width}w_{height}h_1c.jpg");
-    out
+    cropped(url, width, width * 9 / 16, "jpg")
 }
 
 /// Builds a square avatar URL for a Bilibili profile image.
@@ -24,13 +18,22 @@ pub fn avatar(url: &str, size: u32) -> String {
     square(url, size)
 }
 
+/// Requests a square JPEG avatar for clients that cannot decode extended WebP.
+pub fn avatar_jpeg(url: &str, size: u32) -> String {
+    cropped(url, size, size, "jpg")
+}
+
 /// Builds a square, center-cropped URL for an arbitrary Bilibili image.
 pub fn square(url: &str, size: u32) -> String {
+    cropped(url, size, size, "webp")
+}
+
+fn cropped(url: &str, width: u32, height: u32, format: &str) -> String {
     let (prefix, rest) = image_parts(url);
     let mut out = String::with_capacity(prefix.len() + rest.len() + 24);
     out.push_str(prefix);
     out.push_str(rest);
-    let _ = write!(out, "@{size}w_{size}h_1c.webp");
+    let _ = write!(out, "@{width}w_{height}h_1c.{format}");
     out
 }
 
@@ -76,6 +79,11 @@ pub fn banner(url: &str, width: u32) -> String {
     scaled(url, width)
 }
 
+/// Requests a width-only JPEG without cropping the space banner to a video thumbnail.
+pub fn banner_jpeg(url: &str, width: u32) -> String {
+    resized(url, width, "jpg")
+}
+
 /// Builds a resized WebP URL for static Bilibili emotes while leaving animated
 /// GIFs and third-party hosts untouched.
 pub fn emote(url: &str, size: u32) -> String {
@@ -111,12 +119,16 @@ fn image_parts(url: &str) -> (&'static str, &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        avatar, banner, emote, normalize_url, scaled, scaled_gif, scaled_png, sprite, square,
-        thumbnail,
+        avatar, avatar_jpeg, banner, banner_jpeg, emote, normalize_url, scaled, scaled_gif,
+        scaled_png, sprite, square, thumbnail,
     };
 
     #[test]
     fn builds_feed_and_banner_urls() {
+        assert_eq!(
+            banner_jpeg("bfs/space/banner.png@640w.webp", 1280),
+            "https://i0.hdslb.com/bfs/space/banner.png@1280w.jpg"
+        );
         assert_eq!(
             normalize_url("//i0.hdslb.com/bfs/archive/a.jpg"),
             "https://i0.hdslb.com/bfs/archive/a.jpg"
@@ -160,13 +172,21 @@ mod tests {
             avatar("//i1.hdslb.com/bfs/face/a.jpg", 96),
             "https://i1.hdslb.com/bfs/face/a.jpg@96w_96h_1c.webp"
         );
+        assert_eq!(
+            avatar_jpeg("//i1.hdslb.com/bfs/face/a.png@64w_64h_1c.webp", 160),
+            "https://i1.hdslb.com/bfs/face/a.png@160w_160h_1c.jpg"
+        );
 
         assert_eq!(
             sprite("//bimp.hdslb.com/videoshotpvhdboss/a-0001.jpg", 3200, 1800),
             "https://bimp.hdslb.com/videoshotpvhdboss/a-0001.jpg@3200w_1800h.webp"
         );
         assert_eq!(
-            sprite("https://bimp.hdslb.com/videoshotpvhdboss/a-0001.jpg@4800w_2700h.webp", 3200, 1800),
+            sprite(
+                "https://bimp.hdslb.com/videoshotpvhdboss/a-0001.jpg@4800w_2700h.webp",
+                3200,
+                1800
+            ),
             "https://bimp.hdslb.com/videoshotpvhdboss/a-0001.jpg@3200w_1800h.webp"
         );
 

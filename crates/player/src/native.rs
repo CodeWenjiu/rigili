@@ -4,7 +4,7 @@ use std::{
 };
 
 /// Number of textures shared with the compositor at once.
-pub const NATIVE_SLOTS: usize = 2;
+pub const NATIVE_SLOTS: usize = 3;
 
 /// One plane of an exported DMA-BUF.
 #[derive(Debug)]
@@ -85,6 +85,13 @@ impl HdrCapabilities {
     }
 }
 
+/// Identifies the exported buffer, even after another player reuses its slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeBufferId {
+    pub(crate) slot: u8,
+    pub(crate) generation: u64,
+}
+
 /// A rendered frame that a compositor can present without a CPU copy.
 #[derive(Debug)]
 pub struct NativeFrame {
@@ -93,4 +100,14 @@ pub struct NativeFrame {
     pub height: u32,
     pub dmabuf: Dmabuf,
     pub color: VideoColorInfo,
+}
+
+impl NativeFrame {
+    /// Keep this ID with the compositor buffer until it is released.
+    pub fn buffer_id(&self) -> NativeBufferId {
+        NativeBufferId {
+            slot: self.slot,
+            generation: self.dmabuf.generation,
+        }
+    }
 }

@@ -10,9 +10,7 @@ coverage.lcov      raw LCOV data for custom queries
 profdata.txt       LLVM profile dump with per-function block counts
 info.txt           build, revision and session metadata
 perf-symbols.txt   perf self-time by symbol
-perf-threads.txt   perf time by thread/frame log
+perf-threads.txt   perf self-time by thread
 perf-children.txt  perf inclusive time by symbol
 perf-summary.txt   perf event counts and sample duration
 flamegraph.svg     interactive perf flame graph (when stackcollapse-perf.pl and flamegraph.pl are available)
-fps-summary.txt    frame-rate samples: min/median/mean/max
-fps-values.txt     raw per-second frame-rate samples

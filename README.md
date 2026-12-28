@@ -1,12 +1,12 @@
 # Rigili
 
-原生、GPU 加速的 Linux 哔哩哔哩桌面客户端，使用 Rust + [GPUI Kit](https://gpui-kit.com) 构建，视频播放基于 libmpv。
+原生 Linux 哔哩哔哩桌面客户端。界面使用 Rust + [CPUI](https://crates.io/crates/cpui)，由 CPU 绘制。视频使用 FFmpeg，视频和弹幕可通过 Vulkan 与 Wayland DMA-BUF 独立呈现。
 
 > 非官方客户端，与哔哩哔哩官方无关。不提供付费/会员内容绕过，请遵守平台服务条款。
 
 ## 状态
 
-当前为早期公开测试版（0.1.x）。核心浏览、登录、播放、弹幕与评论已可用，部分功能仍在完善。
+当前为早期公开测试版（0.1.x）。
 
 建议在 Wayland 会话下使用，以获得 DMA-BUF 零拷贝视频呈现；X11 会话会退回软件回读，4K 性能较低。
 
@@ -16,9 +16,13 @@
 - 搜索：关键词搜索、排序、无限翻页
 - 二维码登录；Cookie 仅保存在本地
 - 「我的」：历史记录、收藏夹、稍后再看、订阅、追番/追剧
-- 视频播放：清晰度/音质选择、多 P、PGC 剧集、字幕、弹幕、全屏
+- 独立播放窗口：点击视频或按 `O` 播放，`Shift+O` 在播放器中新建标签，`S` 切换主窗口和播放器，`Ctrl+W` 关闭当前播放标签
+- 关闭主窗口会停止所有播放并退出应用。单独关闭播放器会保留主窗口。用 `--file` 单独播放本地视频时，关闭最后一个窗口即退出。
+- 播放列表：单击选中，双击或按 `O` 播放；主窗口和播放器均可按 `?` 查看快捷键
+- 视频播放：清晰度/音质选择、多 P、PGC 剧集、可拖动的字幕、弹幕、全屏
 - 播放连续性：切换倍速或长按临时加速时不跳段、不断音
-- 评论：展开/收起、楼中楼、图片、IP 属地
+- 评论：主评论、子评论列表、展开回复和 IP 属地；看图时用 `Ctrl+滚轮` 缩放，拖动或滚动平移，`H` / `L` 切图，`J` / `K` 切换带图评论
+- 个人空间、合集与系列、动态、关注和消息
 - 原生 GPU 呈现：Wayland DMA-BUF 零拷贝，软件回读作为兜底
 - 后台音频与按标签页音量
 - 桌面集成：`.desktop` 与 hicolor 图标
@@ -65,7 +69,7 @@ NixOS 系统级安装（flake input + overlay）：
 }
 ```
 
-首次安装会从源码构建 GPUI 及其依赖，耗时较长。
+首次安装会从源码构建客户端及依赖，耗时较长。
 
 ## 运行要求
 
@@ -81,7 +85,9 @@ NixOS 系统级安装（flake input + overlay）：
 git clone https://github.com/CodeWenjiu/rigili
 cd rigili
 nix develop .#
-cargo build --release -p rigili_app
+cargo build --release -p rigili_cpui
+cargo run --release                         # 启动客户端
+cargo run --release -- --file video.mp4     # 不访问站点，验证本地播放
 ```
 
 日常使用请优先通过 Nix 安装。在 dev shell 中直接构建的二进制会链接 `/nix/store`，不保证在 GC 后仍可用。
@@ -124,6 +130,6 @@ GPL-3.0-or-later。详见 [`LICENSE`](LICENSE)。
 
 ## 致谢
 
-- [GPUI Kit](https://github.com/longbridge/gpui-kit)
-- [mpv](https://mpv.io/)
+- [CPUI](https://crates.io/crates/cpui)
+- [FFmpeg](https://ffmpeg.org/)
 - [bilibili-linux](https://github.com/msojocs/bilibili-linux)（行为参考，摘要见 [`docs/reference/bilibili-linux.md`](docs/reference/bilibili-linux.md)）

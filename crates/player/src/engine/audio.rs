@@ -53,7 +53,7 @@ pub(super) struct AudioSink {
 unsafe impl Send for AudioSink {}
 
 impl AudioSink {
-    pub(super) fn open() -> Option<Self> {
+    pub(super) fn empty() -> Self {
         let shared = Box::new(Mutex::new(AudioShared {
             ring: VecDeque::with_capacity(TARGET_RING_FRAMES * CHANNELS * 2),
             segments: VecDeque::with_capacity(8),
@@ -64,9 +64,17 @@ impl AudioSink {
             head_pts: None,
             hw_delay: 0.0,
             last_callback: None,
-            active: true,
+            active: false,
         }));
-        let userdata = (&*shared as *const Mutex<AudioShared>)
+        Self {
+            raw: std::ptr::null_mut(),
+            shared,
+        }
+    }
+
+    pub(super) fn open() -> Option<Self> {
+        let mut sink = Self::empty();
+        let userdata = (&*sink.shared as *const Mutex<AudioShared>)
             .cast_mut()
             .cast::<c_void>();
         // SAFETY: userdata stays pinned inside Box until rigili_audio_close stops the callback thread.
@@ -74,7 +82,8 @@ impl AudioSink {
         if raw.is_null() {
             return None;
         }
-        Some(Self { raw, shared })
+        sink.raw = raw;
+        Some(sink)
     }
 
     pub(super) fn set_active(&mut self, active: bool) {
@@ -84,10 +93,20 @@ impl AudioSink {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             s.active = active;
-            s.last_callback = active.then(Instant::now);
+            s.last_callback = None;
         }
-        // SAFETY: self.raw is valid.
+        // SAFETY: the backend is owned by this sink; the shim also accepts null.
         unsafe { rigili_audio_set_active(self.raw, c_int::from(active)) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn fill_output(&self, out: &mut [f32], delay: f64) {
+        let userdata = (&*self.shared as *const Mutex<AudioShared>)
+            .cast_mut()
+            .cast::<c_void>();
+        let frames = (out.len() / CHANNELS) as u32;
+        // SAFETY: the sink owns the shared state and out holds `frames` stereo frames.
+        unsafe { audio_fill_callback(userdata, out.as_mut_ptr(), frames, delay) };
     }
 
     pub(super) fn set_volume(&self, volume_0_to_100: f64) {
@@ -126,9 +145,10 @@ impl AudioSink {
             s.segments.clear();
             s.active_speed = s.speed;
             s.head_pts = None;
+            s.hw_delay = 0.0;
             s.last_callback = None;
         }
-        // SAFETY: self.raw is valid.
+        // SAFETY: the backend is owned by this sink; the shim also accepts null.
         unsafe { rigili_audio_flush(self.raw) };
     }
 
@@ -230,6 +250,10 @@ unsafe extern "C" fn audio_fill_callback(
     let mut s = shared
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !s.active {
+        dst.fill(0.0);
+        return;
+    }
     let gain = if s.muted { 0.0 } else { s.volume };
     let available = s.ring.len().min(dst.len());
     let consumed_frames = available / CHANNELS;
@@ -280,7 +304,24 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use super::{AUDIO_SAMPLE_RATE, AudioShared, CHANNELS, audio_fill_callback};
+    use super::{AUDIO_SAMPLE_RATE, AudioShared, AudioSink, CHANNELS, audio_fill_callback};
+
+    #[test]
+    fn inactive_callback_preserves_preroll_until_playback_starts() {
+        let mut sink = AudioSink::empty();
+        sink.push_samples(&[0.5; 16], Some(3.0));
+        let mut out = [1.0f32; 16];
+        sink.fill_output(&mut out, 0.02);
+        assert_eq!(out, [0.0; 16]);
+        assert_eq!(sink.buffered_frames(), 8);
+        assert_eq!(sink.clock(), Some(3.0));
+
+        sink.set_active(true);
+        assert_eq!(sink.clock(), Some(3.0));
+        sink.fill_output(&mut out, 0.02);
+        assert_eq!(out, [0.5; 16]);
+        assert_eq!(sink.buffered_frames(), 0);
+    }
 
     #[test]
     fn empty_ring_callback_clears_last_callback_instead_of_advancing_clock() {

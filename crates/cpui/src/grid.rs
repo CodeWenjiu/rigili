@@ -1,0 +1,2978 @@
+use std::{
+    collections::HashSet,
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use cpui::{Bitmap, Color, CursorIcon, Gradient, IconName, Response, Shortcut, Ui};
+use rigili_bilibili::Client;
+
+use crate::covers::Covers;
+use crate::feed::{self, Card, CardOverlay, CardRow, Cursor, Feed, Page, SearchTab};
+use crate::preview::{Preview, Slot};
+use crate::search::{self, Feature};
+use crate::watch_later::{Button as LaterButton, WatchLater};
+use crate::{Action, Job, Target};
+
+const MIN_COVER: f32 = 176.0;
+const WIDE_MIN_COVER: f32 = 200.0;
+const COLUMN_GAP: f32 = 14.0;
+const ROW_GAP: f32 = 16.0;
+const BODY_GAP: f32 = 8.0;
+const TITLE_LINE: f32 = 19.0;
+const META_LINE: f32 = 16.0;
+const COVER_RADIUS: f32 = 6.0;
+const PINK: Color = Color::hex(0xfb7299);
+const MAX_EMPTY_PAGES: u8 = 2;
+static NEXT_GRID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) struct Grid {
+    id: u64,
+    feed: Feed,
+    space_total: Option<u64>,
+    items: Vec<Card>,
+    filter: Option<Filter>,
+    seen: HashSet<CardId>,
+    next: Option<Cursor>,
+    job: Option<Job<Result<feed::Fetched, String>>>,
+    error: Option<String>,
+    empty_pages: u8,
+    position: Position,
+    selection: Selection,
+    preview: Preview,
+}
+
+struct Filter {
+    text: String,
+    needle: String,
+    indices: Vec<usize>,
+}
+
+impl Filter {
+    fn extend(&mut self, feed: &Feed, items: &[Card], start: usize) {
+        let needle = self.needle.as_str();
+        self.indices.extend((start..items.len()).filter(|&index| {
+            let card = &items[index];
+            if card.title.to_lowercase().contains(needle)
+                || matches!(card.row.as_deref(), Some(CardRow::Dynamic(post)) if post.matches(needle)) {
+                return true;
+            }
+            let author = match feed {
+                Feed::CollectedFolders => card.subtitle.rsplit_once(" · ").map(|(name, _)| name),
+                Feed::History | Feed::WatchLater | Feed::Dynamics(_) => Some(
+                    card.subtitle
+                        .rsplit_once(" · ")
+                        .map_or(card.subtitle.as_str(), |(name, _)| name),
+                ),
+                _ => None,
+            };
+            author.is_some_and(|name| name.to_lowercase().contains(needle))
+        }));
+    }
+}
+
+#[derive(Hash, PartialEq, Eq)]
+enum CardId {
+    Video(Box<str>),
+    Live(u64),
+    Season(u64),
+    Space(u64),
+    Folder(u64),
+    Article(u64),
+    Post(u64, u64),
+    Dynamic(Box<str>),
+}
+
+impl CardId {
+    fn of(feed: &Feed, card: &Card) -> Option<Self> {
+        if let Some(CardRow::Dynamic(post)) = card.row.as_deref()
+            && !post.id.is_empty()
+        {
+            return Some(Self::Dynamic(post.id.as_str().into()));
+        }
+        Some(match &card.target {
+            Target::Video { bvid, .. } => Self::Video(bvid.as_str().into()),
+            Target::Live(id) => Self::Live(*id),
+            Target::Season(id) => Self::Season(*id),
+            Target::Space(mid) if matches!(feed, Feed::Dynamics(_)) => {
+                let mut hash = DefaultHasher::new();
+                (&card.title, &card.subtitle, &card.cover).hash(&mut hash);
+                Self::Post(*mid, hash.finish())
+            }
+            Target::Space(id) => Self::Space(*id),
+            Target::Folder(id) => Self::Folder(*id),
+            Target::Article(id) => Self::Article(*id),
+            _ => return None,
+        })
+    }
+}
+
+impl Grid {
+    pub(crate) fn new(feed: Feed) -> Self {
+        Self {
+            id: NEXT_GRID.fetch_add(1, Ordering::Relaxed),
+            feed,
+            space_total: None,
+            items: Vec::new(),
+            filter: None,
+            seen: HashSet::new(),
+            next: Some(Cursor::default()),
+            job: None,
+            error: None,
+            empty_pages: 0,
+            position: Position::default(),
+            selection: Selection::default(),
+            preview: Preview::default(),
+        }
+    }
+
+    pub(crate) fn space_total(&self) -> Option<u64> {
+        self.space_total
+    }
+
+    pub(crate) fn reload(&mut self) {
+        let mut fresh = Self::new(self.feed.clone());
+        fresh.set_filter(self.filter());
+        *self = fresh;
+    }
+
+    pub(crate) fn remove_later(&mut self, id: &str) {
+        if self.job.is_some() || self.next.is_some() {
+            self.reload();
+            return;
+        }
+        let Some(removed) = self.items.iter().position(|card| bvid(card) == Some(id)) else {
+            return;
+        };
+        self.stop_preview();
+        self.items.remove(removed);
+        let displayed = if let Some(filter) = &mut self.filter {
+            let displayed = filter.indices.binary_search(&removed).ok();
+            filter.indices.retain_mut(|i| {
+                if *i == removed {
+                    return false;
+                }
+                *i -= usize::from(*i > removed);
+                true
+            });
+            displayed
+        } else {
+            Some(removed)
+        };
+        if let Some(removed) = displayed {
+            self.id = NEXT_GRID.fetch_add(1, Ordering::Relaxed);
+            let len = self.displayed_len();
+            if len == 0 {
+                self.selection = Selection::default();
+                self.position = Position::default();
+            } else if let Some(index) = &mut self.selection.index {
+                *index = (*index - usize::from(*index > removed)).min(len - 1);
+                self.selection.column = *index % self.position.columns.max(1);
+            }
+        }
+    }
+
+    pub(crate) fn folder(&self, id: u64) -> Option<feed::Folder> {
+        let card = self
+            .items
+            .iter()
+            .find(|card| card.target == Target::Folder(id))?;
+        Some(feed::Folder::Named {
+            id,
+            title: card.title.clone(),
+            collected: matches!(self.feed, Feed::CollectedFolders),
+        })
+    }
+
+    pub(crate) fn feed(&self) -> &Feed {
+        &self.feed
+    }
+
+    pub(crate) fn filter(&self) -> &str {
+        self.filter
+            .as_ref()
+            .map_or("", |filter| filter.text.as_str())
+    }
+
+    pub(crate) fn set_filter(&mut self, text: &str) {
+        let text = text.trim();
+        if self.filter() == text {
+            return;
+        }
+        self.filter = (!text.is_empty()).then(|| {
+            let mut filter = Filter {
+                text: text.to_owned(),
+                needle: text.to_lowercase(),
+                indices: Vec::new(),
+            };
+            filter.extend(&self.feed, &self.items, 0);
+            filter
+        });
+        self.stop_preview();
+        self.selection = Selection::default();
+        self.position = Position::default();
+        // A new list key also drops CPUI's old scroll offset, hover and pending clicks.
+        self.id = NEXT_GRID.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn displayed_len(&self) -> usize {
+        self.filter
+            .as_ref()
+            .map_or(self.items.len(), |filter| filter.indices.len())
+    }
+
+    fn item_index(&self, displayed: usize) -> usize {
+        self.filter
+            .as_ref()
+            .map_or(displayed, |filter| filter.indices[displayed])
+    }
+
+    pub(crate) fn exit_selection(&mut self) -> bool {
+        std::mem::take(&mut self.selection.active)
+    }
+
+    pub(crate) fn stop_preview(&mut self) {
+        self.preview.stop();
+    }
+
+    fn finish(&mut self, result: Result<Page, String>) {
+        self.job = None;
+        let page = match result {
+            Ok(page) => page,
+            Err(error) => {
+                self.error = Some(error);
+                return;
+            }
+        };
+        let before = self.items.len();
+        for card in page.items {
+            if CardId::of(&self.feed, &card).is_none_or(|id| self.seen.insert(id)) {
+                self.items.push(card);
+            }
+        }
+        if let Some(filter) = &mut self.filter {
+            filter.extend(&self.feed, &self.items, before);
+        }
+        self.next = page.next;
+        if self.next.is_none() {
+            self.seen = HashSet::new();
+        }
+        self.empty_pages = if before == self.items.len() && self.next.is_some() {
+            self.empty_pages.saturating_add(1)
+        } else {
+            0
+        };
+    }
+
+    fn auto_load(&self) -> bool {
+        self.filter.is_none() || (self.items.is_empty() && self.empty_pages == 0)
+    }
+
+    fn request_cursor(&mut self, retry: bool) -> Option<Cursor> {
+        if self.job.is_some() || (!retry && !self.auto_load()) {
+            return None;
+        }
+        if retry {
+            self.error = None;
+            self.empty_pages = 0;
+            if self.filter.is_none() && self.items.is_empty() && self.next.is_none() {
+                self.next = Some(Cursor::default());
+            }
+        }
+        if self.error.is_some() || self.empty_pages >= MAX_EMPTY_PAGES {
+            return None;
+        }
+        self.next.clone()
+    }
+
+    fn load(&mut self, ui: &Ui<'_>, client: &Arc<Client>, retry: bool) {
+        let Some(cursor) = self.request_cursor(retry) else {
+            return;
+        };
+        let client = Arc::clone(client);
+        let feed = self.feed.clone();
+        self.job = Some(Job::new(ui, async move {
+            feed::fetch(&client, &feed, cursor).await
+        }));
+    }
+
+    pub(crate) fn ui(
+        &mut self,
+        ui: &mut Ui<'_>,
+        client: &Arc<Client>,
+        covers: &mut Covers,
+        later: &mut WatchLater,
+        feature: Option<&Feature>,
+        interactive: bool,
+    ) -> Option<Action> {
+        if let Some(result) = self.job.as_mut().and_then(Job::poll) {
+            let page = result.map(|batch| {
+                if self.space_total != batch.space_total {
+                    self.space_total = batch.space_total;
+                    ui.request_repaint();
+                }
+                if let Some(items) = batch.watch_later {
+                    later.replace(items);
+                    ui.waker().wake();
+                }
+                batch.page
+            });
+            self.finish(page);
+        }
+        let interaction = self.show(ui, covers, later, feature, interactive);
+        if let Some((slot, pixels)) = interaction.hovered
+            && let Some(card) = match slot {
+                Slot::Item(index) => self.items.get(index),
+                Slot::Upload { index, .. } => feature.and_then(|f| f.uploads.get(index)),
+            }
+            && let Target::Video { bvid, cid, .. } = &card.target
+        {
+            self.preview.hover(ui, client, slot, bvid, *cid, pixels);
+        } else if self.preview.stop() {
+            ui.request_repaint();
+        }
+        if interactive && interaction.near_end {
+            self.load(ui, client, interaction.retry);
+        }
+        interaction.action
+    }
+
+    fn show(
+        &mut self,
+        ui: &mut Ui<'_>,
+        covers: &mut Covers,
+        later: &WatchLater,
+        feature: Option<&Feature>,
+        interactive: bool,
+    ) -> Interaction {
+        if !interactive {
+            self.stop_preview();
+        }
+        let layout = Layout::for_feed(ui.available_width(), ui.theme().text_scale, &self.feed);
+        ui.key(("feed-grid", self.id), |ui| {
+            let mut interaction = Interaction::default();
+            let len = self.displayed_len();
+            if len == 0 && feature.is_none() {
+                interaction.near_end = self.auto_load();
+                if interaction.near_end
+                    && self.next.is_some()
+                    && self.error.is_none()
+                    && self.empty_pages < MAX_EMPTY_PAGES
+                {
+                    layout.loading(ui);
+                    return interaction;
+                }
+                interaction.retry = ui
+                    .column()
+                    .fill()
+                    .center()
+                    .gap(10)
+                    .children(|ui| self.status(ui, interactive));
+                interaction.near_end |= interaction.retry;
+                return interaction;
+            }
+
+            let hovered = ui.local("hovered-card", || None::<(Slot, Hit)>);
+            let mut frame = CardFrame {
+                covers,
+                later,
+                interactive,
+                hovered,
+                next_hover: None,
+                interaction,
+            };
+            let rows = len.div_ceil(layout.columns);
+            let header = usize::from(feature.is_some());
+            let count = header + rows + usize::from(self.next.is_some());
+            let uploads = Layout::uploads(ui.available_width(), ui.theme().text_scale);
+            let previews = feature.map(|f| f.uploads.len().min(uploads.columns));
+            let header_height = previews.map_or(0., |n| {
+                uploads.feature_height(n == 0) + layout.style.row_gap
+            });
+            let visible = self.position.visible(layout, header_height);
+            self.selection.constrain_header(previews);
+            let combined = matches!(self.feed, Feed::Search(_, SearchTab::All, _));
+            let dynamics = matches!(self.feed, Feed::Dynamics(_));
+            let render = |ui: &mut Ui<'_>, row: usize| {
+                if row == 0
+                    && let Some(feature) = feature
+                {
+                    frame.feature(ui, &mut self.preview, feature, uploads, &self.selection);
+                    return;
+                }
+                let row = row - header;
+                if row == rows {
+                    frame.interaction.near_end = dynamics && self.filter.is_none();
+                    frame.interaction.retry = ui
+                        .column()
+                        .w_fill()
+                        .h(layout.height)
+                        .items_center()
+                        .pt(12)
+                        .gap(8)
+                        .children(|ui| self.status(ui, interactive));
+                    return;
+                }
+                let start = row * layout.columns;
+                let end = (start + layout.columns).min(len);
+                ui.row()
+                    .w_fill()
+                    .when(dynamics, |row| row.justify_center().pb(16))
+                    .when(!dynamics, |row| row.h(layout.height))
+                    .items_start()
+                    .gap(layout.style.column_gap)
+                    .children(|ui| {
+                        for displayed in start..end {
+                            let index = self.item_index(displayed);
+                            let card = &self.items[index];
+                            let selected = (self.selection.header.is_none()
+                                && self.selection.index == Some(displayed))
+                            .then_some(self.selection.active);
+                            let footer_icon = match self.feed {
+                                Feed::Search(_, SearchTab::All | SearchTab::Video, _) => {
+                                    Some(IconName::Monitor)
+                                }
+                                Feed::Search(_, SearchTab::Bangumi | SearchTab::Film, _) => {
+                                    Some(IconName::Film)
+                                }
+                                Feed::Search(_, SearchTab::Live, _) => Some(IconName::Video),
+                                _ => None,
+                            };
+                            frame.draw(
+                                ui,
+                                &mut self.preview,
+                                layout,
+                                Cell {
+                                    slot: Slot::Item(index),
+                                    card,
+                                    selected,
+                                    footer_icon,
+                                    profile: matches!(self.feed, Feed::Following),
+                                    visible: visible.contains(&row),
+                                },
+                            );
+                        }
+                    });
+            };
+            let list = ui.list(count).fill();
+            let list = if combined || dynamics {
+                list.estimated_row_height(layout.height)
+                    .row_key(|row| row.checked_sub(header))
+                    .show(render)
+            } else {
+                list.row_height(layout.height).show(render)
+            };
+            let CardFrame {
+                mut interaction,
+                mut next_hover,
+                ..
+            } = frame;
+            if interaction.menu_open || !ui.window_focused() {
+                next_hover = None;
+            }
+            if hovered != next_hover {
+                ui.local_mut("hovered-card", || None, |hover| *hover = next_hover);
+                ui.request_repaint();
+            }
+            if self.position.columns != layout.columns
+                && let Some(index) = self.selection.index
+            {
+                self.selection.column = index % layout.columns;
+            }
+            self.position.update(ui, &list, layout, interactive, header);
+            let current = self.position.visible(layout, header_height);
+            if current != visible {
+                ui.request_repaint();
+            }
+            interaction.near_end |= interaction.retry
+                || len == 0
+                || (self.filter.is_none() && self.position.viewport > 0.0 && current.end >= rows);
+            if interactive && !interaction.menu_open && interaction.action.is_none() {
+                interaction.action = self.keyboard(ui, &list, layout.columns, feature, previews);
+            }
+            if interaction.menu_open || interaction.action.is_some() || !ui.window_focused() {
+                interaction.hovered = None;
+            }
+            interaction
+        })
+    }
+
+    fn status(&self, ui: &mut Ui<'_>, interactive: bool) -> bool {
+        let label = if let Some(error) = &self.error {
+            let message = ui.text(error).muted().truncate();
+            if interactive {
+                message.tooltip(error);
+            }
+            "重试"
+        } else if self.filter.is_some() && self.job.is_none() {
+            if self.displayed_len() == 0 {
+                ui.text("已加载的内容中没有匹配项").muted();
+            }
+            if self.next.is_none() {
+                return false;
+            }
+            "继续加载"
+        } else if self.next.is_none() {
+            ui.text(match &self.feed {
+                Feed::SpaceSearch(_, _, query) if !query.is_empty() => "未找到匹配的投稿",
+                Feed::Space(_) | Feed::SpaceSearch(..) => "暂无投稿",
+                Feed::Dynamics(_) => "暂无动态",
+                _ => "暂无内容",
+            })
+            .muted();
+            "重新加载"
+        } else if self.empty_pages >= MAX_EMPTY_PAGES {
+            ui.text("这几页没有新内容").muted();
+            "继续加载"
+        } else {
+            ui.text("正在加载…").muted();
+            return false;
+        };
+        ui.button(label).outline().disabled(!interactive).clicked()
+    }
+
+    fn keyboard(
+        &mut self,
+        ui: &mut Ui<'_>,
+        list: &Response,
+        columns: usize,
+        feature: Option<&Feature>,
+        previews: Option<usize>,
+    ) -> Option<Action> {
+        for key in ['i', 'h', 'j', 'k', 'l'] {
+            if ui.shortcut_pressed(Shortcut::new(key)) {
+                let count = self.displayed_len();
+                self.selection
+                    .move_focus(key, &self.position, count, columns, previews);
+                if self.selection.active {
+                    if self.selection.header.is_some() {
+                        ui.scroll_to_row(list, 0);
+                    } else if let Some(index) = self.selection.index {
+                        ui.scroll_to_row(list, index / columns + usize::from(feature.is_some()));
+                    }
+                }
+                ui.request_repaint();
+                return None;
+            }
+        }
+        if !self.selection.active {
+            return None;
+        }
+        let card = match self.selection.header {
+            Some(HeaderFocus::Owner) => &feature?.owner,
+            Some(HeaderFocus::Upload(index)) => feature?.uploads.get(index)?,
+            None => self.items.get(self.item_index(self.selection.index?))?,
+        };
+        if ui.shortcut_pressed(Shortcut::new('o').shift()) {
+            Some(Action::NewTab(card.target.clone()))
+        } else if ui.shortcut_pressed(Shortcut::new('o')) {
+            Some(Action::Open(card.target.clone()))
+        } else if ui.shortcut_pressed(Shortcut::new('a')) {
+            card.author.map(|mid| Action::Open(Target::Space(mid)))
+        } else if ui.shortcut_pressed(Shortcut::new('n')) {
+            queue(card)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Default)]
+struct Interaction {
+    action: Option<Action>,
+    hovered: Option<(Slot, u32)>,
+    menu_open: bool,
+    near_end: bool,
+    retry: bool,
+}
+
+impl Interaction {
+    fn handle(
+        &mut self,
+        ui: &mut Ui<'_>,
+        card: &Card,
+        response: Response,
+        hit: Option<Hit>,
+        later: LaterButton,
+    ) {
+        if response.clicked() || response.middle_clicked() {
+            let target = if hit == Some(Hit::Meta)
+                && matches!(card.target, Target::Video { .. })
+                && let Some(mid) = card.author
+            {
+                Target::Space(mid)
+            } else {
+                card.target.clone()
+            };
+            self.action = if response.middle_clicked() {
+                Some(Action::NewTab(target))
+            } else if hit == Some(Hit::Later) {
+                bvid(card)
+                    .filter(|_| !later.busy())
+                    .map(|id| Action::Later(id.to_owned()))
+            } else {
+                Some(Action::Open(target))
+            };
+        }
+        if let Some(choice) = ui
+            .context_menu(&response)
+            .children(|ui| menu(ui, card, later))
+        {
+            self.menu_open = true;
+            self.action = choice;
+        }
+    }
+}
+
+fn bvid(card: &Card) -> Option<&str> {
+    match &card.target {
+        Target::Video { bvid, .. } if bvid.starts_with("BV") && bvid.len() > 2 => Some(bvid),
+        _ => None,
+    }
+}
+
+fn queue(card: &Card) -> Option<Action> {
+    bvid(card)?;
+    Some(Action::Queue(card.title.clone(), card.target.clone()))
+}
+
+fn menu(ui: &mut Ui<'_>, card: &Card, later: LaterButton) -> Option<Action> {
+    let mut action = None;
+    if ui.menu_item("在新标签页打开").clicked() {
+        action = Some(Action::NewTab(card.target.clone()));
+    }
+    if let Some(mid) = card.author
+        && ui.menu_item("打开 UP 主空间").clicked()
+    {
+        action = Some(Action::Open(Target::Space(mid)));
+    }
+    if let Some(id) = bvid(card) {
+        if ui.menu_item(later.label()).disabled(later.busy()).clicked() {
+            action = Some(Action::Later(id.to_owned()));
+        }
+        if ui.menu_item("加入播放列表").clicked() {
+            action = queue(card);
+        }
+    }
+    action
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hit {
+    Cover,
+    Later,
+    Title,
+    Meta,
+    Body,
+}
+
+struct Cell<'a> {
+    slot: Slot,
+    card: &'a Card,
+    selected: Option<bool>,
+    footer_icon: Option<IconName>,
+    profile: bool,
+    visible: bool,
+}
+
+struct CardFrame<'a> {
+    covers: &'a mut Covers,
+    later: &'a WatchLater,
+    interactive: bool,
+    hovered: Option<(Slot, Hit)>,
+    next_hover: Option<(Slot, Hit)>,
+    interaction: Interaction,
+}
+
+impl CardFrame<'_> {
+    fn feature(
+        &mut self,
+        ui: &mut Ui<'_>,
+        preview: &mut Preview,
+        feature: &Feature,
+        layout: Layout,
+        selection: &Selection,
+    ) {
+        let t = ui.theme();
+        let border = if selection.header == Some(HeaderFocus::Owner) {
+            if selection.active {
+                t.accent
+            } else {
+                t.accent.alpha(0.4)
+            }
+        } else {
+            t.border
+        };
+        let empty = feature.uploads.is_empty();
+        let height = layout.feature_height(empty);
+        ui.column()
+            .w_fill()
+            .h(height + CardStyle::LARGE.row_gap)
+            .pb(CardStyle::LARGE.row_gap)
+            .children(|ui| {
+                ui.column()
+                    .w_fill()
+                    .h(height)
+                    .px(17)
+                    .pt(17)
+                    .pb(15)
+                    .gap(16)
+                    .rounded(6)
+                    .border(1, border)
+                    .children(|ui| {
+                        let profile = feature.profile(ui, self.covers);
+                        if !empty {
+                            ui.row()
+                                .w_fill()
+                                .h(layout.height)
+                                .gap(layout.style.column_gap)
+                                .children(|ui| {
+                                    for (index, card) in
+                                        feature.uploads.iter().take(layout.columns).enumerate()
+                                    {
+                                        let mut hash = DefaultHasher::new();
+                                        bvid(card).hash(&mut hash);
+                                        let slot = Slot::Upload {
+                                            index,
+                                            video: hash.finish(),
+                                        };
+                                        self.draw(
+                                            ui,
+                                            preview,
+                                            layout,
+                                            Cell {
+                                                slot,
+                                                card,
+                                                footer_icon: None,
+                                                profile: false,
+                                                visible: true,
+                                                selected: (selection.header
+                                                    == Some(HeaderFocus::Upload(index)))
+                                                .then_some(selection.active),
+                                            },
+                                        );
+                                    }
+                                });
+                        }
+                        let more = feature.more(ui);
+                        if self.interactive
+                            && let Some(action) = profile.or(more)
+                        {
+                            self.interaction.action = Some(action);
+                        }
+                    });
+            });
+    }
+
+    fn draw(&mut self, ui: &mut Ui<'_>, preview: &mut Preview, layout: Layout, cell: Cell<'_>) {
+        let Cell {
+            slot,
+            card,
+            selected,
+            footer_icon,
+            profile,
+            visible,
+        } = cell;
+        ui.key((slot, self.interactive), |ui| {
+            let later = bvid(card).map_or(LaterButton::Add, |id| self.later.button(id));
+            if let Some(row) = card.row.as_deref() {
+                let response = match row {
+                    CardRow::Dynamic(post) => post.ui(ui, self.covers, card, selected),
+                    _ => Some(search::row(
+                        ui,
+                        self.covers,
+                        card,
+                        layout.height - layout.style.row_gap,
+                        selected,
+                    )),
+                };
+                if self.interactive
+                    && let Some(response) = response
+                {
+                    self.interaction.handle(ui, card, response, None, later);
+                }
+                return;
+            }
+            let pixels = layout.pixels(ui);
+            let frame = preview.frame(ui, slot);
+            let hit = self.hovered.filter(|(i, _)| *i == slot).map(|(_, hit)| hit);
+            let view = CardView {
+                selected,
+                later,
+                profile,
+                footer_icon,
+                hit: hit.filter(|_| self.interactive),
+                interactive: self.interactive,
+                playing: frame.is_some(),
+                bitmap: frame.or_else(|| {
+                    if !visible {
+                        return None;
+                    }
+                    if profile {
+                        self.covers.profile(ui, &card.cover, pixels * 9 / 16)
+                    } else {
+                        self.covers.get(ui, &card.cover, pixels)
+                    }
+                }),
+            };
+            let response = layout.card(ui, card, view);
+            if !self.interactive {
+                return;
+            }
+            let mut hit = None;
+            if response.hovered()
+                && let Some((x, y)) = ui.pointer()
+            {
+                let rect = response.rect();
+                let scale = ui.subtree_scale();
+                let part = layout.hit(card, (x - rect.x) / scale, (y - rect.y) / scale);
+                hit = Some(part);
+                self.next_hover = Some((slot, part));
+                if part == Hit::Cover && bvid(card).is_some() && !response.pressed() {
+                    self.interaction.hovered = Some((slot, pixels));
+                }
+            }
+            self.interaction.handle(ui, card, response, hit, later);
+        });
+    }
+}
+
+struct CardView {
+    selected: Option<bool>,
+    later: LaterButton,
+    profile: bool,
+    interactive: bool,
+    footer_icon: Option<IconName>,
+    playing: bool,
+    hit: Option<Hit>,
+    bitmap: Option<Bitmap>,
+}
+
+const LATER_SIZE: f32 = 28.;
+const INSET: f32 = 8.;
+
+#[derive(Clone, Copy)]
+struct CardStyle {
+    column_gap: f32,
+    row_gap: f32,
+    title_size: f32,
+    title_line: f32,
+    title_lines: u32,
+    meta_size: f32,
+    meta_line: f32,
+    meta_gap: f32,
+    footer: bool,
+}
+
+impl CardStyle {
+    const STANDARD: Self = Self {
+        column_gap: COLUMN_GAP,
+        row_gap: ROW_GAP,
+        title_size: 13.,
+        title_line: TITLE_LINE,
+        title_lines: 2,
+        meta_size: 11.,
+        meta_line: META_LINE,
+        meta_gap: BODY_GAP,
+        footer: true,
+    };
+
+    const LARGE: Self = Self {
+        column_gap: 16.,
+        row_gap: 24.,
+        title_size: 14.,
+        title_line: 22.5,
+        title_lines: 2,
+        meta_size: 12.,
+        meta_line: 18.,
+        meta_gap: 4.,
+        footer: true,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct Layout {
+    style: CardStyle,
+    columns: usize,
+    width: f32,
+    cover_height: f32,
+    title_height: f32,
+    height: f32,
+}
+
+pub(crate) fn collection_layout(ui: &mut Ui<'_>, directory: bool) -> (usize, f32, f32) {
+    let minimum = if directory { 260. } else { 200. };
+    let layout = Layout::sized(
+        ui.available_width(),
+        ui.theme().text_scale,
+        minimum,
+        minimum,
+        CardStyle::LARGE,
+    );
+    (layout.columns, layout.width, layout.height)
+}
+
+impl Layout {
+    fn for_feed(available: f32, text_scale: f32, feed: &Feed) -> Self {
+        let (minimum, style) = match feed {
+            Feed::Folders | Feed::CollectedFolders => (
+                260.,
+                CardStyle {
+                    title_lines: 1,
+                    ..CardStyle::LARGE
+                },
+            ),
+            Feed::Dynamics(_) => {
+                return Self {
+                    style: CardStyle::LARGE,
+                    columns: 1,
+                    width: available.min(840.),
+                    cover_height: 90.,
+                    title_height: 45.,
+                    height: 224. * text_scale.max(1.),
+                };
+            }
+            Feed::Search(_, SearchTab::User | SearchTab::Article, _) => {
+                return Self {
+                    style: CardStyle::LARGE,
+                    columns: 1,
+                    width: available,
+                    cover_height: 72.,
+                    title_height: 20.,
+                    height: 96. * text_scale.max(1.) + CardStyle::LARGE.row_gap,
+                };
+            }
+            _ if feed.is_mine() || feed.is_search() || feed.space_mid().is_some() => {
+                (200., CardStyle::LARGE)
+            }
+            _ => return Self::new(available, text_scale),
+        };
+        Self::sized(available, text_scale, minimum, minimum, style)
+    }
+
+    fn uploads(available: f32, text_scale: f32) -> Self {
+        Self::sized(
+            (available - 34.).max(1.),
+            text_scale,
+            200.,
+            200.,
+            CardStyle {
+                row_gap: 0.,
+                title_lines: 1,
+                title_line: 22.,
+                meta_gap: 0.,
+                footer: false,
+                ..CardStyle::LARGE
+            },
+        )
+    }
+
+    fn new(available: f32, text_scale: f32) -> Self {
+        Self::sized(
+            available,
+            text_scale,
+            MIN_COVER,
+            WIDE_MIN_COVER,
+            CardStyle::STANDARD,
+        )
+    }
+
+    fn sized(available: f32, text_scale: f32, minimum: f32, wide: f32, style: CardStyle) -> Self {
+        let gap = style.column_gap;
+        let count =
+            |minimum: f32| ((available + gap) / (minimum * text_scale.max(1.) + gap)) as usize;
+        let columns = count(minimum).clamp(1, 6).max(count(wide));
+        let width = ((available - gap * (columns - 1) as f32) / columns as f32).max(1.0);
+        let cover_height = (width * 9.0 / 16.0).max(1.0);
+        let cover_height = if style.footer {
+            cover_height.round()
+        } else {
+            cover_height
+        };
+        let title_height = (style.title_lines as f32 * style.title_line * text_scale).ceil();
+        let height = cover_height
+            + BODY_GAP
+            + title_height
+            + style.meta_gap
+            + if style.footer {
+                (style.meta_line * text_scale).ceil()
+            } else {
+                0.
+            }
+            + style.row_gap;
+        Self {
+            style,
+            columns,
+            width,
+            cover_height,
+            title_height,
+            height,
+        }
+    }
+
+    fn feature_height(self, empty: bool) -> f32 {
+        let chrome = 2. * 16. + 64. + 16. + 28.;
+        if empty {
+            chrome
+        } else {
+            chrome + 16. + self.height
+        }
+    }
+
+    fn pixels(self, ui: &Ui<'_>) -> u32 {
+        (self.width * ui.scale_factor() * ui.subtree_scale()).ceil() as u32
+    }
+
+    fn title_range(self) -> std::ops::Range<f32> {
+        let top = self.cover_height + BODY_GAP;
+        top..top + self.title_height
+    }
+
+    fn hit(self, card: &Card, x: f32, y: f32) -> Hit {
+        if (0.0..self.cover_height).contains(&y) {
+            if bvid(card).is_some()
+                && (INSET..INSET + LATER_SIZE).contains(&(self.width - x))
+                && (INSET..INSET + LATER_SIZE).contains(&y)
+            {
+                return Hit::Later;
+            }
+            Hit::Cover
+        } else if self.title_range().contains(&y) {
+            Hit::Title
+        } else if !card.subtitle.is_empty()
+            && (self.title_range().end + self.style.meta_gap..self.height - self.style.row_gap)
+                .contains(&y)
+        {
+            Hit::Meta
+        } else {
+            Hit::Body
+        }
+    }
+
+    fn loading(self, ui: &mut Ui<'_>) {
+        ui.column()
+            .fill()
+            .overflow_hidden()
+            .gap(self.style.row_gap)
+            .children(|ui| {
+                for _ in 0..2 {
+                    ui.row()
+                        .w_fill()
+                        .h(self.height - self.style.row_gap)
+                        .gap(self.style.column_gap)
+                        .children(|ui| {
+                            for _ in 0..self.columns {
+                                ui.column().w(self.width).gap(BODY_GAP).children(|ui| {
+                                    for (width, height) in [
+                                        (self.width, self.cover_height),
+                                        (self.width * 0.75, 16.),
+                                        (self.width / 3., 12.),
+                                    ] {
+                                        ui.skeleton()
+                                            .size(width, height)
+                                            .rounded(COVER_RADIUS)
+                                            .children(|_| {});
+                                    }
+                                });
+                            }
+                        });
+                }
+            });
+    }
+
+    fn card(self, ui: &mut Ui<'_>, card: &Card, view: CardView) -> Response {
+        let CardView {
+            selected,
+            later,
+            profile,
+            interactive,
+            footer_icon,
+            playing,
+            hit,
+            bitmap,
+        } = view;
+        let title_color = if hit == Some(Hit::Title) {
+            PINK
+        } else {
+            ui.theme().foreground
+        };
+        let (_, response) = ui
+            .column()
+            .size(self.width, self.height - self.style.row_gap)
+            .gap(0)
+            .children_with_response(|ui| {
+                ui.stack()
+                    .size(self.width, self.cover_height)
+                    .rounded(COVER_RADIUS)
+                    .overflow_hidden()
+                    .bg_muted()
+                    .children(|ui| {
+                        if profile {
+                            ui.column().fill().center().children(|ui| {
+                                let avatar =
+                                    ui.avatar(&card.title).size(self.cover_height.min(96.));
+                                if let Some(bitmap) = &bitmap {
+                                    avatar.image(bitmap);
+                                }
+                            });
+                        } else if let Some(bitmap) = bitmap {
+                            ui.image(&bitmap)
+                                .size(self.width, self.cover_height)
+                                .alt(&card.title);
+                        }
+                        let over_cover = matches!(hit, Some(Hit::Cover | Hit::Later));
+                        if over_cover && !playing && !profile {
+                            ui.column()
+                                .fill()
+                                .center()
+                                .bg(Color::hex(0).alpha(0.28))
+                                .children(|ui| {
+                                    if matches!(card.target, Target::Season(_) | Target::Live(_)) {
+                                        ui.column()
+                                            .size(40, 40)
+                                            .rounded_full()
+                                            .center()
+                                            .bg(Color::hex(0xffffff).alpha(0.92))
+                                            .children(|ui| {
+                                                ui.icon(IconName::Play)
+                                                    .size(18)
+                                                    .text_color(Color::hex(0).alpha(0.72));
+                                            });
+                                    }
+                                });
+                        }
+                        if let Some(overlay) = &card.overlay {
+                            cover_overlay(ui, overlay, self.style);
+                        }
+                        if over_cover && bvid(card).is_some() {
+                            ui.row()
+                                .w_fill()
+                                .self_start()
+                                .justify_end()
+                                .pt(INSET)
+                                .pr(INSET)
+                                .children(|ui| {
+                                    ui.column()
+                                        .size(LATER_SIZE, LATER_SIZE)
+                                        .rounded(COVER_RADIUS)
+                                        .center()
+                                        .bg(Color::hex(0).alpha(0.55))
+                                        .children(|ui| {
+                                            ui.icon(later.icon()).size(18).text_color(
+                                                if hit == Some(Hit::Later)
+                                                    || later == LaterButton::Remove
+                                                {
+                                                    PINK
+                                                } else {
+                                                    Color::hex(0xffffff)
+                                                },
+                                            );
+                                        });
+                                });
+                        }
+                        if let Some(active) = selected {
+                            let color = if active { PINK } else { PINK.alpha(0.4) };
+                            ui.column()
+                                .fill()
+                                .rounded(COVER_RADIUS)
+                                .border(1.5, color)
+                                .children(|_| {});
+                        }
+                    });
+                ui.column()
+                    .w_fill()
+                    .h(BODY_GAP + self.title_height + self.style.meta_gap)
+                    .pt(BODY_GAP)
+                    .pb(self.style.meta_gap)
+                    .overflow_hidden()
+                    .children(|ui| {
+                        ui.text(&card.title)
+                            .w_fill()
+                            .text_size(self.style.title_size)
+                            .line_height(self.style.title_line)
+                            .text_color(title_color)
+                            .line_clamp(self.style.title_lines);
+                    });
+                if !self.style.footer {
+                    return;
+                }
+                let color = if hit == Some(Hit::Meta) {
+                    PINK
+                } else {
+                    ui.theme().muted_foreground
+                };
+                if let Some(icon) = footer_icon.filter(|_| !card.subtitle.is_empty()) {
+                    ui.row()
+                        .w_fill()
+                        .gap(4)
+                        .items_center()
+                        .text_color(color)
+                        .children(|ui| {
+                            if icon == IconName::Monitor {
+                                ui.stack().size(12, 12).center().children(|ui| {
+                                    ui.icon(IconName::Monitor).size(12);
+                                    ui.icon(IconName::Play).size(5);
+                                });
+                            } else {
+                                ui.icon(icon).size(12);
+                            }
+                            ui.text(&card.subtitle)
+                                .w_fill()
+                                .text_size(self.style.meta_size)
+                                .line_height(self.style.meta_line)
+                                .truncate();
+                        });
+                } else {
+                    ui.text(&card.subtitle)
+                        .w_fill()
+                        .text_size(self.style.meta_size)
+                        .line_height(self.style.meta_line)
+                        .text_color(color)
+                        .truncate();
+                }
+            });
+        if interactive && response.hovered() {
+            ui.set_cursor(CursorIcon::Pointer);
+            let label = match hit {
+                Some(Hit::Later) => later.label(),
+                Some(Hit::Meta) => &card.subtitle,
+                _ => &card.title,
+            };
+            ui.tooltip(&response, label);
+        }
+        response
+    }
+}
+
+fn cover_overlay(ui: &mut Ui<'_>, overlay: &CardOverlay, style: CardStyle) {
+    if let Some(badge) = &overlay.badge {
+        ui.row()
+            .self_start()
+            .justify_self_start()
+            .pt(INSET)
+            .pl(INSET)
+            .children(|ui| {
+                ui.row()
+                    .bg(PINK)
+                    .rounded(COVER_RADIUS)
+                    .px(7)
+                    .py(3)
+                    .children(|ui| {
+                        ui.text(badge)
+                            .text_size(11)
+                            .text_color(Color::hex(0xffffff))
+                            .truncate();
+                    });
+            });
+    }
+    if overlay.leading.is_none() && overlay.secondary.is_none() && overlay.trailing.is_empty() {
+        return;
+    }
+    let black = Color::hex(0);
+    ui.row()
+        .w_fill()
+        .self_end()
+        .px(7)
+        .pt(14)
+        .pb(4)
+        .gap(4)
+        .bg_gradient(Gradient::linear(180.0, black.alpha(0.0), black.alpha(0.75)))
+        .text_color(Color::hex(0xffffff))
+        .text_size(style.meta_size)
+        .line_height(style.meta_line)
+        .children(|ui| {
+            ui.row().w_fill().gap(8).overflow_hidden().children(|ui| {
+                for (icon, label) in overlay.leading.iter().chain(&overlay.secondary) {
+                    ui.row().gap(3).children(|ui| {
+                        ui.icon(*icon).size(12);
+                        ui.text(label).truncate();
+                    });
+                }
+            });
+            if !overlay.trailing.is_empty() {
+                ui.text(&overlay.trailing).truncate();
+            }
+        });
+}
+
+#[derive(Default)]
+struct Position {
+    viewport: f32,
+    first: usize,
+    within: f32,
+    on_header: bool,
+    columns: usize,
+    height: f32,
+}
+
+impl Position {
+    fn visible(&self, layout: Layout, header_height: f32) -> std::ops::Range<usize> {
+        let start = self.first / layout.columns;
+        let header = if self.on_header { header_height } else { 0. };
+        let rows = ((self.viewport + self.within - header) / layout.height).ceil() as usize;
+        start..start + rows.max(usize::from(header == 0.))
+    }
+
+    fn update(
+        &mut self,
+        ui: &mut Ui<'_>,
+        list: &Response,
+        layout: Layout,
+        interactive: bool,
+        header: usize,
+    ) {
+        // CPUI discards scroll state when the list is absent from a layout pass.
+        let metrics = ui.scroll_metrics(list);
+        if self.columns == 0 {
+            self.on_header = header > 0;
+        }
+        self.viewport = metrics.map_or(0., |m| m.viewport);
+        if metrics.is_none() {
+            ui.request_repaint();
+        }
+        // CPUI still accepts wheel input in disabled scopes; keep the saved anchor under overlays.
+        if !interactive
+            || metrics.is_none()
+            || self.columns != layout.columns
+            || self.height != layout.height
+        {
+            if self.columns != 0 {
+                if self.height != layout.height {
+                    self.within *= layout.height / self.height;
+                }
+                let row = if self.on_header {
+                    0
+                } else {
+                    self.first / layout.columns + header
+                };
+                ui.set_top_row(list, row, self.within);
+            }
+        } else {
+            let (row, within) = ui.top_row(list);
+            self.on_header = row < header;
+            self.first = row.saturating_sub(header) * layout.columns;
+            self.within = within;
+        }
+        self.columns = layout.columns;
+        self.height = layout.height;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeaderFocus {
+    Owner,
+    Upload(usize),
+}
+
+impl HeaderFocus {
+    fn above(column: usize, uploads: usize) -> Self {
+        match uploads.checked_sub(1) {
+            Some(last) => Self::Upload(column.min(last)),
+            None => Self::Owner,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Selection {
+    active: bool,
+    header: Option<HeaderFocus>,
+    index: Option<usize>,
+    column: usize,
+}
+
+impl Selection {
+    fn constrain_header(&mut self, previews: Option<usize>) {
+        match (self.header, previews) {
+            (Some(_), None) => self.header = None,
+            (Some(HeaderFocus::Upload(i)), Some(n)) if i >= n => {
+                self.header = Some(HeaderFocus::above(i, n));
+            }
+            _ => {}
+        }
+    }
+
+    fn move_focus(
+        &mut self,
+        key: char,
+        position: &Position,
+        count: usize,
+        columns: usize,
+        previews: Option<usize>,
+    ) {
+        if let Some(uploads) = previews {
+            if key == 'i' && (self.header.is_some() || (self.index.is_none() && position.on_header))
+            {
+                self.active = !self.active;
+                self.header.get_or_insert(HeaderFocus::Owner);
+                return;
+            }
+            if self.active {
+                if let Some(focus) = self.header {
+                    match (focus, key) {
+                        (HeaderFocus::Owner, 'j') if uploads > 0 => {
+                            self.header = Some(HeaderFocus::Upload(0))
+                        }
+                        (HeaderFocus::Upload(i), 'h') if i > 0 => {
+                            self.header = Some(HeaderFocus::Upload(i - 1))
+                        }
+                        (HeaderFocus::Upload(i), 'l') if i + 1 < uploads => {
+                            self.header = Some(HeaderFocus::Upload(i + 1))
+                        }
+                        (HeaderFocus::Upload(_), 'k') => self.header = Some(HeaderFocus::Owner),
+                        (_, 'j') if count > 0 => {
+                            let col = match focus {
+                                HeaderFocus::Owner => 0,
+                                HeaderFocus::Upload(i) => i,
+                            };
+                            self.header = None;
+                            self.column = col.min(columns - 1);
+                            self.index = Some(self.column.min(count - 1));
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                if key == 'k'
+                    && let Some(i) = self.index.filter(|i| *i < columns)
+                {
+                    self.header = Some(HeaderFocus::above(i, uploads));
+                    self.index = None;
+                    return;
+                }
+            }
+        }
+        self.navigate(key, position.first, count, columns);
+    }
+
+    fn navigate(&mut self, key: char, first: usize, count: usize, columns: usize) {
+        let Some(last) = count.checked_sub(1) else {
+            *self = Self::default();
+            return;
+        };
+        if key == 'i' {
+            self.active = !self.active;
+        }
+        if !self.active {
+            return;
+        }
+        let Some(index) = self.index.filter(|&index| index < count) else {
+            let index = first.min(last);
+            self.index = Some(index);
+            self.column = index % columns;
+            return;
+        };
+        let row = index / columns;
+        let col = index % columns;
+        let next = match key {
+            'h' if col > 0 => index - 1,
+            'l' if col + 1 < columns && index < last => index + 1,
+            'j' if row < last / columns => ((row + 1) * columns + self.column).min(last),
+            'k' if row > 0 => (row - 1) * columns + self.column,
+            _ => return,
+        };
+        if matches!(key, 'h' | 'l') {
+            self.column = next % columns;
+        }
+        self.index = Some(next);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn card(title: &str, target: Target) -> Card {
+        Card {
+            title: title.into(),
+            subtitle: String::new(),
+            cover: String::new(),
+            target,
+            author: None,
+            row: None,
+            overlay: None,
+        }
+    }
+
+    fn video(id: &str, cid: u64) -> Card {
+        card(
+            "视频",
+            Target::Video {
+                bvid: id.into(),
+                cid,
+                start: None,
+            },
+        )
+    }
+
+    fn more(items: Vec<Card>) -> Page {
+        Page {
+            items,
+            next: Some(Cursor::default()),
+        }
+    }
+
+    #[test]
+    fn deduplicates_the_first_page_and_appends_in_order() {
+        let mut grid = Grid::new(Feed::Recommend);
+        let first = video("BV1", 7);
+        let second = video("BV2", 8);
+        grid.finish(Ok(more(vec![first.clone(), video("BV1", 0)])));
+        assert_eq!(grid.items.len(), 1);
+        grid.finish(Ok(Page {
+            items: vec![video("BV1", 9), second.clone(), second.clone()],
+            next: None,
+        }));
+        assert_eq!(grid.items, [first, second]);
+        assert!(grid.seen.is_empty());
+        assert!(grid.request_cursor(false).is_none());
+    }
+
+    #[test]
+    fn filtering_matches_titles_and_authors_and_only_pages_on_request() {
+        let mut grid = Grid::new(Feed::History);
+        let mut title = video("BV1", 1);
+        title.title = "Rust 入门".into();
+        let mut author = video("BV3", 3);
+        author.subtitle = "学习 RUST · 11-9".into();
+        grid.finish(Ok(more(vec![title.clone(), video("BV2", 2)])));
+        let cursor = grid.next.clone();
+        grid.set_filter("  RuSt  ");
+        assert_eq!(grid.filter(), "RuSt");
+        assert_eq!(grid.displayed_len(), 1);
+        assert_eq!(grid.item_index(0), 0);
+        assert!(grid.request_cursor(false).is_none());
+        assert_eq!(grid.request_cursor(true), cursor);
+        grid.finish(Ok(more(vec![title, author])));
+        assert_eq!(grid.displayed_len(), 2);
+        assert_eq!(grid.item_index(1), 2);
+        assert!(grid.request_cursor(false).is_none());
+        grid.set_filter("11-9");
+        assert_eq!(grid.displayed_len(), 0);
+        assert!(grid.request_cursor(false).is_none());
+        assert_eq!(grid.request_cursor(true), cursor);
+        grid.finish(Err("失败".into()));
+        assert!(grid.request_cursor(false).is_none());
+        assert_eq!(grid.request_cursor(true), cursor);
+        grid.finish(Ok(more(vec![video("BV4", 4)])));
+        assert!(grid.request_cursor(false).is_none());
+        grid.set_filter("  ");
+        assert_eq!(grid.filter(), "");
+        assert_eq!(grid.displayed_len(), 4);
+        assert_eq!(grid.item_index(1), 1);
+        assert_eq!(grid.request_cursor(false), cursor);
+    }
+
+    #[test]
+    fn removing_watch_later_rows_keeps_the_filtered_selection_on_the_same_video() {
+        let mut grid = Grid::new(Feed::WatchLater);
+        let mut hidden = video("BV2", 2);
+        hidden.title = "未匹配".into();
+        grid.finish(Ok(Page {
+            items: vec![video("BV1", 1), hidden, video("BV3", 3)],
+            next: None,
+        }));
+        grid.set_filter("视频");
+        grid.selection.navigate('i', 1, 2, 3);
+        for id in ["BV2", "BV1"] {
+            grid.remove_later(id);
+            let selected = grid.selection.index.unwrap_or_default();
+            assert_eq!(bvid(&grid.items[grid.item_index(selected)]), Some("BV3"));
+            assert!(grid.selection.active && grid.next.is_none());
+        }
+        grid.remove_later("BV3");
+        assert_eq!(grid.displayed_len(), 0);
+        assert_eq!(grid.filter(), "视频");
+        assert!(!grid.selection.active);
+    }
+
+    #[test]
+    fn reloading_a_filtered_feed_fetches_only_the_first_page_automatically() {
+        let mut grid = Grid::new(Feed::History);
+        grid.finish(Ok(more(vec![video("BV1", 1)])));
+        grid.set_filter("新内容");
+        grid.reload();
+        assert_eq!(grid.filter(), "新内容");
+        assert_eq!(grid.request_cursor(false), Some(Cursor::default()));
+        grid.finish(Ok(more(vec![])));
+        assert!(grid.request_cursor(false).is_none());
+        assert!(grid.request_cursor(true).is_some());
+    }
+
+    #[test]
+    fn local_filters_skip_folder_counts_and_following_signatures() {
+        for (feed, target, title, meta, expected) in [
+            (Feed::Folders, Target::Folder(1), "收藏", "42 个内容", 0),
+            (
+                Feed::CollectedFolders,
+                Target::Folder(1),
+                "收藏",
+                "作者42 · 5 个内容",
+                1,
+            ),
+            (Feed::Following, Target::Space(2), "UP42", "签名", 1),
+            (Feed::Following, Target::Space(2), "UP", "签名42", 0),
+            (
+                Feed::Dynamics(2),
+                Target::Space(2),
+                "动态",
+                "作者42 · 今天",
+                1,
+            ),
+            (
+                Feed::WatchLater,
+                video("BV42", 3).target,
+                "稍后再看",
+                "作者42",
+                1,
+            ),
+        ] {
+            let mut grid = Grid::new(feed);
+            let mut item = card(title, target);
+            item.subtitle = meta.into();
+            grid.set_filter("42");
+            grid.finish(Ok(Page {
+                items: vec![item],
+                next: None,
+            }));
+            assert_eq!(grid.displayed_len(), expected, "{:?}", grid.feed());
+            assert!(grid.request_cursor(true).is_none());
+        }
+    }
+
+    #[test]
+    fn distinct_posts_can_link_to_the_same_author() {
+        let mut grid = Grid::new(Feed::Dynamics(42));
+        let first = card("第一条", Target::Space(42));
+        let second = card("第二条", Target::Space(42));
+        grid.finish(Ok(more(vec![first.clone(), first.clone(), second.clone()])));
+        assert_eq!(grid.items, [first, second]);
+    }
+
+    #[test]
+    fn errors_and_repeated_empty_pages_wait_for_explicit_retry() {
+        let mut grid = Grid::new(Feed::History);
+        let item = video("BV1", 1);
+        grid.finish(Ok(more(vec![item.clone()])));
+        let cursor = grid.next.clone();
+        grid.finish(Err("失败".into()));
+        assert!(grid.request_cursor(false).is_none());
+        assert_eq!(grid.request_cursor(true), cursor);
+        assert!(grid.error.is_none());
+        grid.finish(Ok(more(vec![])));
+        assert!(grid.request_cursor(false).is_some());
+        grid.finish(Ok(more(vec![item.clone()])));
+        assert!(grid.request_cursor(false).is_none());
+        assert_eq!(grid.items, [item]);
+        assert!(grid.request_cursor(true).is_some());
+        grid.finish(Ok(more(vec![video("BV2", 2)])));
+        assert!(grid.request_cursor(false).is_some());
+    }
+
+    #[test]
+    fn only_bv_videos_can_be_queued_or_saved() {
+        let item = video("BV42", 99);
+        assert!(matches!(queue(&item), Some(Action::Queue(title, target))
+            if title == item.title && target == item.target));
+        for other in [card("用户", Target::Space(42)), video("av42", 0)] {
+            assert!(bvid(&other).is_none());
+            assert!(queue(&other).is_none());
+        }
+    }
+
+    #[test]
+    fn geometry_fills_the_row_and_keeps_a_widescreen_cover() {
+        assert_eq!(Layout::new(0.0, 1.0).columns, 1);
+        assert_eq!(Layout::new(365.0, 1.0).columns, 1);
+        assert_eq!(Layout::new(366.0, 1.0).columns, 2);
+        let layout = Layout::new(1134.0, 1.0);
+        assert_eq!(layout.columns, 6);
+        assert_eq!(Layout::new(1425., 1.).columns, 6);
+        assert_eq!(Layout::new(1500., 1.).columns, 7);
+        assert!((layout.width * 6.0 + COLUMN_GAP * 5.0 - 1134.0).abs() < 0.01);
+        assert_eq!(layout.cover_height, 100.0);
+        assert_eq!(layout.title_range(), 108.0..146.0);
+        assert_eq!(layout.height, 186.0);
+        assert!(Layout::new(1134.0, 1.5).height > layout.height);
+    }
+
+    #[test]
+    fn visible_rows_exclude_virtual_list_overscan() {
+        let layout = Layout::new(1134., 1.);
+        let mut position = Position {
+            first: 12,
+            viewport: layout.height * 2.,
+            ..Position::default()
+        };
+        assert_eq!(position.visible(layout, 0.), 2..4);
+        position.within = 1.;
+        assert_eq!(position.visible(layout, 0.), 2..5);
+        assert_eq!(Layout::for_feed(1134., 1., &Feed::Folders).columns, 4);
+        assert_eq!(Layout::for_feed(1134., 1., &Feed::Popular).columns, 6);
+        assert!(Layout::new(1134., 1.5).columns < layout.columns);
+    }
+
+    struct TestGrid {
+        grid: Grid,
+        search: search::Summary,
+        covers: Covers,
+        interactive: bool,
+        interaction: Interaction,
+        actions: Vec<Action>,
+        retries: usize,
+    }
+
+    impl TestGrid {
+        fn new(grid: Grid) -> anyhow::Result<Self> {
+            Ok(Self {
+                grid,
+                search: search::Summary::default(),
+                covers: Covers::new()?,
+                interactive: true,
+                interaction: Interaction::default(),
+                actions: Vec::new(),
+                retries: 0,
+            })
+        }
+    }
+
+    impl cpui::App for TestGrid {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.interaction = self.grid.show(
+                ui,
+                &mut self.covers,
+                &WatchLater::default(),
+                self.search.feature(self.grid.feed()),
+                self.interactive,
+            );
+            // CPUI may rebuild after consuming the click in an earlier pass of this frame.
+            self.actions.extend(self.interaction.action.take());
+            if self.interaction.retry {
+                assert!(self.interaction.near_end);
+                self.retries += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn watch_later_removal_keeps_a_scrolled_grid_and_its_selection() -> anyhow::Result<()> {
+        let mut grid = Grid::new(Feed::WatchLater);
+        grid.finish(Ok(Page {
+            items: (0..60).map(|i| video(&format!("BV{i}"), i)).collect(),
+            next: None,
+        }));
+        grid.set_filter("视频");
+        let mut app = TestGrid::new(grid)?;
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut screen = cpui::Offscreen::new(1134.4, 320., 1.25)?;
+        ctx.frame(&mut screen, &mut app);
+        for key in ['i', 'j', 'j', 'j', 'l'] {
+            ctx.input.push_shortcut(Shortcut::new(key));
+            ctx.frame(&mut screen, &mut app);
+        }
+        ctx.frame(&mut screen, &mut app);
+        let first = app.grid.position.first;
+        assert!(first > 0);
+        let selected = 3 * app.grid.position.columns + 1;
+        assert_eq!(app.grid.selection.index, Some(selected));
+        let target = app.grid.items[selected].target.clone();
+        app.grid.remove_later("BV0");
+        ctx.frame(&mut screen, &mut app);
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.grid.position.first, first);
+        ctx.input.push_shortcut(Shortcut::new('o'));
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.actions, [Action::Open(target)]);
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_footer_and_empty_state_only_load_on_explicit_click() -> anyhow::Result<()> {
+        let mut grid = Grid::new(Feed::WatchLater);
+        grid.finish(Ok(more(vec![video("BV1", 1)])));
+        let mut app = TestGrid::new(grid)?;
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut screen = cpui::Offscreen::new(1134.4, 320., 1.25)?;
+        let row = Layout::for_feed(1134.4, 1., &Feed::WatchLater).height;
+        for (filter, y) in [("视频", row + 28.), ("无匹配", 175.)] {
+            app.grid.set_filter(filter);
+            app.retries = 0;
+            ctx.input.pointer = Some((567., y));
+            for interactive in [false, true] {
+                app.interactive = interactive;
+                ctx.frame(&mut screen, &mut app);
+                ctx.frame(&mut screen, &mut app);
+                assert!(!app.interaction.near_end);
+                assert_eq!(app.retries, 0);
+                ctx.input.pressed = true;
+                ctx.input.down = true;
+                ctx.frame(&mut screen, &mut app);
+                ctx.input.pressed = false;
+                ctx.input.down = false;
+                ctx.input.released = true;
+                ctx.frame(&mut screen, &mut app);
+                assert_eq!(app.retries, usize::from(interactive), "{filter}");
+                assert!(app.actions.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_grid_uses_source_indices_and_ignores_overlay_input() -> anyhow::Result<()> {
+        let mut grid = Grid::new(Feed::History);
+        let mut items: Vec<_> = (0..60).map(|i| video(&format!("BV{i}"), i)).collect();
+        items[7].title = "匹配一".into();
+        items[25].subtitle = "匹配二 · 12-28".into();
+        let second = items[25].target.clone();
+        grid.finish(Ok(more(items)));
+        let mut app = TestGrid::new(grid)?;
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut screen = cpui::Offscreen::new(1134.4, 320., 1.25)?;
+        ctx.frame(&mut screen, &mut app);
+        for key in ['i', 'j', 'j'] {
+            ctx.input.push_shortcut(Shortcut::new(key));
+            ctx.frame(&mut screen, &mut app);
+        }
+        ctx.frame(&mut screen, &mut app);
+        assert!(app.grid.position.first > 0);
+        app.grid.set_filter("匹配");
+        assert!(!app.grid.exit_selection());
+        assert_eq!(app.grid.selection.index, None);
+        ctx.input.pointer = Some((50., 50.));
+        ctx.frame(&mut screen, &mut app);
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.grid.position.first, 0);
+        let layout = Layout::for_feed(1134.4, 1., &Feed::History);
+        let pixels = (layout.width * 1.25).ceil() as u32;
+        assert_eq!(app.interaction.hovered, Some((Slot::Item(7), pixels)));
+        assert!(!app.interaction.near_end);
+        for key in ['i', 'l', 'o'] {
+            ctx.input.push_shortcut(Shortcut::new(key));
+            ctx.frame(&mut screen, &mut app);
+        }
+        assert_eq!(app.actions, [Action::Open(second)]);
+        app.actions.clear();
+        app.grid.set_filter(" 匹配 ");
+        assert_eq!(app.grid.selection.index, Some(1));
+        app.interactive = false;
+        for key in ['h', 'o', 'n'] {
+            ctx.input.push_shortcut(Shortcut::new(key));
+            ctx.frame(&mut screen, &mut app);
+            assert_eq!(app.interaction.hovered, None);
+        }
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut screen, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(&mut screen, &mut app);
+        assert!(app.actions.is_empty());
+        assert_eq!(app.grid.selection.index, Some(1));
+        assert!(app.grid.exit_selection());
+        assert!(!app.grid.exit_selection());
+        app.interactive = true;
+        ctx.frame(&mut screen, &mut app);
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.interaction.hovered, Some((Slot::Item(7), pixels)));
+        app.grid.set_filter("不存在");
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.interaction.hovered, None);
+        assert!(!app.interaction.near_end);
+        assert_eq!(app.retries, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn card_controls_do_not_open_the_video_or_trigger_premature_paging() -> anyhow::Result<()> {
+        let mut grid = Grid::new(Feed::Recommend);
+        let mut first = video("BV1", 1);
+        first.author = Some(42);
+        first.subtitle = "作者 · 12-28".into();
+        let mut items = vec![first];
+        items.extend((2..=18).map(|i| video(&format!("BV{i}"), i)));
+        grid.finish(Ok(more(items)));
+        let mut app = TestGrid::new(grid)?;
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut screen = cpui::Offscreen::new(1134.4, 320., 1.25)?;
+        ctx.frame(&mut screen, &mut app);
+        for (point, expected) in [
+            ((50., 160.), Action::Open(Target::Space(42))),
+            ((155., 20.), Action::Later("BV1".into())),
+            ((50., 118.), Action::Open(app.grid.items[0].target.clone())),
+        ] {
+            ctx.input.pointer = Some(point);
+            ctx.frame(&mut screen, &mut app);
+            assert_eq!(app.interaction.hovered, None);
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(&mut screen, &mut app);
+            assert!(app.actions.is_empty());
+            ctx.input.pressed = false;
+            ctx.input.down = false;
+            ctx.input.released = true;
+            ctx.frame(&mut screen, &mut app);
+            assert_eq!(app.actions, [expected], "click at {point:?}");
+            app.actions.clear();
+            assert!(!app.interaction.near_end);
+        }
+        ctx.input.pointer = None;
+        for key in ['i', 'j', 'j'] {
+            ctx.input.push_shortcut(Shortcut::new(key));
+            ctx.frame(&mut screen, &mut app);
+        }
+        ctx.frame(&mut screen, &mut app);
+        assert!(app.interaction.near_end);
+        Ok(())
+    }
+
+    #[test]
+    fn selection_stays_in_row_and_remembers_the_preferred_column() {
+        let mut selection = Selection::default();
+        for (key, index) in [
+            ('j', None),
+            ('i', Some(3)),
+            ('h', Some(3)),
+            ('l', Some(4)),
+            ('l', Some(5)),
+            ('l', Some(5)),
+            ('j', Some(7)),
+            ('j', Some(7)),
+            ('k', Some(5)),
+            ('i', Some(5)),
+            ('h', Some(5)),
+        ] {
+            selection.navigate(key, 3, 8, 3);
+            assert_eq!(selection.index, index);
+        }
+        assert!(!selection.active);
+        selection.navigate('i', 0, 0, 1);
+        assert_eq!(selection.index, None);
+    }
+
+    fn signed_in_browser(feeds: impl IntoIterator<Item = Feed>) -> anyhow::Result<crate::Desktop> {
+        let mut app = crate::Desktop::with_state(
+            Client::with_data_dir(None)?,
+            crate::Navigation::default(),
+            crate::Playback::default(),
+        )?;
+        app.client.set_cookies([("DedeUserID".into(), "42".into())]);
+        app.navigation.mine = crate::mine::Mine::fixture(42)?;
+        app.later = WatchLater::fixture(42);
+        app.messages = crate::Messages::fixture(42);
+        for feed in feeds {
+            let directory = matches!(feed, Feed::Folders | Feed::CollectedFolders);
+            app.browse(feed);
+            let grid = app
+                .history
+                .back_mut()
+                .ok_or_else(|| anyhow::anyhow!("missing feed"))?;
+            let items = (0..42)
+                .map(|i| {
+                    if directory {
+                        card(&format!("收藏夹 {}", i + 1), Target::Folder(i + 1))
+                    } else {
+                        Card {
+                            title: format!(
+                                "第 {} 期：视频标题足够长时最多显示两行，保留作者信息",
+                                i + 1
+                            ),
+                            subtitle: format!("示例作者 {} · 12-28", i + 1),
+                            cover: String::new(),
+                            target: Target::Local(format!("{i}.mp4")),
+                            author: Some(i + 1),
+                            row: None,
+                            overlay: Some(CardOverlay::video(
+                                "1.2万".into(),
+                                "48".into(),
+                                "03:15".into(),
+                            )),
+                        }
+                    }
+                })
+                .collect();
+            grid.finish(Ok(Page { items, next: None }));
+        }
+        Ok(app)
+    }
+
+    #[test]
+    fn search_creator_can_arrive_after_videos_without_replacing_duplicate_results()
+    -> anyhow::Result<()> {
+        let feed = Feed::Search(
+            "示例q".into(),
+            SearchTab::All,
+            rigili_bilibili::api::search::SearchOrder::Default,
+        );
+        let mut grid = Grid::new(feed);
+        let first = video("BVmock0", 0);
+        let mut items = vec![first.clone()];
+        items.extend((1..25).map(|i| video(&format!("BVresult{i}"), 0)));
+        grid.finish(Ok(Page { items, next: None }));
+        let mut app = TestGrid::new(grid)?;
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen =
+            cpui::Offscreen::with_fonts(1316., 680., 1., &crate::options(false).fonts)?;
+        ctx.frame(&mut screen, &mut app);
+        ctx.frame(&mut screen, &mut app);
+        assert!(!app.grid.position.on_header);
+        app.search = search::Summary::fixture("示例q", 8, &mut app.covers)?;
+        for _ in 0..3 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        assert!(app.grid.position.on_header);
+        assert_eq!(app.grid.items[0], first);
+        assert_eq!(app.grid.items.len(), 25);
+        let upload = video("BVmock1", 0).target;
+        for (point, expected) in [
+            ((48., 48.), Action::Open(Target::Space(7))),
+            ((1250., 48.), Action::SearchFollow(7)),
+            ((280., 150.), Action::Open(upload.clone())),
+            ((658., 268.), Action::Open(Target::Space(7))),
+            ((45., 365.), Action::Open(first.target.clone())),
+        ] {
+            ctx.input.pointer = Some(point);
+            ctx.frame(&mut screen, &mut app);
+            (ctx.input.pressed, ctx.input.down) = (true, true);
+            ctx.frame(&mut screen, &mut app);
+            (ctx.input.released, ctx.input.down) = (true, false);
+            ctx.frame(&mut screen, &mut app);
+            assert_eq!(app.actions, [expected], "click at {point:?}");
+            app.actions.clear();
+        }
+        ctx.input.pointer = None;
+        for key in ['i', 'j', 'l', 'o', 'a', 'n'] {
+            ctx.input.push_shortcut(Shortcut::new(key));
+            ctx.frame(&mut screen, &mut app);
+        }
+        assert!(
+            matches!(&app.actions[..], [Action::Open(video), Action::Open(Target::Space(7)), Action::Queue(_, queued)] if *video == upload && *queued == upload)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn creator_without_uploads_is_reachable_even_if_video_search_fails() -> anyhow::Result<()> {
+        let feed = Feed::Search(
+            "示例q".into(),
+            SearchTab::All,
+            rigili_bilibili::api::search::SearchOrder::Default,
+        );
+        let mut grid = Grid::new(feed);
+        grid.finish(Err("视频请求失败".into()));
+        let mut app = TestGrid::new(grid)?;
+        app.search = search::Summary::fixture("示例q", 0, &mut app.covers)?;
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(740., 430., 1.)?;
+        for _ in 0..3 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        for label in ["查看TA的所有稿件", "重试"] {
+            assert!(
+                ctx.accessibility()
+                    .nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some(label))
+            );
+        }
+        for key in ['i', 'j', 'o'] {
+            ctx.input.push_shortcut(Shortcut::new(key));
+            ctx.frame(&mut screen, &mut app);
+        }
+        assert_eq!(app.actions, [Action::Open(Target::Space(7))]);
+        Ok(())
+    }
+
+    #[test]
+    fn search_user_and_article_tabs_show_rows_and_keep_the_selected_order() -> anyhow::Result<()> {
+        use rigili_bilibili::api::search::SearchOrder;
+        let feed = |tab, order| Feed::Search("示例q".into(), tab, order);
+        let mut app = signed_in_browser([])?;
+        let mut user: serde_json::Value =
+            serde_json::from_str(include_str!("../../bilibili/fixtures/search_users.json"))?;
+        let mut article: serde_json::Value =
+            serde_json::from_str(include_str!("../../bilibili/fixtures/search_articles.json"))?;
+        let user = feed::user_card(serde_json::from_value(user["data"]["result"][0].take())?);
+        let article =
+            feed::article_card(serde_json::from_value(article["data"]["result"][0].take())?);
+        for (tab, card) in [(SearchTab::User, user), (SearchTab::Article, article)] {
+            let mut item = card.ok_or_else(|| anyhow::anyhow!("invalid fixture"))?;
+            item.cover.clear();
+            app.browse(feed(tab, SearchOrder::Newest));
+            if let Some(grid) = app.history.back_mut() {
+                grid.finish(Ok(Page {
+                    items: vec![item],
+                    next: None,
+                }));
+            }
+        }
+        app.search = search::Summary::fixture("示例q", 8, &mut app.covers)?;
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::with_fonts(960., 640., 1., &crate::options(false).fonts)?;
+        for (tab, values) in [
+            (
+                SearchTab::Article,
+                &["专栏标题", "专栏摘要", "1.2万", "678", "90"][..],
+            ),
+            (
+                SearchTab::User,
+                &[
+                    "安东森",
+                    "LV4",
+                    "粉丝: 2.5万  ·  视频: 32",
+                    "丹麦羽毛球运动员安东森",
+                ][..],
+            ),
+        ] {
+            for _ in 0..3 {
+                ctx.frame(&mut screen, &mut app);
+            }
+            let grid = app
+                .history
+                .back()
+                .ok_or_else(|| anyhow::anyhow!("missing tab"))?;
+            assert_eq!(grid.feed(), &feed(tab, SearchOrder::Newest));
+            assert_eq!(grid.position.columns, 1);
+            let nodes = ctx.accessibility().nodes;
+            assert_eq!(
+                nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some("最新发布")),
+                tab == SearchTab::Article
+            );
+            for &label in values {
+                assert!(
+                    nodes.iter().any(|(_, node)| node.value() == Some(label)),
+                    "missing {label}"
+                );
+            }
+            assert!(
+                !nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some("查看TA的所有稿件"))
+            );
+            if tab == SearchTab::Article {
+                click_control(&mut ctx, &mut screen, &mut app, "用户")?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn search_feature_scrolls_with_results_and_keeps_keyboard_columns() -> anyhow::Result<()> {
+        use rigili_bilibili::api::search::SearchOrder;
+        let feed = Feed::Search("示例q".into(), SearchTab::All, SearchOrder::Default);
+        let mut app = signed_in_browser([
+            Feed::Search("示例q".into(), SearchTab::Video, SearchOrder::Default),
+            feed,
+        ])?;
+        app.search = search::Summary::fixture("示例q", 8, &mut app.covers)?;
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen =
+            cpui::Offscreen::with_fonts(1419., 998., 1.75, &crate::options(false).fonts)?;
+        for _ in 0..3 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        let nodes = ctx.accessibility().nodes;
+        let bounds = |label: &str| {
+            nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
+                .and_then(|(_, node)| node.bounds())
+                .ok_or_else(|| anyhow::anyhow!("missing {label}"))
+        };
+        let avatar = bounds("示例Q")?;
+        assert!((avatar.width() - 64.).abs() < 1.);
+        assert!((avatar.y0 - 191.).abs() < 2.);
+        let shot = screen.snapshot();
+        let x = ((avatar.x0 + 32.) * 1.75) as usize;
+        let y = ((avatar.y0 + 32.) * 1.75) as usize;
+        assert_eq!(
+            shot.pixels[y * shot.width as usize + x] & 0x00ff_ffff,
+            0x00ff00
+        );
+        assert!(bounds("LV6")?.x0 > avatar.x1);
+        assert!(bounds("已关注")?.x0 > 1200.);
+        assert!(bounds("bilibili 知名游戏UP主")?.y1 < bounds("17:56")?.y0);
+        let more = bounds("查看TA的所有稿件")?;
+        let title = bounds("第 1 期：视频标题足够长时最多显示两行，保留作者信息")?;
+        assert!((title.y0 - 621.).abs() < 2.);
+        assert!(more.y1 < title.y0);
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|(_, node)| node.value() == Some("17:56"))
+                .count(),
+            6
+        );
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|(_, node)| node.value() == Some("99+"))
+                .count(),
+            2
+        );
+        let grid = app
+            .history
+            .back()
+            .ok_or_else(|| anyhow::anyhow!("missing search"))?;
+        assert_eq!(grid.position.columns, 6);
+        assert!(grid.position.on_header);
+        for (key, header, index) in [
+            ('i', Some(HeaderFocus::Owner), None),
+            ('j', Some(HeaderFocus::Upload(0)), None),
+            ('l', Some(HeaderFocus::Upload(1)), None),
+            ('j', None, Some(1)),
+            ('k', Some(HeaderFocus::Upload(1)), None),
+            ('k', Some(HeaderFocus::Owner), None),
+        ] {
+            ctx.input.push_shortcut(Shortcut::new(key));
+            ctx.frame(&mut screen, &mut app);
+            let selection = &app.history[2].selection;
+            assert_eq!((selection.header, selection.index), (header, index));
+        }
+        let mut screen = cpui::Offscreen::with_fonts(720., 440., 1., &crate::options(false).fonts)?;
+        for _ in 0..3 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        assert_eq!(
+            ctx.accessibility()
+                .nodes
+                .iter()
+                .filter(|(_, node)| node.value() == Some("17:56"))
+                .count(),
+            2
+        );
+        for _ in 0..5 {
+            ctx.input.push_shortcut(Shortcut::new('j'));
+            ctx.frame(&mut screen, &mut app);
+        }
+        ctx.frame(&mut screen, &mut app);
+        assert!(app.history[2].position.first > 0);
+        assert!(!app.history[2].position.on_header);
+        ctx.input.push_shortcut(Shortcut::new(']'));
+        ctx.frame(&mut screen, &mut app);
+        ctx.frame(&mut screen, &mut app);
+        assert!(matches!(
+            app.history[2].feed,
+            Feed::Search(_, SearchTab::Video, _)
+        ));
+        assert!(app.search.feature(app.history[2].feed()).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn mine_grid_fits_six_video_cards_at_desktop_width() {
+        let layout = Layout::for_feed(1316., 1., &Feed::FAVORITES);
+        assert_eq!(layout.columns, 6);
+        assert_eq!(layout.width, 206.);
+        assert_eq!(layout.cover_height, 116.);
+        assert_eq!(layout.height, 215.);
+        let folders = Layout::for_feed(1316., 1., &Feed::Folders);
+        assert_eq!(folders.columns, 4);
+        assert_eq!(folders.style.title_lines, 1);
+    }
+
+    fn click_control(
+        ctx: &mut cpui::Context,
+        screen: &mut cpui::Offscreen,
+        app: &mut impl cpui::App,
+        label: &str,
+    ) -> anyhow::Result<()> {
+        ctx.frame(screen, app);
+        let bounds = ctx
+            .accessibility()
+            .nodes
+            .into_iter()
+            .find(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
+            .and_then(|(_, node)| node.bounds())
+            .ok_or_else(|| anyhow::anyhow!("missing {label}"))?;
+        assert!(bounds.x0 >= 0. && bounds.x1 <= f64::from(screen.snapshot().width));
+        ctx.input.pointer = Some((
+            ((bounds.x0 + bounds.x1) / 2.) as f32,
+            ((bounds.y0 + bounds.y1) / 2.) as f32,
+        ));
+        (ctx.input.pressed, ctx.input.down) = (true, true);
+        ctx.frame(screen, app);
+        (ctx.input.released, ctx.input.down) = (true, false);
+        ctx.frame(screen, app);
+        ctx.input.pointer = None;
+        Ok(())
+    }
+
+    fn space_browser(mid: u64) -> anyhow::Result<crate::Desktop> {
+        use rigili_bilibili::{SpaceProfile, api::space::SpaceVideoOrder};
+        let feed = Feed::Space(mid);
+        let mut app = signed_in_browser([
+            Feed::Popular,
+            Feed::Dynamics(mid),
+            Feed::SpaceSearch(mid, SpaceVideoOrder::Plays, String::new()),
+            feed.clone(),
+        ])?;
+        let mut info = SpaceProfile {
+            user: serde_json::from_value(serde_json::json!({
+                "mid": mid, "face": "fixture/face", "name": "示例用户_example",
+                "sign": "示例签名", "level": 6, "top_photo": "fixture/banner",
+                "official": {"title": if mid == 42 { "" } else { "bilibili 知名游戏UP主" }},
+            }))?,
+            relation: Some(serde_json::from_value(
+                serde_json::json!({"following": 2828, "follower": 507}),
+            )?),
+            up: Some(serde_json::from_value(serde_json::json!({"likes": 3275}))?),
+            viewer: Some(serde_json::from_value(
+                serde_json::json!({"mid": mid, "attribute": 2}),
+            )?),
+        };
+        if mid == 9 {
+            info.user.name = "用户名很长的创作者".repeat(5);
+            info.user.official.title = "较长的机构认证信息".repeat(5);
+            info.user.vip.status = 1;
+            info.user.vip.label.text = "年度大会员".into();
+        }
+        app.library.seed_space(&feed, Some(42), info);
+        for grid in &mut app.history {
+            if matches!(grid.feed(), Feed::Space(_) | Feed::SpaceSearch(..)) {
+                grid.space_total = Some(123);
+            } else if matches!(grid.feed(), Feed::Dynamics(_)) {
+                let posts: Vec<rigili_bilibili::DynamicItem> = serde_json::from_value(
+                    serde_json::json!([
+                        {"id_str": "101", "modules": {
+                            "module_author": {"mid": mid, "face": "fixture/face", "name": "示例作者", "pub_time": "两小时前", "pub_action": "投稿了视频"},
+                            "module_dynamic": {"desc": {"text": "分享一段 Rust 实验"}, "major": {"archive": {"bvid": "BV42", "title": "视频稿件", "duration_text": "07:32"}}},
+                            "module_stat": {"comment": {"count": 16}, "like": {"count": 21}}
+                        }},
+                        {"id_str": "102", "modules": {
+                            "module_author": {"mid": mid, "face": "fixture/face", "name": "示例作者"},
+                            "module_dynamic": {"desc": {"text": "第二条动态"}}
+                        }}
+                    ]),
+                )?;
+                *grid = Grid::new(Feed::Dynamics(mid));
+                grid.finish(Ok(Page {
+                    items: posts
+                        .iter()
+                        .filter_map(|post| feed::dynamic_card(post, mid))
+                        .collect(),
+                    next: None,
+                }));
+            }
+        }
+        let photo = cpui::Bitmap::from_rgba(160, 160, [0, 255, 0, 255].repeat(160 * 160))
+            .ok_or_else(|| anyhow::anyhow!("avatar"))?;
+        app.covers.seed_avatar("fixture/face", photo);
+        let mut pixels = [255, 0, 0, 255].repeat(1200 * 200);
+        pixels[1200 * 40 * 4..1200 * 160 * 4]
+            .copy_from_slice(&[50, 90, 150, 255].repeat(1200 * 120));
+        let banner =
+            cpui::Bitmap::from_rgba(1200, 200, pixels).ok_or_else(|| anyhow::anyhow!("banner"))?;
+        app.covers.seed_banner("fixture/banner", banner);
+        Ok(app)
+    }
+
+    #[test]
+    fn personal_space_layout_and_actions() -> anyhow::Result<()> {
+        for mid in [42, 7] {
+            let mut app = space_browser(mid)?;
+            let mut ctx = cpui::Context::new(crate::theme());
+            let mut screen =
+                cpui::Offscreen::with_fonts(1419., 998., 1.75, &crate::options(false).fonts)?;
+            for _ in 0..3 {
+                ctx.frame(&mut screen, &mut app);
+            }
+            let nodes = ctx.accessibility().nodes;
+            let bounds = |label: &str| {
+                nodes
+                    .iter()
+                    .find(|(_, n)| n.label() == Some(label) || n.value() == Some(label))
+                    .and_then(|(_, n)| n.bounds())
+                    .ok_or_else(|| anyhow::anyhow!("missing {label}"))
+            };
+            let avatar = nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some("示例用户_example"))
+                .and_then(|(_, n)| n.bounds())
+                .ok_or_else(|| anyhow::anyhow!("missing avatar"))?;
+            assert!((avatar.width() - 72.).abs() < 1.);
+            assert!((avatar.y0 - 201.).abs() < 1.);
+            assert!((bounds("返回")?.x0 - 91.).abs() < 1.);
+            assert!(bounds(crate::space::SEARCH)?.y1 < bounds("返回")?.y0);
+            let shot = screen.snapshot();
+            let pixel = |x: f32, y: f32| {
+                shot.pixels[(y * 1.75) as usize * shot.width as usize + (x * 1.75) as usize]
+                    & 0x00ff_ffff
+            };
+            assert_eq!(pixel(135., 238.), 0x00ff00);
+            for y in [95., 155., 215.] {
+                assert_eq!(pixel(600., y), 0x325a96, "banner crop at {y}");
+            }
+            assert!(bounds("LV6")?.x0 > avatar.x1);
+            assert!(bounds("示例签名")?.y1 < bounds("投稿")?.y0);
+            for (count, label) in [("2828", "关注数"), ("507", "粉丝数"), ("3275", "获赞数")]
+            {
+                assert!(bounds(count)?.y1 < bounds(label)?.y0);
+            }
+            assert!(bounds("合集和系列")?.y1 < bounds("最新发布")?.y0);
+            assert!(bounds("共 123 个投稿")?.x0 > bounds("最多播放")?.x1);
+            let title = bounds("第 1 期：视频标题足够长时最多显示两行，保留作者信息")?;
+            assert!((title.width() - 206.).abs() < 1.);
+            assert!((title.y0 - 520.).abs() < 2.);
+            assert_eq!(
+                app.history.back().map(|grid| grid.position.columns),
+                Some(6)
+            );
+            assert_eq!(bounds("年度大会员").is_ok(), mid == 42);
+            for label in ["已关注", "发消息", "bilibili 知名游戏UP主"] {
+                assert_eq!(bounds(label).is_ok(), mid != 42, "{label}");
+            }
+            if mid == 7 {
+                click_control(&mut ctx, &mut screen, &mut app, "已关注")?;
+                click_control(&mut ctx, &mut screen, &mut app, "取消")?;
+                click_control(&mut ctx, &mut screen, &mut app, "发消息")?;
+                assert!(matches!(app.page, crate::Page::Messages));
+            } else {
+                click_control(&mut ctx, &mut screen, &mut app, "最多播放")?;
+                let plays = Feed::SpaceSearch(
+                    42,
+                    rigili_bilibili::api::space::SpaceVideoOrder::Plays,
+                    String::new(),
+                );
+                assert_eq!(app.history.back().map(Grid::feed), Some(&plays));
+                for (key, expected) in [('[', Feed::Dynamics(42)), (']', plays)] {
+                    ctx.frame(&mut screen, &mut app);
+                    ctx.input.push_shortcut(Shortcut::new(key));
+                    ctx.frame(&mut screen, &mut app);
+                    assert_eq!(app.history.back().map(Grid::feed), Some(&expected));
+                }
+                struct WithCollections(crate::Desktop);
+                impl cpui::App for WithCollections {
+                    fn ui(&mut self, ui: &mut Ui<'_>) {
+                        self.0.ui(ui);
+                        self.0.library.seed_collections();
+                    }
+                }
+                let mut fixture = WithCollections(app);
+                click_control(&mut ctx, &mut screen, &mut fixture, "合集和系列")?;
+                let mut app = fixture.0;
+                assert!(app.library.in_collections());
+                ctx.frame(&mut screen, &mut app);
+                let directory = ctx.accessibility().nodes;
+                for label in ["示例合集", "示例系列"] {
+                    assert!(
+                        directory.iter().any(|(_, n)| n.value() == Some(label)),
+                        "{label}"
+                    );
+                }
+                click_control(&mut ctx, &mut screen, &mut app, "返回")?;
+                assert_eq!(app.history.back().map(Grid::feed), Some(&Feed::Popular));
+                assert!(!app.library.in_collections());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn space_dynamics_center_posts_and_filter_the_caption_of_a_video() -> anyhow::Result<()> {
+        let mut app = space_browser(7)?;
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen =
+            cpui::Offscreen::with_fonts(1419., 998., 1., &crate::options(false).fonts)?;
+        click_control(&mut ctx, &mut screen, &mut app, "动态")?;
+        for _ in 0..3 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        let nodes = ctx.accessibility().nodes;
+        let bounds = |label: &str| {
+            nodes
+                .iter()
+                .find(|(_, n)| n.value() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .ok_or_else(|| anyhow::anyhow!("missing {label}"))
+        };
+        let caption = bounds("分享一段 Rust 实验")?;
+        assert!((caption.width() - 808.).abs() < 2., "{caption:?}");
+        assert!((caption.x0 - 333.).abs() < 2., "{caption:?}");
+        assert!(bounds("两小时前")?.y1 < caption.y0);
+        assert!(caption.y1 < bounds("视频稿件")?.y0);
+        assert!(bounds("07:32")?.y1 < bounds("第二条动态")?.y0);
+        assert!(!nodes.iter().any(|(_, n)| n.label() == Some("最多播放")));
+        let grid = app
+            .history
+            .back_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing dynamics"))?;
+        assert_eq!(grid.position.columns, 1);
+        grid.set_filter("rust");
+        assert_eq!(grid.displayed_len(), 1);
+        assert_eq!(grid.items[grid.item_index(0)].title, "视频稿件");
+        Ok(())
+    }
+
+    #[test]
+    fn long_space_names_leave_room_for_visitor_actions() -> anyhow::Result<()> {
+        let mut app = space_browser(9)?;
+        let mut ctx = cpui::Context::new(crate::theme());
+        for width in [1419., 900., 720.] {
+            let mut screen =
+                cpui::Offscreen::with_fonts(width, 760., 1., &crate::options(false).fonts)?;
+            for _ in 0..3 {
+                ctx.frame(&mut screen, &mut app);
+            }
+            let nodes = ctx.accessibility().nodes;
+            let bounds = |label: &str| {
+                nodes
+                    .iter()
+                    .find(|(_, n)| n.value() == Some(label) || n.label() == Some(label))
+                    .and_then(|(_, n)| n.bounds())
+                    .ok_or_else(|| anyhow::anyhow!("missing {label} at {width}"))
+            };
+            let vip = bounds("年度大会员")?;
+            assert!(vip.height() <= 21. && vip.width() >= 59., "{vip:?}");
+            assert!(bounds("LV6")?.x1 < vip.x0);
+            assert!(vip.x1 < bounds("2828")?.x0);
+            assert!(bounds("3275")?.x1 < bounds("已关注")?.x0);
+            assert!(bounds("发消息")?.x1 < f64::from(width));
+            if width >= 900. {
+                let official = bounds(&"较长的机构认证信息".repeat(5))?;
+                assert!(official.height() <= 21. && official.x1 < bounds("2828")?.x0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn small_space_keeps_controls_and_uploads_visible() -> anyhow::Result<()> {
+        for mid in [42, 7] {
+            let mut app = space_browser(mid)?;
+            let mut ctx = cpui::Context::new(crate::theme());
+            let mut screen =
+                cpui::Offscreen::with_fonts(720., 440., 1., &crate::options(false).fonts)?;
+            for _ in 0..3 {
+                ctx.frame(&mut screen, &mut app);
+            }
+            let nodes = ctx.accessibility().nodes;
+            for label in [
+                "返回",
+                "关注数",
+                "获赞数",
+                "投稿",
+                "最多播放",
+                "共 123 个投稿",
+            ] {
+                let b = nodes
+                    .iter()
+                    .find(|(_, n)| n.label() == Some(label) || n.value() == Some(label))
+                    .and_then(|(_, n)| n.bounds())
+                    .ok_or_else(|| anyhow::anyhow!("missing {label}"))?;
+                assert!(b.x0 >= 48. && b.x1 < 720. && b.y1 < 360., "{label}: {b:?}");
+            }
+            assert!(nodes.iter().any(
+                |(_, n)| n.value() == Some("03:15") && n.bounds().is_some_and(|b| b.y1 < 440.)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mine_shows_default_videos_and_switches_to_created_folders() -> anyhow::Result<()> {
+        let mut app = signed_in_browser([
+            Feed::Following,
+            Feed::Folders,
+            Feed::FAVORITES,
+            Feed::Popular,
+        ])?;
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen =
+            cpui::Offscreen::with_fonts(1419., 998., 1., &crate::options(false).fonts)?;
+        ctx.frame(&mut screen, &mut app);
+        ctx.input.push_shortcut(Shortcut::new('2'));
+        for _ in 0..3 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        assert_eq!(app.history.back().map(Grid::feed), Some(&Feed::FAVORITES));
+        assert_eq!(app.history.back().map(|g| g.position.columns), Some(6));
+        let profile = ctx.accessibility().nodes;
+        for name in [
+            "我的关注",
+            "个人空间 >",
+            "默认收藏夹",
+            "我的收藏与订阅",
+            "我的追番",
+            "我的追剧",
+        ] {
+            assert!(
+                profile.iter().any(|(_, node)| node.label() == Some(name)),
+                "missing {name}"
+            );
+        }
+        click_control(&mut ctx, &mut screen, &mut app, "我的关注")?;
+        assert_eq!(app.history.back().map(Grid::feed), Some(&Feed::Following));
+        click_control(&mut ctx, &mut screen, &mut app, "我的收藏")?;
+        assert_eq!(app.history.back().map(Grid::feed), Some(&Feed::FAVORITES));
+        click_control(&mut ctx, &mut screen, &mut app, "我创建的收藏夹")?;
+        assert_eq!(app.history.back().map(Grid::feed), Some(&Feed::Folders));
+        let mut screen = cpui::Offscreen::with_fonts(720., 440., 1., &crate::options(false).fonts)?;
+        for _ in 0..3 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        assert_eq!(app.history.back().map(|g| g.position.columns), Some(2));
+        click_control(&mut ctx, &mut screen, &mut app, "+ 新建收藏夹")?;
+        click_control(&mut ctx, &mut screen, &mut app, "取消")?;
+        ctx.input.push_shortcut(Shortcut::new('[').shift());
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.history.back().map(Grid::feed), Some(&Feed::FAVORITES));
+        click_control(&mut ctx, &mut screen, &mut app, "离线缓存")?;
+        assert_eq!(app.history.back().map(Grid::feed), Some(&Feed::Offline));
+        ctx.input.push_shortcut(Shortcut::new('b'));
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.history.back().map(Grid::feed), Some(&Feed::FAVORITES));
+        Ok(())
+    }
+
+    #[test]
+    fn folder_details_open_and_return_to_the_correct_directory() -> anyhow::Result<()> {
+        for (directory, collected) in [(Feed::Folders, false), (Feed::CollectedFolders, true)] {
+            let detail = Feed::Folder(
+                feed::Folder::Named {
+                    id: 1,
+                    title: "收藏夹 1".into(),
+                    collected,
+                },
+                String::new(),
+            );
+            let mut app = signed_in_browser([detail.clone(), directory.clone()])?;
+            let mut ctx = cpui::Context::new(crate::theme());
+            let mut screen = cpui::Offscreen::new(980., 660., 1.)?;
+            ctx.frame(&mut screen, &mut app);
+            for key in ['i', 'o'] {
+                ctx.input.push_shortcut(Shortcut::new(key));
+                ctx.frame(&mut screen, &mut app);
+            }
+            assert_eq!(app.history.back().map(Grid::feed), Some(&detail));
+            click_control(&mut ctx, &mut screen, &mut app, "← 返回")?;
+            assert_eq!(app.history.back().map(Grid::feed), Some(&directory));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn guest_mine_offers_login_without_loading_a_private_grid() -> anyhow::Result<()> {
+        let mut app = crate::Desktop::with_state(
+            Client::with_data_dir(None)?,
+            crate::Navigation::default(),
+            crate::Playback::default(),
+        )?;
+        app.browse(Feed::FAVORITES);
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(720., 440., 1.)?;
+        click_control(&mut ctx, &mut screen, &mut app, "扫码登录")?;
+        assert!(matches!(app.page, crate::Page::Account(_)));
+        assert!(app.history[1].job.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn browser_panels_and_local_filters_preserve_the_underlying_grid() -> anyhow::Result<()> {
+        let mut app = signed_in_browser([Feed::Popular, Feed::History])?;
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(720., 440., 1.)?;
+        ctx.frame(&mut screen, &mut app);
+        ctx.input.push_shortcut(Shortcut::new('/'));
+        ctx.frame(&mut screen, &mut app);
+        ctx.frame(&mut screen, &mut app);
+        ctx.input.text = "第 12 期".into();
+        ctx.frame(&mut screen, &mut app);
+        ctx.input.push_shortcut(Shortcut::new(cpui::Key::Enter));
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.history[2].filter(), "第 12 期");
+        assert_eq!(app.history[2].displayed_len(), 1);
+        let id = app.history[2].id;
+        let press = |ctx: &mut cpui::Context,
+                     screen: &mut cpui::Offscreen,
+                     app: &mut crate::Desktop,
+                     key| {
+            ctx.input.push_shortcut(key);
+            ctx.frame(screen, app);
+            ctx.frame(screen, app);
+        };
+        press(&mut ctx, &mut screen, &mut app, Shortcut::new('i'));
+        assert!(app.history[2].selection.active);
+        press(&mut ctx, &mut screen, &mut app, Shortcut::new('2').shift());
+        assert!(matches!(app.page, crate::Page::Messages));
+
+        press(&mut ctx, &mut screen, &mut app, Shortcut::new('o'));
+        assert!(!app.playback.has_tab());
+        press(&mut ctx, &mut screen, &mut app, Shortcut::new('b'));
+        assert!(matches!(app.page, crate::Page::Grid));
+        assert_eq!(app.history[2].id, id);
+        assert!(app.history[2].selection.active);
+        press(&mut ctx, &mut screen, &mut app, Shortcut::new('b'));
+        assert!(!app.history[2].selection.active);
+        assert_eq!(app.history[2].filter(), "第 12 期");
+        press(&mut ctx, &mut screen, &mut app, Shortcut::new('b'));
+        assert!(app.history[2].filter().is_empty());
+        assert_eq!(app.history[2].displayed_len(), 42);
+        app.client = Arc::new(Client::with_data_dir(None)?);
+        press(&mut ctx, &mut screen, &mut app, Shortcut::new('1').shift());
+        assert!(matches!(app.page, crate::Page::Account(_)));
+
+        press(
+            &mut ctx,
+            &mut screen,
+            &mut app,
+            Shortcut::new(cpui::Key::Escape),
+        );
+        assert!(matches!(app.page, crate::Page::Grid));
+        press(&mut ctx, &mut screen, &mut app, Shortcut::new('b'));
+        assert_eq!(app.history.back().map(Grid::feed), Some(&Feed::Popular));
+        press(&mut ctx, &mut screen, &mut app, Shortcut::new('/').shift());
+        assert!(matches!(app.page, crate::Page::Help));
+        for (point, inside) in [((110., 42.), true), ((690., 28.), false)] {
+            ctx.input.pointer = Some(point);
+            (ctx.input.pressed, ctx.input.down) = (true, true);
+            ctx.frame(&mut screen, &mut app);
+            (ctx.input.released, ctx.input.down) = (true, false);
+            assert!(!ctx.frame(&mut screen, &mut app).request_close);
+            assert_eq!(matches!(app.page, crate::Page::Help), inside);
+        }
+        assert!(matches!(app.page, crate::Page::Grid));
+        assert_eq!(app.history.back().map(Grid::feed), Some(&Feed::Popular));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn desktop_opens_a_separate_player_and_keeps_the_grid() -> anyhow::Result<()> {
+        use cpui::{App, Window};
+        let mut app = crate::Desktop::with_state(
+            Client::with_data_dir(None)?,
+            crate::Navigation::default(),
+            crate::Playback::default(),
+        )?;
+        let grid = app
+            .history
+            .back_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing home"))?;
+        let id = grid.id;
+        let items = (0..60)
+            .map(|i| Card {
+                title: format!(
+                    "第 {} 期：视频标题足够长时最多显示两行，保留作者信息",
+                    i + 1
+                ),
+                subtitle: "示例作者 · 12-28".into(),
+                cover: String::new(),
+                target: Target::Local(format!("{i}.mp4")),
+                author: None,
+                row: None,
+                overlay: Some(CardOverlay::video(
+                    "1.2万".into(),
+                    "48".into(),
+                    "03:15".into(),
+                )),
+            })
+            .collect();
+        grid.finish(Ok(Page { items, next: None }));
+        let mut ctx = cpui::Context::new(crate::theme());
+
+        let mut screen = cpui::Offscreen::new(1222.4, 859.2, 1.25)?;
+        ctx.frame(&mut screen, &mut app);
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.history[0].position.columns, 6);
+        assert_eq!(app.history[0].position.height, 186.);
+
+        ctx.input.pointer = Some((1150., 110.));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut screen, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.down = false;
+        ctx.input.released = true;
+        let clicked = ctx.frame(&mut screen, &mut app);
+        assert_eq!(clicked.open_windows.len(), 1);
+        assert_eq!(clicked.open_windows[0].0, app.windows.player);
+        assert!(app.playback.has_tab());
+        ctx.set_windows(Window::MAIN, &[Window::MAIN, app.windows.player]);
+        ctx.input.pointer = None;
+        ctx.input.push_shortcut(Shortcut::new('i'));
+        ctx.frame(&mut screen, &mut app);
+        ctx.input.push_shortcut(Shortcut::new('o').shift());
+        let output = ctx.frame(&mut screen, &mut app);
+        let player = app.windows.player;
+        assert_ne!(player, Window::MAIN);
+        assert_eq!(output.open_windows.len(), 1);
+        assert_eq!(output.open_windows[0].0, player);
+        assert!(matches!(app.page, crate::Page::Grid));
+        assert!(app.playback.has_tab());
+        let mut other = cpui::Context::new(crate::theme());
+        other.set_windows(player, &[Window::MAIN, player]);
+        other.input.push_shortcut(Shortcut::new('s'));
+        let output = other.frame(&mut screen, &mut app);
+        assert_eq!(output.open_windows[0].0, Window::MAIN);
+        assert!(!output.request_close && app.playback.has_tab());
+        other.input.push_shortcut(Shortcut::new('w').ctrl());
+        assert!(!other.frame(&mut screen, &mut app).request_close);
+        other.input.push_shortcut(Shortcut::new('w').ctrl());
+        assert!(other.frame(&mut screen, &mut app).request_close);
+        assert!(app.close_requested(player));
+        assert!(!app.playback.has_tab());
+        assert_eq!(app.history[0].id, id);
+        assert_eq!(app.history[0].selection.index, Some(0));
+        ctx.set_windows(Window::MAIN, &[Window::MAIN]);
+        let mut compact = cpui::Offscreen::new(720., 440., 1.)?;
+        ctx.frame(&mut compact, &mut app);
+        assert_eq!(app.history[0].position.columns, 3);
+        ctx.input.pointer = Some((689., 28.));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut compact, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.down = false;
+        ctx.input.released = true;
+        assert!(ctx.frame(&mut compact, &mut app).request_close);
+        Ok(())
+    }
+
+    #[test]
+    fn home_grid_hits_only_video_covers_and_highlights_the_title_separately() -> anyhow::Result<()>
+    {
+        struct Gallery {
+            grid: Grid,
+            covers: Covers,
+            hovered: Option<(Slot, u32)>,
+        }
+
+        impl cpui::App for Gallery {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                self.hovered = self
+                    .grid
+                    .show(ui, &mut self.covers, &WatchLater::default(), None, true)
+                    .hovered;
+            }
+        }
+
+        let mut grid = Grid::new(Feed::Recommend);
+        let mut first = video("BV1", 1);
+        first.title = "Home video".into();
+        first.overlay = Some(CardOverlay::video(
+            "1234".into(),
+            "56".into(),
+            "01:23".into(),
+        ));
+        let mut items = vec![first, card("直播", Target::Live(42))];
+        items.extend((3..=7).map(|i| video(&format!("BV{i}"), i)));
+        grid.finish(Ok(Page { items, next: None }));
+        let mut app = Gallery {
+            grid,
+            covers: Covers::new()?,
+            hovered: None,
+        };
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut target = cpui::Offscreen::new(1134.4, 320.0, 1.25)?;
+        ctx.frame(&mut target, &mut app);
+        let snapshot = target.snapshot();
+        let pixel = |x: usize, y: usize| snapshot.pixels[y * snapshot.width as usize + x] & 0xff;
+        assert!(pixel(110, 97) < pixel(110, 50));
+        let title_is_pink = |snapshot: &cpui::Snapshot| {
+            snapshot
+                .pixels
+                .chunks_exact(snapshot.width as usize)
+                .skip(135)
+                .take(46)
+                .any(|row| {
+                    row[..220]
+                        .iter()
+                        .any(|&p| ((p >> 16) & 255) > ((p >> 8) & 255) + 40)
+                })
+        };
+        assert!(!title_is_pink(snapshot));
+        ctx.input.pointer = Some((50.0, 115.0));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.hovered, None);
+        assert!(title_is_pink(target.snapshot()));
+        for (pointer, expected) in [
+            (Some((50.0, 50.0)), Some((Slot::Item(0), 222))),
+            (Some((50.0, 92.0)), Some((Slot::Item(0), 222))),
+            (Some((50.0, 155.0)), None),
+            (Some((183.0, 50.0)), None),
+            (Some((300.0, 50.0)), None),
+            (Some((1100.0, 50.0)), Some((Slot::Item(5), 222))),
+            (Some((50.0, 180.0)), None),
+            (Some((50.0, 190.0)), Some((Slot::Item(6), 222))),
+            (None, None),
+            (Some((50.0, 50.0)), Some((Slot::Item(0), 222))),
+        ] {
+            ctx.input.pointer = pointer;
+            ctx.frame(&mut target, &mut app);
+            assert_eq!(app.hovered, expected);
+        }
+        assert!(!title_is_pink(target.snapshot()));
+        ctx.set_window_focused(false);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.hovered, None);
+        Ok(())
+    }
+
+    #[test]
+    fn offscreen_grid_restores_scroll_and_respects_text_focus() -> anyhow::Result<()> {
+        struct Gallery {
+            grid: Grid,
+            covers: Covers,
+            hidden: bool,
+            input: Option<String>,
+        }
+
+        impl cpui::App for Gallery {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if let Some(text) = &mut self.input {
+                    ui.text_input(text).autofocus();
+                }
+                if !self.hidden {
+                    let interaction =
+                        self.grid
+                            .show(ui, &mut self.covers, &WatchLater::default(), None, true);
+                    assert!(!interaction.near_end);
+                }
+            }
+        }
+
+        let mut grid = Grid::new(Feed::Popular);
+        assert_ne!(grid.id, Grid::new(Feed::Popular).id);
+        grid.finish(Ok(more(
+            (1..=100).map(|i| video(&format!("BV{i}"), i)).collect(),
+        )));
+        let mut app = Gallery {
+            grid,
+            covers: Covers::new()?,
+            hidden: false,
+            input: None,
+        };
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut target = cpui::Offscreen::new(496.0, 320.0, 1.0)?;
+        ctx.frame(&mut target, &mut app);
+        for key in ['i', 'j', 'j', 'j'] {
+            ctx.input.push_shortcut(Shortcut::new(key));
+            ctx.frame(&mut target, &mut app);
+        }
+        ctx.frame(&mut target, &mut app);
+        let first = app.grid.position.first;
+        let within = app.grid.position.within;
+        assert!(first > 0);
+        app.hidden = true;
+        ctx.frame(&mut target, &mut app);
+        app.hidden = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.grid.position.first, first);
+        assert!((app.grid.position.within - within).abs() < 1.0);
+        app.input = Some(String::new());
+        ctx.frame(&mut target, &mut app);
+        let selected = app.grid.selection.index;
+        ctx.input.push_shortcut(Shortcut::new('j'));
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.grid.selection.index, selected);
+        Ok(())
+    }
+}

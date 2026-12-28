@@ -1,4 +1,9 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use super::sync::lock;
 
 use crate::VideoSize;
 
@@ -12,6 +17,15 @@ pub enum PlaybackPhase {
     Ended,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AudioState {
+    #[default]
+    Absent,
+    Loading,
+    Ready,
+    Failed,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BufferedRange {
     pub start: f64,
@@ -20,6 +34,7 @@ pub struct BufferedRange {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlayerStatus {
+    pub stream_id: u64,
     pub phase: PlaybackPhase,
     pub paused: bool,
     pub time_pos: f64,
@@ -31,6 +46,7 @@ pub struct PlayerStatus {
     pub buffered: Vec<BufferedRange>,
     pub hwdec: Option<String>,
     pub audio_codec: Option<String>,
+    pub audio_state: AudioState,
     pub video_size: Option<VideoSize>,
     pub error: Option<String>,
 }
@@ -38,6 +54,7 @@ pub struct PlayerStatus {
 impl Default for PlayerStatus {
     fn default() -> Self {
         Self {
+            stream_id: 0,
             phase: PlaybackPhase::Idle,
             paused: false,
             time_pos: 0.0,
@@ -49,17 +66,90 @@ impl Default for PlayerStatus {
             buffered: Vec::new(),
             hwdec: None,
             audio_codec: None,
+            audio_state: AudioState::Absent,
             video_size: None,
             error: None,
         }
     }
 }
 
-pub(crate) type StatusSlot = Mutex<Arc<PlayerStatus>>;
+pub(crate) const STALL_THRESHOLD: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+pub(crate) struct StatusSlot(Mutex<Snapshot>);
+
+#[derive(Default)]
+struct Snapshot {
+    status: Arc<PlayerStatus>,
+    progress: Option<Instant>,
+}
+
+impl StatusSlot {
+    pub(crate) fn read(&self) -> Arc<PlayerStatus> {
+        let mut snapshot = lock(&self.0);
+        // A blocked demuxer cannot run the worker's periodic status update.
+        if snapshot.status.phase == PlaybackPhase::Playing
+            && !snapshot.status.paused
+            && snapshot
+                .progress
+                .is_some_and(|at| at.elapsed() >= STALL_THRESHOLD)
+        {
+            Arc::make_mut(&mut snapshot.status).phase = PlaybackPhase::Buffering;
+        }
+        Arc::clone(&snapshot.status)
+    }
+
+    pub(crate) fn mark_progress(&self, stream_id: u64) -> Instant {
+        let mut snapshot = lock(&self.0);
+        let now = Instant::now();
+        // The UI can see a stall between two periodic status publications.
+        if snapshot.status.stream_id == stream_id && snapshot.progress.is_some() {
+            snapshot.progress = Some(now);
+        }
+        now
+    }
+
+    pub(crate) fn update<T>(
+        &self,
+        progress: Option<Instant>,
+        mutate: impl FnOnce(&mut PlayerStatus) -> T,
+    ) -> T {
+        let mut snapshot = lock(&self.0);
+        snapshot.progress = progress;
+        mutate(Arc::make_mut(&mut snapshot.status))
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
     pub data: Vec<u8>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stalled_status_changes_once_until_progress_resumes() {
+        let slot = StatusSlot::default();
+        let stalled = Instant::now() - STALL_THRESHOLD;
+        slot.update(Some(stalled), |status| {
+            status.phase = PlaybackPhase::Playing;
+            status.paused = true;
+        });
+        let paused = slot.read();
+        assert_eq!(paused.phase, PlaybackPhase::Playing);
+        assert!(Arc::ptr_eq(&paused, &slot.read()));
+        slot.update(Some(stalled), |status| status.paused = false);
+        let buffering = slot.read();
+        assert_eq!(buffering.phase, PlaybackPhase::Buffering);
+        assert!(Arc::ptr_eq(&buffering, &slot.read()));
+        slot.update(Some(Instant::now()), |status| {
+            status.phase = PlaybackPhase::Playing
+        });
+        assert_eq!(slot.read().phase, PlaybackPhase::Playing);
+        assert_eq!(buffering.phase, PlaybackPhase::Buffering);
+    }
 }

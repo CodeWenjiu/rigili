@@ -13,14 +13,15 @@
 
 ## 项目目标
 
-用 Rust + [GPUI Kit](https://github.com/longbridge/gpui-kit) 重写
+用 Rust + [CPUI](https://crates.io/crates/cpui) 重写
 [`msojocs/bilibili-linux`](https://github.com/msojocs/bilibili-linux)，
 做一个原生、GPU 加速的 Linux 哔哩哔哩桌面客户端。
 
 - 目标是功能对等；具体功能以参考实现为准。
 - 不照搬 Electron / 网页注入架构，用原生 Rust 重新设计实现。
-- Linux 优先，UI 使用 GPUI Kit；重型能力优先使用成熟原生库，选型在实现前验证。
+- Linux 优先。唯一桌面前端是 `crates/cpui`，使用 CPUI 绘制界面，负责 Wayland 视频呈现和 Vulkan 弹幕渲染。FFmpeg 播放引擎位于 `crates/player`。
 - 技术栈和依赖以 `Cargo.toml`、`flake.nix` 为准；目录结构以实际代码为准。
+
 
 ## 参考实现
 
@@ -44,7 +45,8 @@ nix develop
 
 ```bash
 cargo build
-cargo run                   # 运行默认成员
+cargo run                   # CPUI 客户端 rigili
+cargo run -- --file video.mp4  # 离线本地视频验证
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -77,11 +79,10 @@ just run-heap-profile                                     # dhat 堆剖析，退
 日志异步写入 `$XDG_DATA_HOME/rigili/monitor.log`（`RIGILI_DATA_DIR` 可改），权限 0600；
 每 30 秒一行 `mem:`，记录 RSS、峰值 RSS、swap、线程数、mimalloc 提交量（Linux 上是估计值，
 可能高于 RSS）与峰值，用来观察趋势；不要直接用 RSS 减 mimalloc 归因。内存采样现在始终运行，
-在主界面或播放器按 `?` 打开快捷键界面，右下角会实时显示当前/峰值 RSS 与核显/显存占用；
+在主界面或播放器按 `?` 打开快捷键界面，可查看实时的当前/峰值 RSS 与核显/显存占用；
 monitor 构建另有上述 30 秒日志。
 `heap-profile` 构建用 dhat 替换全局分配器，快捷键界面会标注 dhat，属正常；
 正常关闭窗口后堆剖析写入 `$XDG_DATA_HOME/rigili/dhat-heap.json`，不要用 `kill` 结束进程。
-monitor 日志每 30 秒还有一行 `mem-img:`，记录七个图片缓存 tier 的已解码字节、条目数和在途加载数。
 
 性能分析（dev shell 内，`perf` 需要以子进程方式启动应用）：
 
@@ -93,7 +94,7 @@ perf script -i /tmp/rigili.perf | flamegraph.pl > /tmp/rigili.svg
 heaptrack ./target/release/rigili
 ```
 
-代码级 profile（LLVM 插桩构建，独立于发布构建；一次运行采集计数、perf 归因和帧率）：
+代码级 profile（LLVM 插桩构建，独立于发布构建；一次运行采集计数和 perf 归因）：
 
 ```bash
 just profile                # 自动增量构建、在 perf 下运行、生成全部报告
@@ -101,8 +102,11 @@ just profile                # 自动增量构建、在 perf 下运行、生成�
 
 详见 `docs/profiling.md`。
 
+独立的 CPUI 离线网格测试见 `experiments/ui-probe/README.md`。实验不属于主工作区，
+请单独构建并限制内存，勿把实验的编译选项用于正式发布。
+
 - 在 NixOS 上始终使用 dev shell 内的 Rust 和系统库，不要依赖系统 `rustc`。
-- 首次构建 GPUI 较慢；运行窗口需要可用的 Wayland/X11 和 Vulkan。
+- 首次构建和检查整个 workspace 较慢，内存紧张时使用 `CARGO_BUILD_JOBS=1`；原生视频与弹幕需要 Wayland 和 Vulkan。
 - 新增系统依赖时同步更新 `flake.nix`。
 
 ## 代码约定
@@ -118,12 +122,9 @@ just profile                # 自动增量构建、在 perf 下运行、生成�
 
 ## UI 约定
 
-- 开始 UI 工作前，先读内置 skills：
-  `.agents/skills/gpui-kit-design-guides/references/design-guides.md`（设计规则）和
-  `.agents/skills/gpui-kit/references/coding-guides.md`（编码规则）。
-- UI 以 `gpui-kit` 为准，不要直接依赖其内部快照；优先复用组件和主题 token。
-- 异步工作不要阻塞 UI 线程；大列表使用虚拟化组件。
-- 具体 API 以当前 gpui-kit 源码和文档为准，不要凭记忆发明接口。
+- 使用当前锁定版本的 CPUI 接口，优先复用主题和虚拟列表。异步工作不要阻塞 UI 线程。
+- 主页管理应用生命周期。关闭主页时停止所有播放并退出，单独关闭播放器时保留主页。`--file` 可直接启动播放器。
+- 字体及其许可证位于 `crates/cpui/assets/fonts/`。Wayland DMA-BUF 呈现和弹幕渲染分别位于 `crates/cpui/src/native.rs` 和 `crates/cpui/src/danmaku/`。
 
 ## API 与数据约定
 
@@ -135,7 +136,7 @@ just profile                # 自动增量构建、在 perf 下运行、生成�
 ## 测试与验证
 
 - 纯逻辑必须有单元测试；网络请求在测试中使用 fixture，不要访问真实接口。
-- UI 交互优先使用 gpui-kit 提供的无头测试能力；需要真实窗口的功能手动验证。
+- CPUI 交互优先通过 `cpui::Offscreen` 测试。需要真实窗口的功能手动验证，包括两个窗口的关闭顺序。
 
 ## 安全与合规
 
@@ -151,15 +152,13 @@ just profile                # 自动增量构建、在 perf 下运行、生成�
 3. 改完运行相关检查；GUI 改动说明如何手动验证。
 4. 目录、命令或依赖变化时同步更新本文件；系统依赖变化同步 `flake.nix`。
 5. 不要随意升级核心 UI 依赖；需要升级时作为独立变更并说明迁移。
+6. 批量检索、机械性修改、整理测试结果等繁琐任务，可以委派给 OpenCode Go 订阅中的
+   DeepSeek V4.1 Flash（`opencode/go/deepseek-v4.1-flash`）。主代理负责明确范围、审查结果并验证。
 
 ## 参考资料
 
-- GPUI Kit 文档：<https://gpui-kit.com>
-- GPUI Kit 仓库（含 `AGENTS.md`、skills 和示例）：<https://github.com/longbridge/gpui-kit>
-- GPUI（Zed）：<https://github.com/zed-industries/zed>
 - 参考实现摘要：`docs/reference/bilibili-linux.md`
 - 代码级 profile 流程：`docs/profiling.md`
 - 参考实现上游：<https://github.com/msojocs/bilibili-linux>
-- 内置 skills：`.agents/skills/`（gpui-kit skills 的来源见 `.agents/skills/README.md`）
 - 模块声明规范：`.agents/skills/module-setup/SKILL.md`
 - 路线图：`roadmap.md`

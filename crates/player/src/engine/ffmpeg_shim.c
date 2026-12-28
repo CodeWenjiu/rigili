@@ -22,6 +22,7 @@
 #include <va/va.h>
 #include <va/va_drmcommon.h>
 
+typedef int (*RigiliInterruptFn)(void *opaque);
 typedef int (*RigiliAvioReadFn)(void *opaque, uint8_t *buf, int buf_size);
 typedef int64_t (*RigiliAvioSeekFn)(void *opaque, int64_t offset, int whence);
 
@@ -248,24 +249,23 @@ static int open_decoders(
         if (idx >= 0) {
             AVStream *st = ctx->fmt->streams[idx];
             const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
-            if (codec) {
-                AVCodecContext *dec = avcodec_alloc_context3(codec);
-                if (!dec) return AVERROR(ENOMEM);
-                int ret = avcodec_parameters_to_context(dec, st->codecpar);
-                if (ret < 0) {
-                    avcodec_free_context(&dec);
-                    return ret;
-                }
-                dec->thread_count = 1;
-                dec->pkt_timebase = st->time_base;
-                ret = avcodec_open2(dec, codec, NULL);
-                if (ret < 0) {
-                    avcodec_free_context(&dec);
-                    return ret;
-                }
-                ctx->audio_stream = idx;
-                ctx->audio_dec = dec;
+            if (!codec) return AVERROR_DECODER_NOT_FOUND;
+            AVCodecContext *dec = avcodec_alloc_context3(codec);
+            if (!dec) return AVERROR(ENOMEM);
+            int ret = avcodec_parameters_to_context(dec, st->codecpar);
+            if (ret < 0) {
+                avcodec_free_context(&dec);
+                return ret;
             }
+            dec->thread_count = 1;
+            dec->pkt_timebase = st->time_base;
+            ret = avcodec_open2(dec, codec, NULL);
+            if (ret < 0) {
+                avcodec_free_context(&dec);
+                return ret;
+            }
+            ctx->audio_stream = idx;
+            ctx->audio_dec = dec;
         }
     }
 
@@ -404,6 +404,8 @@ RigiliAv *rigili_av_open_custom(
     void *opaque,
     RigiliAvioReadFn read_fn,
     RigiliAvioSeekFn seek_fn,
+    RigiliInterruptFn interrupt_fn,
+    void *interrupt_opaque,
     int want_video,
     int want_audio,
     int want_hwdec,
@@ -442,6 +444,7 @@ RigiliAv *rigili_av_open_custom(
         if (err_buf && err_len) snprintf(err_buf, err_len, "avformat_alloc_context failed");
         return NULL;
     }
+    ctx->fmt->interrupt_callback = (AVIOInterruptCB){interrupt_fn, interrupt_opaque};
     ctx->fmt->pb = ctx->avio;
     ctx->fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
 
@@ -474,6 +477,8 @@ RigiliAv *rigili_av_open_url(
     const char *url,
     const char *user_agent,
     const char *referer,
+    RigiliInterruptFn interrupt_fn,
+    void *interrupt_opaque,
     int want_video,
     int want_audio,
     int want_hwdec,
@@ -488,6 +493,14 @@ RigiliAv *rigili_av_open_url(
         if (err_buf && err_len) snprintf(err_buf, err_len, "out of memory");
         return NULL;
     }
+
+    ctx->fmt = avformat_alloc_context();
+    if (!ctx->fmt) {
+        rigili_av_close(ctx);
+        if (err_buf && err_len) snprintf(err_buf, err_len, "avformat_alloc_context failed");
+        return NULL;
+    }
+    ctx->fmt->interrupt_callback = (AVIOInterruptCB){interrupt_fn, interrupt_opaque};
 
     AVDictionary *opts = NULL;
     if (strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0) {
@@ -544,6 +557,12 @@ int rigili_av_step_demux(RigiliAv *ctx, int decode_video, int decode_audio) {
 
     av_packet_unref(ctx->pkt);
     int ret = av_read_frame(ctx->fmt, ctx->pkt);
+    /* Some demuxers turn a failed read into a short packet or EOF. */
+    if (ctx->avio && ((ctx->avio->error < 0 && ctx->avio->error != AVERROR_EOF) ||
+                      (ret >= 0 && (ctx->pkt->flags & AV_PKT_FLAG_CORRUPT)))) {
+        av_packet_unref(ctx->pkt);
+        return -2;
+    }
     if (ret == AVERROR_EOF) {
         if (ctx->video_dec && decode_video && !ctx->vq.head) {
             avcodec_send_packet(ctx->video_dec, NULL);
