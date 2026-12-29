@@ -50,6 +50,7 @@ cargo run -- --file video.mp4  # 离线本地视频验证
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+nix develop .#ci -c cargo test --workspace  # 使用与 CI 相同的 Noto Sans CJK 字体配置
 just release-check          # fmt-check + lint + test + nix build
 ```
 

@@ -99,9 +99,7 @@
         let
           ctx = perSystem system;
           inherit (ctx) pkgs;
-        in
-        {
-          default = pkgs.mkShell {
+          shell = pkgs.mkShell {
             nativeBuildInputs = ctx.buildTools ++ ctx.profilingTools;
             buildInputs = ctx.runtimeLibs;
 
@@ -127,6 +125,16 @@
               echo "Rigili dev shell - $(rustc --version)"
             '';
           };
+        in
+        {
+          default = shell;
+          ci = shell.overrideAttrs (_: {
+            FONTCONFIG_FILE = pkgs.makeFontsConf {
+              fontDirectories = [ pkgs.noto-fonts-cjk-sans ];
+              impureFontDirectories = [ ];
+              includes = [ ];
+            };
+          });
         });
 
       packages = forAllSystems (system:
