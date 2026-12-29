@@ -302,6 +302,7 @@ impl Player {
                 status.phase = PlaybackPhase::Loading;
                 status.error = None;
                 status.time_pos = *start;
+                status.sampled_at = None;
                 status.paused = *paused;
                 status.duration = 0.;
                 status.audio_state = AudioState::Absent;

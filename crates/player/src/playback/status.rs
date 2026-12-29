@@ -35,9 +35,11 @@ pub struct BufferedRange {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlayerStatus {
     pub stream_id: u64,
+    pub seek_id: u64,
     pub phase: PlaybackPhase,
     pub paused: bool,
     pub time_pos: f64,
+    pub sampled_at: Option<Instant>,
     pub duration: f64,
     pub volume: f64,
     pub muted: bool,
@@ -55,9 +57,11 @@ impl Default for PlayerStatus {
     fn default() -> Self {
         Self {
             stream_id: 0,
+            seek_id: 0,
             phase: PlaybackPhase::Idle,
             paused: false,
             time_pos: 0.0,
+            sampled_at: None,
             duration: 0.0,
             volume: 100.0,
             muted: false,

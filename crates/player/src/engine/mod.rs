@@ -104,6 +104,7 @@ struct PendingVideo {
 
 struct EngineState {
     stream_id: u64,
+    seek_id: u64,
     backend: RenderBackend,
     video_session: Option<AvSession>,
     audio_session: Option<AvSession>,
@@ -150,6 +151,7 @@ impl EngineState {
     fn new(backend: RenderBackend) -> Self {
         Self {
             stream_id: 0,
+            seek_id: 0,
             backend,
             video_session: None,
             audio_session: None,
@@ -248,37 +250,25 @@ impl EngineState {
             self.audio_eof,
             self.audio_sink
                 .as_ref()
+                .filter(|_| self.audio_eof)
                 .map_or(0, AudioSink::buffered_frames),
         )
     }
 
-    fn audio_clock_live(&self) -> bool {
-        self.audio_state == AudioState::Ready
-            && !self.audio_done()
-            && self
-                .audio_sink
-                .as_ref()
-                .and_then(AudioSink::clock)
-                .is_some()
+    fn audio_clock(&self) -> Option<(f64, f64)> {
+        if self.audio_state != AudioState::Ready || self.audio_done() {
+            return None;
+        }
+        self.audio_sink.as_ref()?.clock()
     }
 
-    fn clock_speed(&self) -> f64 {
-        if self.audio_clock_live()
-            && let Some(sink) = &self.audio_sink
-        {
-            return sink.active_speed();
-        }
-        self.speed
+    fn playback_clock(&self) -> (f64, f64) {
+        self.audio_clock()
+            .unwrap_or_else(|| (self.clock.time(), self.speed))
     }
 
     fn master_clock(&self) -> f64 {
-        if self.audio_clock_live()
-            && let Some(sink) = &self.audio_sink
-            && let Some(audio_time) = sink.clock()
-        {
-            return audio_time;
-        }
-        self.clock.time()
+        self.playback_clock().0
     }
 
     fn has_audio(&self) -> bool {
@@ -298,7 +288,6 @@ impl EngineState {
         self.audio_eof = false;
         self.stretcher.reset();
         if let Some(sink) = &mut self.audio_sink {
-            sink.set_active(false);
             sink.flush();
         }
         if let Some(vk) = &mut self.vk_renderer {
@@ -375,7 +364,6 @@ impl EngineState {
         self.audio_state = AudioState::Absent;
         self.audio_codec = None;
         if let Some(sink) = &mut self.audio_sink {
-            sink.set_active(false);
             sink.flush();
         }
         self.pending_video = None;
@@ -484,6 +472,7 @@ impl EngineState {
     }
 
     fn seek(&mut self, seconds: f64, slots: &WorkerSlots) {
+        self.seek_id = self.seek_id.wrapping_add(1);
         let status = &slots.status;
         let clamped = if self.duration > 0.0 {
             seconds.clamp(0.0, self.duration)
@@ -573,7 +562,6 @@ impl EngineState {
         self.audio_eof = !with_audio;
         self.stretcher.reset();
         if let Some(sink) = &mut self.audio_sink {
-            sink.set_active(false);
             sink.flush();
         }
         if with_audio {
@@ -661,7 +649,13 @@ impl EngineState {
         self.last_progress = Instant::now();
         self.clock.set_playing(!self.paused);
         sink.set_active(!self.paused);
-        if self.paused {
+        if self.paused
+            || (self.rendering
+                && self
+                    .pending_video
+                    .as_ref()
+                    .is_some_and(|v| v.frame.pts <= self.clock.time()))
+        {
             self.present_preview(slots);
         }
         self.publish_status(&slots.status);
@@ -840,14 +834,17 @@ impl EngineState {
             return Duration::from_millis(25);
         }
 
-        if self.audio_clock_live()
-            && let Some(audio_time) = self.audio_sink.as_ref().and_then(AudioSink::clock)
-        {
-            self.clock.set(audio_time, !self.paused, self.speed);
-        }
-
         if self.pending_video.is_none() && !self.video_eof {
             self.pending_video = self.decode_next_video_frame(status);
+        }
+
+        let audio = self.audio_clock();
+        let (now, speed) = audio.unwrap_or_else(|| (self.clock.time(), self.speed));
+        if audio.is_some() {
+            self.clock.set(now, true, self.speed);
+            if speed == 0. {
+                return Duration::from_millis(5);
+            }
         }
 
         let Some(pending) = self.pending_video.as_ref() else {
@@ -863,7 +860,6 @@ impl EngineState {
             return Duration::from_millis(16);
         };
 
-        let now = self.master_clock();
         let pts = if pending.frame.pts >= 0.0 {
             pending.frame.pts
         } else {
@@ -871,10 +867,9 @@ impl EngineState {
         };
 
         let delta = pts - now;
-        let speed = self.clock_speed();
         match video_frame_action(delta, speed, self.video_eof, self.last_present_at.elapsed()) {
             VideoFrameAction::Wait(wait) => {
-                if !self.audio_clock_live() {
+                if audio.is_none() {
                     self.last_progress = status.mark_progress(self.stream_id);
                 }
                 return wait;
@@ -1018,8 +1013,8 @@ impl EngineState {
             self.phase = PlaybackPhase::Buffering;
             self.clock.set(self.media_position(), false, self.speed);
         }
-        let pos = self.master_clock();
-        let clock_speed = self.clock_speed();
+        let sampled_at = Instant::now();
+        let (pos, clock_speed) = self.playback_clock();
         self.last_published_clock_speed = clock_speed;
         let buffered = if self.duration > 0.0
             && let Some(session) = self.video_session.as_ref()
@@ -1039,7 +1034,9 @@ impl EngineState {
             }
             s.phase = self.phase;
             s.paused = self.paused;
+            s.seek_id = self.seek_id;
             s.time_pos = pos;
+            s.sampled_at = Some(sampled_at);
             s.duration = self.duration;
             s.volume = self.volume;
             s.muted = self.muted;
@@ -1332,7 +1329,7 @@ pub(crate) fn run_engine_worker(
         let wait = state.pump_video(&slots);
 
         let clock_speed_changed =
-            (state.clock_speed() - state.last_published_clock_speed).abs() > 1e-3;
+            (state.playback_clock().1 - state.last_published_clock_speed).abs() > 1e-3;
         if state.error.is_some() || clock_speed_changed || last_status.elapsed() >= STATUS_INTERVAL
         {
             state.publish_status(&slots.status);
@@ -1358,6 +1355,23 @@ mod tests {
         stream::BufferProgress, video_frame_action,
     };
     use crate::{HdrCapabilities, NATIVE_SLOTS, Player, TransferKind, VideoSize};
+
+    #[test]
+    fn publishes_one_discontinuity_per_seek_with_the_new_position() {
+        let slots = WorkerSlots::default();
+        let mut engine = EngineState::new(RenderBackend::Software);
+        engine.seek(5., &slots);
+        let first = slots.status.read();
+        assert_eq!(first.time_pos, 5.);
+        assert!(first.sampled_at.is_some());
+        engine.publish_status(&slots.status);
+        assert_eq!(slots.status.read().seek_id, first.seek_id);
+        engine.seek(5.1, &slots);
+        let second = slots.status.read();
+        assert_ne!(second.seek_id, first.seek_id);
+        assert_eq!(second.time_pos, 5.1);
+        assert!(second.sampled_at >= first.sampled_at);
+    }
 
     #[test]
     fn paused_software_redraw_shares_the_last_frame_and_releases_it_on_unload() {

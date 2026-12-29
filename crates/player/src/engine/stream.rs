@@ -894,7 +894,11 @@ mod tests {
         wav.extend(16u16.to_le_bytes());
         wav.extend(b"data");
         wav.extend(data_len.to_le_bytes());
-        wav.extend([0, 32, 0, 32].repeat(rate as usize));
+        for i in 0..rate {
+            let sample = (i as i16).to_le_bytes();
+            wav.extend(sample);
+            wav.extend(sample);
+        }
         wav
     }
 
@@ -1003,6 +1007,7 @@ mod tests {
             assert_eq!(ready.audio_state, AudioState::Ready);
             assert_eq!(ready.phase, PlaybackPhase::Playing);
             assert_eq!(ready.time_pos, position);
+            assert_eq!(ready.clock_speed, 0.);
             if position > 0. {
                 assert!(ready.paused);
                 state
@@ -1022,8 +1027,32 @@ mod tests {
                 .as_ref()
                 .expect("sink")
                 .fill_output(&mut out, 0.);
-            assert_eq!(out, [0.25; 960]);
-            assert!(state.master_clock() > position);
+            let mut next_frame = (position * 48_000.) as usize;
+            let mut check_audio = |out: &[f32]| {
+                for frame in out.as_chunks::<2>().0 {
+                    let expected = f32::from(next_frame as i16) / 32768.;
+                    assert_eq!(*frame, [expected; 2], "audio frame {next_frame}");
+                    next_frame += 1;
+                }
+            };
+            check_audio(&out);
+            std::thread::sleep(Duration::from_millis(1));
+            state.toggle_pause(&slots.status);
+            let frozen = slots.status.read().time_pos;
+            assert!(frozen > position && frozen <= position + 0.010001);
+            state.toggle_pause(&slots.status);
+            for _ in 0..8 {
+                state.pump_audio(&slots.status);
+                state
+                    .audio_sink
+                    .as_ref()
+                    .expect("sink")
+                    .fill_output(&mut out, 0.29065);
+                check_audio(&out);
+                state.pump_video(&slots);
+                assert!(lock(&slots.frame).is_none());
+                assert_eq!(state.playback_clock(), (frozen, 0.));
+            }
         }
     }
 
