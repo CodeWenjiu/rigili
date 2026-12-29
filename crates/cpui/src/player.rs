@@ -1780,11 +1780,13 @@ mod tests {
         }
         let client = Arc::new(Client::with_data_dir(None)?);
         client.set_cookies([("DedeUserID".into(), "42".into())]);
+        let mut covers = crate::Covers::new()?;
+        let comments = Comments::fixture(&mut covers)?;
         let mut app = Fixture {
             client,
-            covers: crate::Covers::new()?,
+            covers,
             playback: Playback {
-                comments: Comments::fixture()?,
+                comments,
                 panel: Panel::Comments,
                 ..Default::default()
             },

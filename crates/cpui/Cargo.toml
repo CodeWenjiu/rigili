@@ -28,6 +28,7 @@ ash.workspace = true
 cosmic-text.workspace = true
 cpui = "=0.4.3"
 dhat = { version = "0.3", optional = true }
+fontconfig = "0.11"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 libc.workspace = true
 libmimalloc-sys.workspace = true

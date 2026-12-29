@@ -20,6 +20,9 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 
+[profile.release.package.cpui-render]
+opt-level = 3
+
 [workspace.dependencies]
 anyhow = "1"
 thiserror = "2"

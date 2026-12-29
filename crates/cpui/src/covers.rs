@@ -10,9 +10,14 @@ use image::{ImageFormat, ImageReader, Limits};
 use rigili_bilibili::{PublicImageClient, avatar_jpeg, banner_jpeg, scaled_png, thumbnail};
 use tokio::sync::Semaphore;
 
-use crate::Job;
+use crate::{
+    Job,
+    image_cache::{ENCODED_BUDGET, EncodedCache},
+};
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
+const WARM_BYTES: usize = 6 * 1024 * 1024;
+const SCROLL_GRACE: Duration = Duration::from_secs(1);
 const MAX_ENTRIES: usize = 96;
 const MAX_FAILURES: usize = 128;
 const RETRY_AFTER: Duration = Duration::from_secs(60);
@@ -28,33 +33,39 @@ enum Kind {
     Emote,
     Avatar,
     Banner,
+    Picture(u32),
 }
 
 pub(crate) struct Covers {
     client: Arc<PublicImageClient>,
     pending: Vec<Pending>,
     cache: Cache,
+    encoded: EncodedCache,
 }
 
 struct Pending {
     url: String,
     width: u32,
     bytes: usize,
-    job: Job<Option<Bitmap>>,
+    job: Job<Option<Loaded>>,
 }
 
-#[derive(Default)]
+struct Loaded {
+    bitmap: Bitmap,
+    original: Option<(String, Arc<[u8]>)>,
+}
+
 struct Cache {
     ready: HashMap<String, Cover>,
     failed: HashMap<String, Instant>,
     bytes: usize,
-    frame: u64,
+    frame: Instant,
 }
 
 struct Cover {
     bitmap: Bitmap,
     width: u32,
-    last_used: u64,
+    last_used: Instant,
 }
 
 impl Covers {
@@ -62,8 +73,15 @@ impl Covers {
         Ok(Self {
             client: Arc::new(PublicImageClient::new()?),
             pending: Vec::new(),
-            cache: Cache::default(),
+            cache: Cache::new(),
+            encoded: EncodedCache::default(),
         })
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.pending.clear();
+        self.cache = Cache::new();
+        self.encoded = EncodedCache::default();
     }
 
     #[cfg(test)]
@@ -94,12 +112,40 @@ impl Covers {
         self.load(ui, url, 64, Kind::Emote)
     }
 
-    pub(crate) fn profile(&mut self, ui: &Ui<'_>, url: &str, size: u32) -> Option<Bitmap> {
-        self.load(ui, url, size, Kind::Avatar)
+    pub(crate) fn profile(&mut self, ui: &Ui<'_>, url: &str, size: f32) -> Option<Bitmap> {
+        let pixels = (size * ui.scale_factor() * ui.subtree_scale()).ceil() as u32;
+        self.load(ui, url, pixels, Kind::Avatar)
     }
 
     pub(crate) fn banner(&mut self, ui: &Ui<'_>, url: &str) -> Option<Bitmap> {
         self.load(ui, url, BANNER_WIDTH, Kind::Banner)
+    }
+
+    pub(crate) fn picture(&self, url: &str) -> Option<Result<&Bitmap, ()>> {
+        let key = format!("picture:{url}");
+        if let Some(cover) = self.cache.ready.get(&key) {
+            return Some(Ok(&cover.bitmap));
+        }
+        self.cache.failed.contains_key(&key).then_some(Err(()))
+    }
+
+    pub(crate) fn request_picture(&mut self, ui: &Ui<'_>, url: &str, width: u32, edge: u32) {
+        self.load(ui, url, width, Kind::Picture(edge));
+    }
+
+    pub(crate) fn retain_pictures(&mut self, visible: impl Fn(&str) -> bool) {
+        self.pending
+            .retain(|load| load.url.strip_prefix("picture:").is_none_or(&visible));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_picture(&mut self, url: &str, bitmap: Bitmap) {
+        self.cache.finish(
+            format!("picture:{url}"),
+            bitmap.size().0,
+            Some(bitmap),
+            Instant::now(),
+        );
     }
 
     #[cfg(test)]
@@ -122,24 +168,29 @@ impl Covers {
         }
         let cache_key;
         let (key, width) = match kind {
-            Kind::Thumbnail => (url, bucket(width)),
+            Kind::Thumbnail => (url, width.clamp(160, 480)),
             Kind::Emote => {
                 cache_key = format!("emote:{url}");
                 (cache_key.as_str(), width)
             }
             Kind::Avatar => {
                 cache_key = format!("profile:{url}");
-                (cache_key.as_str(), bucket(width).min(256))
+                (cache_key.as_str(), avatar_width(width))
             }
             Kind::Banner => {
                 cache_key = format!("banner:{url}");
                 (cache_key.as_str(), BANNER_WIDTH)
             }
+            Kind::Picture(_) => {
+                cache_key = format!("picture:{url}");
+                (cache_key.as_str(), width)
+            }
         };
         let mut fallback = None;
         if let Some(cover) = self.cache.ready.get_mut(key) {
             cover.last_used = self.cache.frame;
-            if cover.width >= width {
+            if cover.width >= width || (matches!(kind, Kind::Thumbnail) && width - cover.width < 8)
+            {
                 return Some(cover.bitmap.clone());
             }
             fallback = Some(cover.bitmap.clone());
@@ -151,11 +202,12 @@ impl Covers {
             return fallback;
         }
 
-        let reserved = self.pending.iter().map(|load| load.bytes).sum::<usize>();
+        let reserved = self.reserved_bytes();
         let bytes = match kind {
             Kind::Thumbnail => rgba_bytes(width),
             Kind::Avatar | Kind::Emote => (width * width * 4) as usize,
             Kind::Banner => (width * BANNER_MAX_HEIGHT * 4) as usize,
+            Kind::Picture(edge) => (edge * edge * 4) as usize,
         };
         if !self
             .cache
@@ -165,19 +217,11 @@ impl Covers {
         }
         let client = Arc::clone(&self.client);
         let target = image_url(url, width, kind);
+        let cached = self.encoded.get(&target);
+        self.encoded
+            .trim(MAX_BYTES - self.cache.bytes - reserved - bytes);
         let job = Job::new(ui, async move {
-            let bytes = client.fetch(&target).await.ok()?;
-            let permit = DECODE.acquire().await.ok()?;
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                match kind {
-                    Kind::Thumbnail => decode(&bytes, width),
-                    Kind::Avatar | Kind::Emote => decode_bounded(&bytes, width, width),
-                    Kind::Banner => decode_bounded(&bytes, width, BANNER_MAX_HEIGHT),
-                }
-            })
-            .await
-            .ok()?
+            load_image(&target, cached, client.fetch(&target), width, kind).await
         });
         self.pending.push(Pending {
             url: key.to_owned(),
@@ -188,19 +232,80 @@ impl Covers {
         fallback
     }
 
+    fn reserved_bytes(&self) -> usize {
+        self.pending.iter().map(|load| load.bytes).sum()
+    }
+
+    fn finish(&mut self, key: String, width: u32, result: Option<Loaded>) {
+        let bitmap = result.map(|image| {
+            if let Some((target, data)) = image.original {
+                self.encoded.insert(target, data);
+            }
+            image.bitmap
+        });
+        self.cache.finish(key, width, bitmap, self.cache.frame);
+        self.encoded
+            .trim(MAX_BYTES.saturating_sub(self.cache.bytes + self.reserved_bytes()));
+    }
+
     pub(crate) fn poll(&mut self) {
+        self.cache.frame = Instant::now();
         for index in (0..self.pending.len()).rev() {
             if let Some(result) = self.pending[index].job.poll() {
                 let load = self.pending.swap_remove(index);
-                self.cache
-                    .finish(load.url, load.width, result, Instant::now());
+                self.finish(load.url, load.width, result);
             }
         }
-        self.cache.frame += 1;
+    }
+
+    pub(crate) fn finish_frame(&mut self, ui: &mut Ui<'_>) {
+        if let Some(delay) = self.cache.trim_cold() {
+            ui.request_repaint_after(delay);
+        }
     }
 }
 
+async fn load_image(
+    target: &str,
+    cached: Option<Arc<[u8]>>,
+    fetch: impl Future<Output = Result<Vec<u8>, rigili_bilibili::ApiError>>,
+    width: u32,
+    kind: Kind,
+) -> Option<Loaded> {
+    let downloaded = cached.is_none();
+    let data = match cached {
+        Some(data) => data,
+        None => fetch.await.ok()?.into(),
+    };
+    let permit = DECODE.acquire().await.ok()?;
+    let (bitmap, data) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let bitmap = match kind {
+            Kind::Thumbnail => decode(&data, width),
+            Kind::Avatar | Kind::Emote => decode_bounded(&data, width, width),
+            Kind::Banner => decode_bounded(&data, width, BANNER_MAX_HEIGHT),
+            Kind::Picture(edge) => decode_picture(&data, edge),
+        }?;
+        Some((bitmap, data))
+    })
+    .await
+    .ok()??;
+    Some(Loaded {
+        bitmap,
+        original: downloaded.then(|| (target.to_owned(), data)),
+    })
+}
+
 impl Cache {
+    fn new() -> Self {
+        Self {
+            ready: HashMap::new(),
+            failed: HashMap::new(),
+            bytes: 0,
+            frame: Instant::now(),
+        }
+    }
+
     fn cooling_down(&mut self, url: &str, now: Instant) -> bool {
         if let Some(&until) = self.failed.get(url) {
             if until > now {
@@ -211,21 +316,47 @@ impl Cache {
         false
     }
 
-    // Reserve the worst-case output of every job, including results not yet polled.
-    fn make_room(&mut self, bytes: usize, entries: usize) -> bool {
-        while self.bytes + bytes > MAX_BYTES || self.ready.len() + entries > MAX_ENTRIES {
-            let Some((key, _)) = self.ready.iter().min_by_key(|(_, cover)| cover.last_used) else {
-                return false;
-            };
-            if self.ready[key].last_used == self.frame {
-                return false;
-            }
-            let key = key.clone();
-            if let Some(old) = self.ready.remove(&key) {
-                self.bytes -= old.bitmap.rgba().len();
-            }
+    fn oldest(&self) -> Option<(&str, Instant)> {
+        self.ready
+            .iter()
+            .min_by_key(|(_, cover)| cover.last_used)
+            .map(|(key, cover)| (key.as_str(), cover.last_used))
+    }
+
+    fn evict(&mut self, key: String) {
+        if let Some(old) = self.ready.remove(&key) {
+            self.bytes -= old.bitmap.rgba().len();
         }
-        true
+    }
+
+    fn trim_cold(&mut self) -> Option<Duration> {
+        while self.bytes > WARM_BYTES {
+            let (key, used) = self.oldest()?;
+            if used == self.frame {
+                break;
+            }
+            if let Some(delay) = (used + SCROLL_GRACE).checked_duration_since(self.frame) {
+                return Some(delay);
+            }
+            self.evict(key.to_owned());
+        }
+        None
+    }
+
+    // Visible bitmaps may borrow L2 space, but scrolling past cold images should not flush L2.
+    fn make_room(&mut self, bytes: usize, entries: usize) -> bool {
+        while self.bytes + bytes > MAX_BYTES - ENCODED_BUDGET
+            || self.ready.len() + entries > MAX_ENTRIES
+        {
+            let Some((key, used)) = self.oldest() else {
+                break;
+            };
+            if used == self.frame {
+                break;
+            }
+            self.evict(key.to_owned());
+        }
+        self.bytes + bytes <= MAX_BYTES && self.ready.len() + entries <= MAX_ENTRIES
     }
 
     fn finish(&mut self, url: String, width: u32, result: Option<Bitmap>, now: Instant) {
@@ -250,14 +381,14 @@ impl Cache {
     }
 }
 
-fn bucket(width: u32) -> u32 {
-    width.clamp(160, 480).next_multiple_of(32)
+fn avatar_width(width: u32) -> u32 {
+    width.clamp(32, 256).next_multiple_of(16)
 }
 
 fn image_url(url: &str, width: u32, kind: Kind) -> String {
     match kind {
         Kind::Thumbnail => thumbnail(url, width),
-        Kind::Emote => scaled_png(url, width),
+        Kind::Emote | Kind::Picture(_) => scaled_png(url, width),
         Kind::Avatar => avatar_jpeg(url, width),
         Kind::Banner => banner_jpeg(url, width),
     }
@@ -270,9 +401,18 @@ fn rgba_bytes(width: u32) -> usize {
 fn decode(bytes: &[u8], width: u32) -> Option<Bitmap> {
     let pixels = read_image(bytes, width, width * 9 / 16)?;
     let (w, h) = pixels.dimensions();
-    let mut data = pixels.into_raw();
-    let (w, h) = crop_widescreen(&mut data, w, h);
-    Bitmap::from_rgba(w, h, data)
+    widescreen_bitmap(pixels.into_raw(), w, h)
+}
+
+pub(crate) fn decode_picture(bytes: &[u8], edge: u32) -> Option<Bitmap> {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(edge);
+    limits.max_image_height = Some(edge);
+    limits.max_alloc = Some(4 * 1024 * 1024);
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png);
+    reader.limits(limits);
+    let rgba = reader.decode().ok()?.into_rgba8();
+    Bitmap::from_rgba(rgba.width(), rgba.height(), rgba.into_raw())
 }
 
 fn decode_bounded(bytes: &[u8], width: u32, height: u32) -> Option<Bitmap> {
@@ -298,26 +438,128 @@ fn read_image(bytes: &[u8], width: u32, height: u32) -> Option<image::RgbaImage>
 }
 
 // CPUI stretches bitmaps to the image bounds. Both decoders supply bounded, packed 4-byte pixels.
-pub(crate) fn crop_widescreen(data: &mut Vec<u8>, w: u32, h: u32) -> (u32, u32) {
+pub(crate) fn widescreen_bitmap(
+    data: impl AsRef<[u8]> + Into<Arc<[u8]>>,
+    w: u32,
+    h: u32,
+) -> Option<Bitmap> {
     let width = w.min((h * 16 + 4) / 9).max(1);
     let height = h.min((w * 9 + 8) / 16).max(1);
-    if (width, height) != (w, h) {
-        let left = (w - width) / 2;
-        let top = (h - height) / 2;
-        let stride = (width * 4) as usize;
-        for row in 0..height {
-            let start = (((row + top) * w + left) * 4) as usize;
-            data.copy_within(start..start + stride, row as usize * stride);
-        }
-        data.truncate(stride * height as usize);
+    if (width, height) == (w, h) || h == w * 9 / 16 {
+        return Bitmap::from_rgba(w, h, data);
     }
-    (width, height)
+    let left = (w - width) / 2;
+    let top = (h - height) / 2;
+    let stride = (width * 4) as usize;
+    let mut cropped = Vec::with_capacity(stride * height as usize);
+    for row in top..top + height {
+        let start = ((row * w + left) * 4) as usize;
+        cropped.extend_from_slice(&data.as_ref()[start..start + stride]);
+    }
+    Bitmap::from_rgba(width, height, cropped)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use image::{DynamicImage, Rgba, RgbaImage};
+
+    #[tokio::test]
+    async fn evicted_images_decode_again_without_downloading_or_reencoding() -> anyhow::Result<()> {
+        let mut covers = Covers::new()?;
+        let src = "//i0.hdslb.com/bfs/example.jpg";
+        for (kind, format, height) in [
+            (Kind::Thumbnail, ImageFormat::Jpeg, 90),
+            (Kind::Picture(160), ImageFormat::Png, 128),
+        ] {
+            let mut encoded = Cursor::new(Vec::new());
+            DynamicImage::new_rgb8(160, height).write_to(&mut encoded, format)?;
+            let bytes = encoded.into_inner();
+            let target = image_url(src, 160, kind);
+            let first = load_image(&target, None, async { Ok(bytes.clone()) }, 160, kind).await;
+            covers.finish(src.into(), 160, first);
+            let pixels = covers.cache.ready[src].bitmap.rgba().to_vec();
+            covers.cache.frame += Duration::from_secs(1);
+            assert!(covers.cache.make_room(MAX_BYTES, 1));
+            assert!(covers.cache.ready.is_empty());
+            let cached = covers.encoded.get(&target);
+            assert_eq!(cached.as_deref(), Some(bytes.as_slice()));
+            let hit = load_image(
+                &target,
+                cached,
+                async { panic!("unexpected download") },
+                160,
+                kind,
+            )
+            .await;
+            covers.finish(src.into(), 160, hit);
+            assert_eq!(covers.cache.ready[src].bitmap.rgba(), pixels);
+            assert!(covers.encoded.get(&image_url(src, 320, kind)).is_none());
+        }
+        covers.clear();
+        assert!(covers.cache.ready.is_empty());
+        assert!(
+            covers
+                .encoded
+                .get(&image_url(src, 160, Kind::Thumbnail))
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_decodes_never_enter_either_tier() -> anyhow::Result<()> {
+        let mut covers = Covers::new()?;
+        let result = load_image("bad", None, async { Ok(vec![0; 12]) }, 160, Kind::Thumbnail).await;
+        covers.finish("bad".into(), 160, result);
+        assert!(covers.cache.ready.is_empty());
+        assert!(covers.encoded.get("bad").is_none());
+        assert!(covers.cache.cooling_down("bad", Instant::now()));
+        Ok(())
+    }
+
+    #[test]
+    fn fast_scrolling_preserves_encoded_space_but_visible_bitmaps_can_borrow_it() {
+        let mut cache = Cache::new();
+        let bitmap = Bitmap::from_rgba(512, 512, vec![0; 1024 * 1024]);
+        for id in 0..16 {
+            assert!(cache.make_room(1024 * 1024, 1));
+            cache.finish(id.to_string(), 512, bitmap.clone(), cache.frame);
+        }
+        assert_eq!(cache.bytes, MAX_BYTES);
+        assert!(!cache.make_room(1, 1));
+        cache.frame += Duration::from_millis(16);
+        assert!(cache.make_room(1024 * 1024, 1));
+        assert_eq!(cache.bytes + 1024 * 1024 + ENCODED_BUDGET, MAX_BYTES);
+    }
+
+    #[test]
+    fn cold_bitmaps_expire_after_scrolling_while_visible_ones_stay() {
+        let mut cache = Cache::new();
+        let bitmap = Bitmap::from_rgba(480, 270, vec![0; rgba_bytes(480)]);
+        for id in 0..24 {
+            cache.finish(id.to_string(), 480, bitmap.clone(), cache.frame);
+        }
+        assert!(cache.bytes > WARM_BYTES);
+        assert_eq!(cache.trim_cold(), None);
+        cache.frame += SCROLL_GRACE / 2;
+        assert_eq!(cache.trim_cold(), Some(SCROLL_GRACE / 2));
+        cache.frame += SCROLL_GRACE;
+        let now = cache.frame;
+        for id in 0..14 {
+            cache
+                .ready
+                .get_mut(&id.to_string())
+                .expect("cover")
+                .last_used = now;
+        }
+        assert_eq!(cache.trim_cold(), None);
+        assert_eq!(cache.ready.len(), 14);
+        assert_eq!(cache.bytes, rgba_bytes(480) * 14);
+        cache.frame += SCROLL_GRACE * 2;
+        assert_eq!(cache.trim_cold(), None);
+        assert!(cache.bytes <= WARM_BYTES);
+    }
 
     #[test]
     fn space_banner_keeps_its_aspect_ratio_until_layout() -> anyhow::Result<()> {
@@ -332,14 +574,37 @@ mod tests {
     }
 
     #[test]
-    fn quantizes_physical_width_before_sizing() {
-        assert_eq!(bucket(1), 160);
-        assert_eq!(bucket(222), 224);
-        assert_eq!(rgba_bytes(224), 224 * 126 * 4);
-        assert_eq!(bucket(289), 320);
-        assert_eq!(bucket(320), 320);
-        assert_eq!(bucket(u32::MAX), 480);
-        assert_eq!(rgba_bytes(320), 320 * 180 * 4);
+    fn avatars_are_sized_independently_of_video_covers() {
+        assert_eq!(avatar_width(1), 32);
+        assert_eq!(avatar_width(49), 64);
+        assert_eq!(avatar_width(64), 64);
+        assert_eq!(avatar_width(125), 128);
+        assert_eq!(avatar_width(u32::MAX), 256);
+    }
+
+    #[test]
+    fn native_thumbnail_size_survives_rounding_and_small_resizes() -> anyhow::Result<()> {
+        struct Thumbnails(Covers);
+        impl cpui::App for Thumbnails {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                for width in [221, 224, 220] {
+                    let cover = self.0.get(ui, "image", width);
+                    assert_eq!(cover.map(|b| b.size()), Some((221, 124)));
+                    assert!(self.0.pending.is_empty());
+                }
+            }
+        }
+
+        let mut covers = Covers::new()?;
+        let pixels = vec![0; rgba_bytes(221)];
+        let bitmap = widescreen_bitmap(pixels, 221, 124);
+        covers
+            .cache
+            .finish("image".into(), 221, bitmap, Instant::now());
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut screen = cpui::Offscreen::new(320., 180., 1.)?;
+        ctx.frame(&mut screen, &mut Thumbnails(covers));
+        Ok(())
     }
 
     #[test]
@@ -367,7 +632,7 @@ mod tests {
             fn ui(&mut self, ui: &mut Ui<'_>) {
                 assert_eq!(self.0.get(ui, "same", 160).map(|b| b.size()), Some((16, 9)));
                 assert_eq!(
-                    self.0.profile(ui, "same", 160).map(|b| b.size()),
+                    self.0.profile(ui, "same", 160.).map(|b| b.size()),
                     Some((16, 16))
                 );
             }
@@ -428,7 +693,7 @@ mod tests {
 
     #[test]
     fn reserves_pending_bytes_without_evicting_this_frame() {
-        let mut cache = Cache::default();
+        let mut cache = Cache::new();
         let now = Instant::now();
         cache.finish(
             "old".into(),
@@ -436,7 +701,7 @@ mod tests {
             Bitmap::from_rgba(1, 1, [0; 4].to_vec()),
             now,
         );
-        cache.frame += 1;
+        cache.frame += Duration::from_millis(1);
         cache.finish(
             "new".into(),
             160,
@@ -451,7 +716,7 @@ mod tests {
 
     #[test]
     fn failures_expire_and_are_bounded() {
-        let mut cache = Cache::default();
+        let mut cache = Cache::new();
         let now = Instant::now();
         for id in 0..=MAX_FAILURES {
             cache.finish(id.to_string(), 160, None, now);

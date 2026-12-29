@@ -200,7 +200,7 @@ fn viewport(pixels: u32) -> VideoSize {
     VideoSize::new(width, width * 9 / 16)
 }
 
-fn cover_bitmap(mut frame: VideoFrame) -> Option<Bitmap> {
+fn cover_bitmap(frame: VideoFrame) -> Option<Bitmap> {
     let (w, h) = (frame.width, frame.height);
     if !(1..=MAX_WIDTH).contains(&w)
         || !(1..=MAX_HEIGHT).contains(&h)
@@ -208,11 +208,7 @@ fn cover_bitmap(mut frame: VideoFrame) -> Option<Bitmap> {
     {
         return None;
     }
-    let (width, height) = crate::covers::crop_widescreen(&mut frame.data, w, h);
-    for pixel in frame.data.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
-    Bitmap::from_rgba(width, height, frame.data)
+    crate::covers::widescreen_bitmap(frame.data, w, h)
 }
 
 #[cfg(test)]
@@ -368,7 +364,19 @@ mod tests {
     }
 
     #[test]
-    fn bounds_readback_and_center_crops_bgra_without_stretching() -> anyhow::Result<()> {
+    fn widescreen_preview_shares_pixels_with_the_player() -> anyhow::Result<()> {
+        let frame = VideoFrame {
+            width: 320,
+            height: 180,
+            data: vec![0; 320 * 180 * 4].into(),
+        };
+        let bitmap = cover_bitmap(frame.clone()).ok_or_else(|| anyhow::anyhow!("invalid frame"))?;
+        assert!(std::ptr::eq(bitmap.rgba(), frame.data.as_ref()));
+        Ok(())
+    }
+
+    #[test]
+    fn bounds_readback_and_center_crops_rgba_without_stretching() -> anyhow::Result<()> {
         assert_eq!(viewport(224), VideoSize::new(224, 126));
         assert_eq!(viewport(u32::MAX), VideoSize::new(320, 180));
         let frame = VideoFrame {
@@ -378,14 +386,14 @@ mod tests {
         };
         let bitmap = cover_bitmap(frame).ok_or_else(|| anyhow::anyhow!("invalid fixture"))?;
         assert_eq!(bitmap.size(), (4, 2));
-        assert_eq!(&bitmap.rgba()[..4], &[2, 1, 1, 255]);
-        assert_eq!(&bitmap.rgba()[16..20], &[2, 1, 7, 255]);
+        assert_eq!(&bitmap.rgba()[..4], &[1, 1, 2, 255]);
+        assert_eq!(&bitmap.rgba()[16..20], &[7, 1, 2, 255]);
         for (width, height) in [(0, 0), (321, 1), (1, 181), (u32::MAX, u32::MAX)] {
             assert!(
                 cover_bitmap(VideoFrame {
                     width,
                     height,
-                    data: vec![]
+                    data: Arc::from([])
                 })
                 .is_none()
             );

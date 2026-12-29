@@ -41,6 +41,18 @@ pub(crate) struct WorkerSlots {
     pub(crate) native: Arc<NativeSlot>,
 }
 
+impl WorkerSlots {
+    pub(crate) fn publish_readback(&self, frame: VideoFrame) {
+        if lock(&self.frame).replace(frame).is_some() {
+            return;
+        }
+        let wake = lock(&self.native.state).wake.clone();
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RenderBackend {
     GpuPreferred,
@@ -228,14 +240,14 @@ impl Player {
         self.inner.wake.signal();
     }
 
-    /// Wakes the consumer when native frames become available. Runs on the
+    /// Wakes the consumer when frames become available. Runs on the
     /// worker thread outside the queue lock; the callback must not block.
-    pub fn set_native_frame_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+    pub fn set_frame_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
         self.inner.native.set_wake(Some(wake));
     }
 
-    /// Clears the registered native frame wake callback.
-    pub fn clear_native_frame_wake(&self) {
+    /// Clears the registered frame wake callback.
+    pub fn clear_frame_wake(&self) {
         self.inner.native.set_wake(None);
     }
 
@@ -508,6 +520,33 @@ mod tests {
             },
             color: Default::default(),
         }
+    }
+
+    #[test]
+    fn software_frames_wake_after_consumption_and_replace_stale_pixels() {
+        let slots = WorkerSlots::default();
+        let frame = Arc::downgrade(&slots.frame);
+        let (tx, rx) = mpsc::channel();
+        slots.native.set_wake(Some(Arc::new(move || {
+            let queued = frame
+                .upgrade()
+                .and_then(|slot| slot.try_lock().ok()?.as_ref().map(|frame| frame.data[0]));
+            let _ = tx.send(queued);
+        })));
+        let publish = |red| {
+            slots.publish_readback(VideoFrame {
+                width: 1,
+                height: 1,
+                data: [red, 0, 0, 255].into(),
+            })
+        };
+        publish(1);
+        publish(2);
+        assert_eq!(rx.try_recv(), Ok(Some(1)));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(lock(&slots.frame).take().map(|f| f.data[0]), Some(2));
+        publish(3);
+        assert_eq!(rx.try_recv(), Ok(Some(3)));
     }
 
     #[test]

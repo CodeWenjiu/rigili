@@ -44,6 +44,7 @@ typedef struct {
     int audio_stream;
     AVCodecContext *video_dec;
     AVCodecContext *audio_dec;
+    int video_threads;
     AVBufferRef *hw_device;
     int hw_vaapi_active;
     SwrContext *swr;
@@ -184,6 +185,7 @@ static int open_decoders(
     ctx->audio_sample_rate = audio_out_rate > 0 ? audio_out_rate : 48000;
 
     if (want_video) {
+        ctx->video_threads = video_threads;
         int idx = av_find_best_stream(ctx->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
         if (idx >= 0) {
             AVStream *st = ctx->fmt->streams[idx];
@@ -355,19 +357,43 @@ static int pktq_feed(RigiliPktQueue *q, AVCodecContext *dec) {
     return ret == 0 ? 1 : -2;
 }
 
+static void free_video_decoder(RigiliAv *ctx) {
+    pktq_clear(&ctx->vq);
+    if (ctx->sws) {
+        sws_freeContext(ctx->sws);
+        ctx->sws = NULL;
+    }
+    avcodec_free_context(&ctx->video_dec);
+    av_buffer_unref(&ctx->hw_device);
+}
+
+int rigili_av_suspend_video(RigiliAv *ctx) {
+    if (!ctx->video_dec || ctx->audio_dec || !ctx->fmt->pb ||
+        !(ctx->fmt->pb->seekable & AVIO_SEEKABLE_NORMAL)) return 0;
+    av_frame_unref(ctx->vframe);
+    av_frame_unref(ctx->sw_frame);
+    free_video_decoder(ctx);
+    return 1;
+}
+
+int rigili_av_resume_video(RigiliAv *ctx) {
+    if (ctx->video_dec || ctx->video_stream < 0) return ctx->hw_vaapi_active;
+    int hw = ctx->hw_vaapi_active;
+    ctx->hw_vaapi_active = 0;
+    int ret = open_decoders(ctx, 1, 0, hw, ctx->video_threads, ctx->audio_sample_rate);
+    return ret < 0 || !ctx->video_dec ? -1 : ctx->hw_vaapi_active;
+}
+
 void rigili_av_close(RigiliAv *ctx) {
     if (!ctx) return;
-    pktq_clear(&ctx->vq);
     pktq_clear(&ctx->aq);
-    if (ctx->sws) sws_freeContext(ctx->sws);
     if (ctx->swr) swr_free(&ctx->swr);
     if (ctx->vframe) av_frame_free(&ctx->vframe);
     if (ctx->aframe) av_frame_free(&ctx->aframe);
     if (ctx->sw_frame) av_frame_free(&ctx->sw_frame);
     if (ctx->pkt) av_packet_free(&ctx->pkt);
-    if (ctx->video_dec) avcodec_free_context(&ctx->video_dec);
+    free_video_decoder(ctx);
     if (ctx->audio_dec) avcodec_free_context(&ctx->audio_dec);
-    if (ctx->hw_device) av_buffer_unref(&ctx->hw_device);
     if (ctx->fmt) avformat_close_input(&ctx->fmt);
     if (ctx->avio) {
         av_freep(&ctx->avio->buffer);
@@ -403,6 +429,7 @@ static RigiliAv *alloc_av(void) {
 RigiliAv *rigili_av_open_custom(
     void *opaque,
     RigiliAvioReadFn read_fn,
+    RigiliAvioReadFn read_sample_fn,
     RigiliAvioSeekFn seek_fn,
     RigiliInterruptFn interrupt_fn,
     void *interrupt_opaque,
@@ -455,6 +482,12 @@ RigiliAv *rigili_av_open_custom(
         return NULL;
     }
 
+    /* MOV reads one indexed sample at a time. Buffered AVIO can expose a
+       partial sample to the codec parser when the next read is interrupted. */
+    if (read_sample_fn && ctx->fmt->iformat == av_find_input_format("mov")) {
+        ctx->avio->direct = 1;
+        ctx->avio->read_packet = read_sample_fn;
+    }
     ret = avformat_find_stream_info(ctx->fmt, NULL);
     if (ret < 0) {
         if (err_buf && err_len) av_strerror(ret, err_buf, err_len);
@@ -805,14 +838,12 @@ int rigili_av_export_vaapi_dmabuf(RigiliAv *ctx, RigiliVaapiDmabuf *out) {
     return 0;
 }
 
-/* Converts current video frame (downloading from VA-API if needed) into BGRA8 or RGBA8 buffer. */
 int rigili_av_video_to_rgba(
     RigiliAv *ctx,
     uint8_t *dst,
     int dst_w,
     int dst_h,
-    int dst_stride,
-    int bgra
+    int dst_stride
 ) {
     if (!ctx || !ctx->vframe || !dst || dst_w <= 0 || dst_h <= 0) return -1;
     AVFrame *src = ctx->vframe;
@@ -824,7 +855,6 @@ int rigili_av_video_to_rgba(
         src = ctx->sw_frame;
     }
 
-    enum AVPixelFormat dst_fmt = bgra ? AV_PIX_FMT_BGRA : AV_PIX_FMT_RGBA;
     if (!ctx->sws ||
         ctx->sws_src_w != src->width ||
         ctx->sws_src_h != src->height ||
@@ -838,7 +868,7 @@ int rigili_av_video_to_rgba(
             (enum AVPixelFormat)src->format,
             dst_w,
             dst_h,
-            dst_fmt,
+            AV_PIX_FMT_RGBA,
             SWS_FAST_BILINEAR,
             NULL,
             NULL,
@@ -863,7 +893,7 @@ int rigili_av_video_to_rgba(
         dst_planes,
         dst_linesizes
     );
-    return scaled > 0 ? 0 : -1;
+    return scaled == dst_h ? 0 : -1;
 }
 
 /* Returns: >= 0 stereo frames written into out_samples, -1 = EAGAIN, -2 = EOF, -3 = error */

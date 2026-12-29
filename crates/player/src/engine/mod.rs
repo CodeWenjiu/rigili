@@ -380,6 +380,7 @@ impl EngineState {
         }
         self.pending_video = None;
         self.last_presented = None;
+        self.last_frame_rgba = None;
         self.video_session = None;
         self.audio_session = None;
     }
@@ -559,7 +560,7 @@ impl EngineState {
         if frame.frame.pts >= 0.0 {
             self.last_video_pts = frame.frame.pts;
         }
-        if self.present_frame(&mut frame, &slots.frame, &slots.native) {
+        if self.present_frame(&mut frame, slots) {
             self.last_present_at = Instant::now();
         }
         self.last_presented = Some(frame);
@@ -830,12 +831,8 @@ impl EngineState {
         None
     }
 
-    fn pump_video(
-        &mut self,
-        frame_slot: &Mutex<Option<VideoFrame>>,
-        native: &NativeSlot,
-        status: &StatusSlot,
-    ) -> Duration {
+    fn pump_video(&mut self, slots: &WorkerSlots) -> Duration {
+        let status = &slots.status;
         if self.audio_state == AudioState::Loading {
             return Duration::from_millis(1);
         }
@@ -892,37 +889,33 @@ impl EngineState {
 
         let mut frame = self.pending_video.take().expect("pending video");
         self.last_video_pts = pts;
-        if self.rendering && self.present_frame(&mut frame, frame_slot, native) {
+        if self.rendering && self.present_frame(&mut frame, slots) {
             self.last_present_at = Instant::now();
         }
         self.last_presented = Some(frame);
         Duration::ZERO
     }
 
-    fn redraw_last(&mut self, frame_slot: &Mutex<Option<VideoFrame>>, native: &NativeSlot) {
+    fn redraw_last(&mut self, slots: &WorkerSlots) {
         if !self.rendering || self.audio_state == AudioState::Loading {
             return;
         }
-        self.sync_native_state(native);
+        self.sync_native_state(&slots.native);
         if self.native_enabled {
             if let Some(mut frame) = self.last_presented.take() {
-                self.present_frame(&mut frame, frame_slot, native);
+                self.present_frame(&mut frame, slots);
                 self.last_presented = Some(frame);
             } else if let Some(mut frame) = self.pending_video.take() {
-                self.present_frame(&mut frame, frame_slot, native);
+                self.present_frame(&mut frame, slots);
                 self.pending_video = Some(frame);
             }
         } else if let Some(vf) = self.last_frame_rgba.clone() {
-            *lock(frame_slot) = Some(vf);
+            slots.publish_readback(vf);
         }
     }
 
-    fn present_frame(
-        &mut self,
-        pending: &mut PendingVideo,
-        frame_slot: &Mutex<Option<VideoFrame>>,
-        native: &NativeSlot,
-    ) -> bool {
+    fn present_frame(&mut self, pending: &mut PendingVideo, slots: &WorkerSlots) -> bool {
+        let native = &slots.native;
         let vid_w = pending.frame.width.max(1) as u32;
         let vid_h = pending.frame.height.max(1) as u32;
         if self.video_size != Some(VideoSize::new(vid_w, vid_h)) {
@@ -978,6 +971,9 @@ impl EngineState {
                                 );
                             }
                         }
+                        if self.last_frame_rgba.take().is_some() {
+                            *lock(&slots.frame) = None;
+                        }
                         return native.publish(native_frame);
                     }
                     Err(error) => {
@@ -996,21 +992,21 @@ impl EngineState {
 
         // Software readback path (hover preview or non-Wayland fallback).
         let (out_w, out_h) = readback_dimensions(VideoSize::new(vid_w, vid_h), self.viewport);
-        let mut data = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
-        let ok = self
+        let Some(data) = self
             .video_session
             .as_mut()
-            .is_some_and(|session| session.video_to_rgba(&mut data, out_w, out_h, true));
-        if ok {
-            let vf = VideoFrame {
-                width: out_w,
-                height: out_h,
-                data,
-            };
-            self.last_frame_rgba = Some(vf.clone());
-            *lock(frame_slot) = Some(vf);
-        }
-        ok
+            .and_then(|session| session.video_to_rgba(out_w, out_h))
+        else {
+            return false;
+        };
+        let frame = VideoFrame {
+            width: out_w,
+            height: out_h,
+            data,
+        };
+        self.last_frame_rgba = Some(frame.clone());
+        slots.publish_readback(frame);
+        true
     }
 
     fn publish_status(&mut self, status: &StatusSlot) {
@@ -1213,7 +1209,16 @@ pub(crate) fn run_engine_worker(
                         state.video_enabled = enabled;
                         state.last_progress = slots.status.mark_progress(state.stream_id);
                         if enabled {
-                            if pending_seek.is_some() || state.video_session.is_none() {
+                            let Some(video) = &mut state.video_session else {
+                                continue;
+                            };
+                            if !video.resume_video() {
+                                state.fail_playback("无法恢复视频解码器");
+                                state.publish_status(&slots.status);
+                                continue;
+                            }
+                            state.hwdec = video.info.hw_vaapi.then(|| "vaapi".to_owned());
+                            if pending_seek.is_some() {
                                 continue;
                             }
                             let pos = state.master_clock();
@@ -1230,6 +1235,13 @@ pub(crate) fn run_engine_worker(
                         } else {
                             state.pending_video = None;
                             state.last_presented = None;
+                            state.last_frame_rgba = None;
+                            *lock(&slots.frame) = None;
+                            if state.audio_session.is_some()
+                                && let Some(video) = &mut state.video_session
+                            {
+                                video.suspend_video();
+                            }
                             if let Some(vk) = &mut state.vk_renderer {
                                 vk.release_resources();
                             }
@@ -1239,13 +1251,13 @@ pub(crate) fn run_engine_worker(
                 Command::SetRendering(enabled) => {
                     state.rendering = enabled;
                     if enabled && state.paused {
-                        state.redraw_last(&slots.frame, &slots.native);
+                        state.redraw_last(&slots);
                     }
                 }
                 Command::SetViewport(size) => {
                     state.viewport = size;
                     if state.paused && state.video_session.is_some() {
-                        state.redraw_last(&slots.frame, &slots.native);
+                        state.redraw_last(&slots);
                     }
                 }
                 Command::SetHdrCapabilities(caps) => {
@@ -1253,13 +1265,13 @@ pub(crate) fn run_engine_worker(
                         state.hdr_caps = caps;
                         state.logged_hdr_mode = None;
                         if state.paused && state.video_session.is_some() {
-                            state.redraw_last(&slots.frame, &slots.native);
+                            state.redraw_last(&slots);
                         }
                     }
                 }
                 Command::Redraw => {
                     if state.paused {
-                        state.redraw_last(&slots.frame, &slots.native);
+                        state.redraw_last(&slots);
                     }
                 }
                 Command::Shutdown => {
@@ -1317,7 +1329,7 @@ pub(crate) fn run_engine_worker(
         if slots.interrupt.pending() {
             continue;
         }
-        let wait = state.pump_video(&slots.frame, &slots.native, &slots.status);
+        let wait = state.pump_video(&slots);
 
         let clock_speed_changed =
             (state.clock_speed() - state.last_published_clock_speed).abs() > 1e-3;
@@ -1346,6 +1358,27 @@ mod tests {
         stream::BufferProgress, video_frame_action,
     };
     use crate::{HdrCapabilities, NATIVE_SLOTS, Player, TransferKind, VideoSize};
+
+    #[test]
+    fn paused_software_redraw_shares_the_last_frame_and_releases_it_on_unload() {
+        let slots = WorkerSlots::default();
+        let mut state = EngineState::new(RenderBackend::Software);
+        let data: std::sync::Arc<[u8]> = [10, 20, 30, 255].into();
+        state.paused = true;
+        state.last_frame_rgba = Some(super::VideoFrame {
+            width: 1,
+            height: 1,
+            data: data.clone(),
+        });
+        state.redraw_last(&slots);
+        assert!(
+            super::lock(&slots.frame)
+                .as_ref()
+                .is_some_and(|frame| std::sync::Arc::ptr_eq(&frame.data, &data))
+        );
+        state.unload(&slots.frame, &slots.status);
+        assert_eq!(std::sync::Arc::strong_count(&data), 1);
+    }
 
     #[test]
     fn preroll_trims_only_samples_before_the_seek_target() {
@@ -1503,7 +1536,7 @@ mod tests {
         let export_buffers = || {
             let player = Player::new();
             let (tx, rx) = std::sync::mpsc::channel();
-            player.set_native_frame_wake(std::sync::Arc::new(move || {
+            player.set_frame_wake(std::sync::Arc::new(move || {
                 let _ = tx.send(());
             }));
             player.set_viewport(VideoSize::new(640, 360));

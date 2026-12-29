@@ -413,8 +413,7 @@ pub(super) fn profile_avatar(
     url: &str,
     size: f32,
 ) {
-    let pixels = (size * ui.scale_factor() * ui.subtree_scale()).ceil() as u32;
-    let face = covers.profile(ui, url.trim(), pixels);
+    let face = covers.profile(ui, url.trim(), size);
     let avatar = ui.avatar(name).size(size);
     if let Some(face) = &face {
         avatar.image(face);

@@ -1259,7 +1259,8 @@ fn stat(ui: &mut Ui<'_>, icon: IconName, value: &str) {
 fn author_row(ui: &mut Ui<'_>, covers: &mut Covers, owner: &Owner, meta: &str) -> bool {
     let name = owner.name.trim();
     let name = if name.is_empty() { "UP 主" } else { name };
-    let face = covers.profile(ui, owner.face.trim(), 96);
+    const AVATAR_SIZE: f32 = 38.;
+    let face = covers.profile(ui, owner.face.trim(), AVATAR_SIZE);
     let hover = ui.theme().muted;
     let (nickname, row) = ui
         .row()
@@ -1276,7 +1277,7 @@ fn author_row(ui: &mut Ui<'_>, covers: &mut Covers, owner: &Owner, meta: &str) -
                 .p(1)
                 .border(1, border)
                 .children(|ui| {
-                    let avatar = ui.avatar(name).size(38);
+                    let avatar = ui.avatar(name).size(AVATAR_SIZE);
                     if let Some(face) = &face {
                         avatar.image(face);
                     }

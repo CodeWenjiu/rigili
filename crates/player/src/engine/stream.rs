@@ -21,6 +21,8 @@ const READ_TIMEOUT: Duration = Duration::from_secs(15);
 const INTERRUPT_INTERVAL: Duration = Duration::from_millis(40);
 const MAX_RETRIES: u32 = 2;
 const CHUNK_SIZE: usize = 256 * 1024;
+const MIB: usize = 1024 * 1024;
+const PREFETCH_SECONDS: f64 = 8.;
 
 fn shared_http() -> &'static (tokio::runtime::Runtime, reqwest::Client) {
     static HTTP: OnceLock<(tokio::runtime::Runtime, reqwest::Client)> = OnceLock::new();
@@ -74,6 +76,28 @@ pub(super) enum StreamKind {
     Preview,
 }
 
+impl StreamKind {
+    fn cache_limits(self) -> (usize, usize) {
+        match self {
+            Self::Video => (4 * MIB, 24 * MIB),
+            Self::Audio => (MIB, 3 * MIB),
+            Self::Preview => (2 * MIB, 2 * MIB),
+        }
+    }
+
+    fn cache_budget(self, length: Option<u64>, duration: f64) -> usize {
+        let (min, max) = self.cache_limits();
+        let Some(bytes) = length.filter(|&len| len > 0) else {
+            return max;
+        };
+        if !duration.is_finite() || duration <= 0. {
+            return max;
+        }
+        let ahead = (bytes as f64 / duration * PREFETCH_SECONDS).ceil() as usize;
+        ahead.clamp(min / 2, max / 2).next_multiple_of(CHUNK_SIZE) * 2
+    }
+}
+
 pub(super) enum StreamSource {
     Url(String),
     Http(Box<HttpStream>),
@@ -84,11 +108,7 @@ impl StreamSource {
         if !is_http_url(url) || is_hls_url(url) {
             return Self::Url(url.to_owned());
         }
-        let max_buffer_bytes = match kind {
-            StreamKind::Video => 24 * 1024 * 1024,
-            StreamKind::Audio => 3 * 1024 * 1024,
-            StreamKind::Preview => 2 * 1024 * 1024,
-        };
+        let (max_buffer_bytes, _) = kind.cache_limits();
         Self::Http(Box::new(HttpStream::start(
             url.to_owned(),
             kind,
@@ -105,25 +125,22 @@ struct CachedChunk {
 
 struct BlockCache {
     chunks: HashMap<u64, CachedChunk>,
-    cached_bytes: usize,
-    max_bytes: usize,
-    prefetch_ahead: usize,
+    max_chunks: usize,
     tick: u64,
 }
 
 impl BlockCache {
     fn new(max_bytes: usize) -> Self {
-        let max_bytes = max_bytes.max(CHUNK_SIZE * 2);
-        // Reserve half of the cache budget for backward history and recently
-        // visited jump regions so short rewinds and glance-and-return seeks hit RAM.
-        let prefetch_ahead = (max_bytes / 2).max(CHUNK_SIZE);
         Self {
             chunks: HashMap::new(),
-            cached_bytes: 0,
-            max_bytes,
-            prefetch_ahead,
+            max_chunks: (max_bytes / CHUNK_SIZE).max(2),
             tick: 0,
         }
+    }
+
+    fn prefetch_ahead(&self) -> usize {
+        // Keep the other half for short rewinds and recently visited ranges.
+        self.max_chunks / 2 * CHUNK_SIZE
     }
 
     fn has_byte(&self, offset: u64) -> bool {
@@ -198,64 +215,51 @@ impl BlockCache {
             let in_chunk = (offset % CHUNK_SIZE as u64) as usize;
             let take = bytes.len().min(CHUNK_SIZE - in_chunk);
             self.tick = self.tick.wrapping_add(1);
-            let tick = self.tick;
-
-            let added = {
-                let chunk = self.chunks.entry(idx).or_insert_with(|| CachedChunk {
-                    data: Vec::with_capacity(CHUNK_SIZE.min(bytes.len().max(64 * 1024))),
-                    last_used: tick,
-                });
-                chunk.last_used = tick;
-                if chunk.data.len() == in_chunk {
-                    chunk.data.extend_from_slice(&bytes[..take]);
-                    take
-                } else if chunk.data.len() > in_chunk {
-                    let overlap = chunk.data.len() - in_chunk;
-                    if overlap < take {
-                        chunk.data.extend_from_slice(&bytes[overlap..take]);
-                        take - overlap
-                    } else {
-                        0
-                    }
-                } else {
-                    0
+            if in_chunk == 0 && !self.chunks.contains_key(&idx) {
+                let mut data = self.take_buffer(read_pos);
+                data.clear();
+                self.chunks.insert(
+                    idx,
+                    CachedChunk {
+                        data,
+                        last_used: self.tick,
+                    },
+                );
+            }
+            if let Some(chunk) = self.chunks.get_mut(&idx) {
+                chunk.last_used = self.tick;
+                if let Some(overlap) = chunk.data.len().checked_sub(in_chunk)
+                    && overlap < take
+                {
+                    chunk.data.extend_from_slice(&bytes[overlap..take]);
                 }
-            };
-
-            self.cached_bytes += added;
+            }
             offset += take as u64;
             bytes = &bytes[take..];
-
-            if self.cached_bytes > self.max_bytes {
-                self.evict(idx, read_pos);
-            }
         }
     }
 
-    fn evict(&mut self, writing_idx: u64, read_pos: u64) {
-        let keep_start = read_pos / CHUNK_SIZE as u64;
-        let keep_end = read_pos.saturating_add(self.prefetch_ahead as u64) / CHUNK_SIZE as u64;
-        while self.cached_bytes > self.max_bytes {
-            let victim = self
-                .chunks
-                .iter()
-                .filter(|&(&idx, _)| idx != writing_idx && !(idx >= keep_start && idx <= keep_end))
-                .min_by_key(|(_, chunk)| chunk.last_used)
-                .map(|(&idx, _)| idx)
-                .or_else(|| {
-                    self.chunks
-                        .iter()
-                        .filter(|&(&idx, _)| idx != writing_idx && idx != keep_start)
-                        .min_by_key(|(_, chunk)| chunk.last_used)
-                        .map(|(&idx, _)| idx)
-                });
-            let Some(victim) = victim else {
-                break;
-            };
-            if let Some(removed) = self.chunks.remove(&victim) {
-                self.cached_bytes = self.cached_bytes.saturating_sub(removed.data.len());
-            }
+    fn take_buffer(&mut self, read_pos: u64) -> Vec<u8> {
+        if self.chunks.len() < self.max_chunks {
+            return Vec::with_capacity(CHUNK_SIZE);
         }
+        let keep_start = read_pos / CHUNK_SIZE as u64;
+        let keep_end =
+            read_pos.saturating_add(self.prefetch_ahead() as u64 - 1) / CHUNK_SIZE as u64;
+        let victim = self
+            .chunks
+            .iter()
+            .min_by_key(|&(&idx, chunk)| {
+                (
+                    idx == keep_start,
+                    (keep_start..=keep_end).contains(&idx),
+                    chunk.last_used,
+                )
+            })
+            .map(|(&idx, _)| idx);
+        victim
+            .and_then(|idx| self.chunks.remove(&idx))
+            .map_or_else(|| Vec::with_capacity(CHUNK_SIZE), |chunk| chunk.data)
     }
 }
 
@@ -286,7 +290,7 @@ impl SharedBuffer {
 
     fn prefetch_space(&self) -> usize {
         self.read_pos
-            .saturating_add(self.cache.prefetch_ahead as u64)
+            .saturating_add(self.cache.prefetch_ahead() as u64)
             .saturating_sub(self.fetch_offset) as usize
     }
 
@@ -433,6 +437,17 @@ impl HttpStream {
         lock(&self.control.state).total_len
     }
 
+    pub(super) fn seekable(&self) -> bool {
+        lock(&self.control.state).seekable
+    }
+
+    pub(super) fn configure_cache(&self, duration: f64) {
+        let mut state = lock(&self.control.state);
+        let bytes = self.control.kind.cache_budget(state.total_len, duration);
+        state.cache.max_chunks = bytes / CHUNK_SIZE;
+        self.control.writable.notify_one();
+    }
+
     pub(super) fn buffer_progress(&self) -> BufferProgress {
         let state = lock(&self.control.state);
         let queued_bytes = state
@@ -445,6 +460,16 @@ impl HttpStream {
             total_len: state.total_len,
             eof,
         }
+    }
+
+    pub(super) fn suspend(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        let mut state = lock(&self.control.state);
+        state.generation = state.generation.wrapping_add(1);
+        state.fetcher_active = false;
+        state.cache.chunks.clear();
     }
 
     pub(super) fn abort(&self) {
@@ -493,6 +518,18 @@ impl HttpStream {
         }
     }
 
+    pub(super) fn read_sample(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            let read = self.read(&mut buf[filled..])?;
+            if read == 0 {
+                break;
+            }
+            filled += read;
+        }
+        Ok(filled)
+    }
+
     pub(super) fn seek(&mut self, offset: i64, whence: i32) -> Result<i64, String> {
         const AVSEEK_SIZE: i32 = 0x10000;
         const SEEK_SET: i32 = 0;
@@ -518,11 +555,11 @@ impl HttpStream {
     }
 
     fn seek_to(&mut self, target: u64) -> Result<(), String> {
-        if self.interrupt.pending() {
-            return Err("stream aborted".into());
-        }
         if target == self.pos {
             return Ok(());
+        }
+        if self.interrupt.pending() {
+            return Err("stream aborted".into());
         }
         let respawn = {
             let mut state = lock(&self.control.state);
@@ -781,7 +818,9 @@ mod tests {
 
     use reqwest::header::{CONTENT_RANGE, HeaderMap, HeaderValue};
 
-    use super::{BlockCache, CHUNK_SIZE, HttpStream, is_hls_url, parse_content_range};
+    use super::{
+        BlockCache, CHUNK_SIZE, HttpStream, MIB, StreamKind, is_hls_url, parse_content_range,
+    };
     use crate::engine::{AudioSink, EngineState, RenderBackend, WorkerSlots, lock};
     use crate::{AudioState, PlaybackPhase, Player, PlayerStatus};
 
@@ -950,7 +989,7 @@ mod tests {
             assert_eq!(waiting.phase, PlaybackPhase::Buffering);
             assert_eq!(waiting.time_pos, position);
             assert!(state.pending_video.is_some());
-            state.pump_video(&slots.frame, &slots.native, &slots.status);
+            state.pump_video(&slots);
             assert!(lock(&slots.frame).is_none());
 
             state.pump_audio(&slots.status);
@@ -975,7 +1014,7 @@ mod tests {
                 assert_eq!(state.master_clock(), position);
                 state.toggle_pause(&slots.status);
             } else {
-                state.pump_video(&slots.frame, &slots.native, &slots.status);
+                state.pump_video(&slots);
             }
             assert!(lock(&slots.frame).take().is_some());
             state
@@ -1149,6 +1188,26 @@ mod tests {
         check_interrupted_playback(&std::fs::read(path).expect("read test MP4"));
     }
 
+    #[test]
+    #[ignore = "requires a short fast-start MP4 in RIGILI_TEST_VIDEO"]
+    fn cancelling_a_stalled_mp4_preview_stops_without_a_playback_error() {
+        let path = std::env::var("RIGILI_TEST_VIDEO").expect("RIGILI_TEST_VIDEO");
+        let video = std::fs::read(path).expect("read test MP4");
+        let player = Player::new_software();
+        player.set_speed(2.0);
+        let mut stream = stalled_requests(&player, "video.m4s", 1)
+            .recv_timeout(Duration::from_secs(3))
+            .expect("preview request");
+        stream
+            .write_all(&response_until(&video, 0, video.len() / 2))
+            .expect("partial video");
+        let stalled = wait_for_phase(&player, PlaybackPhase::Buffering, Duration::from_secs(8));
+        assert!(stalled.time_pos > 0. && stalled.time_pos < stalled.duration);
+        player.stop();
+        let stopped = wait_for_phase(&player, PlaybackPhase::Idle, Duration::from_secs(2));
+        assert!(stopped.error.is_none());
+    }
+
     fn response_until(data: &[u8], start: usize, cut: usize) -> Vec<u8> {
         let total = data.len();
         let header = if start == 0 {
@@ -1272,6 +1331,29 @@ mod tests {
         assert_eq!(ranges.len(), 3);
         assert!(ranges[1].starts_with("bytes=3-"));
         assert!(ranges[2].starts_with("bytes=7-"));
+    }
+
+    #[test]
+    fn sample_reads_span_cache_blocks_and_finish_at_eof() {
+        let data = vec![0x5a; CHUNK_SIZE + 17];
+        let (url, _) = serve_responses(vec![response_until(&data, 0, data.len())]);
+        let mut stream = HttpStream::open(url, 2 * CHUNK_SIZE).expect("open");
+        let mut sample = vec![0; data.len()];
+        assert_eq!(stream.read_sample(&mut sample), Ok(data.len()));
+        assert_eq!(sample, data);
+        assert_eq!(stream.read_sample(&mut sample), Ok(0));
+    }
+
+    #[test]
+    fn sample_reads_never_publish_a_prefix_after_a_failed_range() {
+        let (url, _) = serve_responses(vec![
+            partial(0, 6, "abc"),
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        ]);
+        let mut stream = HttpStream::open(url, 2 * CHUNK_SIZE).expect("open");
+        assert!(stream.read_sample(&mut [0; 6]).is_err());
+        assert_eq!(stream.pos(), 3);
+        assert!(!stream.buffer_progress().eof);
     }
 
     #[test]
@@ -1413,6 +1495,72 @@ mod tests {
     }
 
     #[test]
+    fn suspended_stream_releases_memory_and_restarts_at_an_aligned_range() -> Result<(), String> {
+        let data = vec![9; CHUNK_SIZE * 3];
+        let (url, requests) = serve_responses(vec![
+            response_until(&data, 0, data.len()),
+            response_until(&data, CHUNK_SIZE, data.len()),
+        ]);
+        let mut stream = HttpStream::open(url, CHUNK_SIZE * 2)?;
+        assert_eq!(
+            requests.recv_timeout(Duration::from_secs(2)).as_deref(),
+            Ok("")
+        );
+        assert!(stream.seekable());
+        stream.suspend();
+        assert!(stream.task.is_none());
+        assert!(lock(&stream.control.state).cache.chunks.is_empty());
+        stream.seek_to(CHUNK_SIZE as u64 + 123)?;
+        assert_eq!(read_stream(&mut stream)?, data[CHUNK_SIZE + 123..]);
+        assert_eq!(
+            requests.recv_timeout(Duration::from_secs(2)),
+            Ok(format!("bytes={CHUNK_SIZE}-"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stream_cache_scales_with_bitrate_and_preserves_high_bitrate_prefetch() {
+        let length = Some(200 * MIB as u64);
+        assert_eq!(StreamKind::Video.cache_budget(length, 400.), 8 * MIB);
+        assert_eq!(StreamKind::Video.cache_budget(length, 1600.), 4 * MIB);
+        assert_eq!(StreamKind::Video.cache_budget(length, 60.), 24 * MIB);
+        assert_eq!(StreamKind::Preview.cache_budget(length, 60.), 2 * MIB);
+        assert_eq!(
+            StreamKind::Audio.cache_budget(Some(8 * MIB as u64), 400.),
+            MIB
+        );
+        assert_eq!(StreamKind::Audio.cache_budget(None, 400.), 3 * MIB);
+        for duration in [0., -1., f64::INFINITY, f64::NAN] {
+            assert_eq!(StreamKind::Video.cache_budget(length, duration), 24 * MIB);
+        }
+    }
+
+    #[test]
+    fn fragmented_http_chunks_reuse_bounded_storage_without_exposing_stale_bytes() {
+        let mut cache = BlockCache::new(CHUNK_SIZE * 2);
+        let size = CHUNK_SIZE as u64;
+        let data = vec![1; CHUNK_SIZE];
+        for offset in (0..CHUNK_SIZE).step_by(100_000) {
+            cache.insert(
+                offset as u64,
+                &data[offset..(offset + 100_000).min(CHUNK_SIZE)],
+                0,
+            );
+        }
+        let first = cache.chunks[&0].data.as_ptr();
+        assert_eq!(cache.chunks[&0].data.capacity(), CHUNK_SIZE);
+        cache.insert(size, &data, size);
+        cache.insert(2 * size, &[2; 17], size);
+        assert_eq!(cache.chunks.len(), 2);
+        assert_eq!(cache.chunks[&2].data.as_ptr(), first);
+        assert_eq!(cache.chunks[&2].data, [2; 17]);
+        assert!(cache.has_byte(size));
+        assert!(!cache.has_byte(2 * size + 17));
+        assert!(!cache.has_byte(0));
+    }
+
+    #[test]
     fn block_cache_serves_backward_seeks_and_glance_and_return_from_ram() {
         // 8 chunks total (2 MiB): 4 chunks forward prefetch + 4 chunks backward/LRU history.
         let mut cache = BlockCache::new(CHUNK_SIZE * 8);
@@ -1443,7 +1591,7 @@ mod tests {
             let offset = chunk * CHUNK_SIZE as u64;
             cache.insert(offset, &fill(chunk as u8), 0);
         }
-        assert!(cache.cached_bytes <= CHUNK_SIZE * 8);
+        assert!(cache.chunks.len() <= 8);
 
         // Chunks 14 and 15 (where we jumped from) must survive LRU eviction for instant return.
         assert!(cache.has_byte(14 * CHUNK_SIZE as u64));

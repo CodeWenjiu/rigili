@@ -124,7 +124,8 @@ impl StatusSlot {
 pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
-    pub data: Vec<u8>,
+    /// Tightly packed RGBA8 pixels shared with the paused-frame redraw.
+    pub data: Arc<[u8]>,
 }
 
 #[cfg(test)]

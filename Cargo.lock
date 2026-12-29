@@ -2983,6 +2983,7 @@ dependencies = [
  "cosmic-text",
  "cpui",
  "dhat",
+ "fontconfig",
  "image",
  "libc",
  "libmimalloc-sys",

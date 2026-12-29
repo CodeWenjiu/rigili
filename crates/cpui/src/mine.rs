@@ -96,10 +96,10 @@ impl Mine {
                 self.stats = stats;
             }
         }
-        self.face = self.profile.as_ref().and_then(|nav| {
-            let size = (64. * ui.scale_factor() * ui.subtree_scale()).ceil() as u32;
-            covers.profile(ui, nav.face.trim(), size)
-        });
+        self.face = self
+            .profile
+            .as_ref()
+            .and_then(|nav| covers.profile(ui, nav.face.trim(), 64.));
     }
 
     fn accept_profile(&mut self, result: Result<Nav, ApiError>) {

@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use cosmic_text::{
     Attrs, AttrsList, Color, Ellipsize, Family, FontSystem, Hinting, LayoutLine, ShapeBuffer,
     ShapeLine, Shaping, SwashCache, SwashContent, Wrap, fontdb,
@@ -35,22 +33,41 @@ pub(super) struct StripRasterizer {
     primary_family: String,
     ascent_ratio: f32,
     descent_ratio: f32,
-    system_fonts_loaded: bool,
+    fallbacks_loaded: bool,
     glyph_draws: usize,
+}
+
+fn load_primary_face(db: &mut fontdb::Database) -> Option<fontdb::ID> {
+    let font = fontconfig::Fontconfig::new()?
+        .find("sans-serif", None)
+        .ok()?;
+    db.load_font_file(font.path).ok()?;
+    // Fontconfig packs a variable font's named instance into the upper bits.
+    let index = font.index.unwrap_or_default() as u32 & 0xffff;
+    db.faces()
+        .find(|face| face.index == index)
+        .map(|face| face.id)
 }
 
 impl StripRasterizer {
     pub(super) fn new() -> Self {
         let mut db = fontdb::Database::new();
-        db.load_font_source(fontdb::Source::Binary(Arc::new(super::font_bytes())));
-        let primary_face = db.faces().next().map(|face| face.id);
-        let embedded_family = db
-            .faces()
-            .next()
+        let primary_face = load_primary_face(&mut db);
+        let fallbacks_loaded = primary_face.is_none();
+        let primary_face = primary_face.or_else(|| {
+            db.load_system_fonts();
+            db.query(&fontdb::Query {
+                families: &[Family::SansSerif],
+                ..Default::default()
+            })
+            .or_else(|| db.faces().next().map(|face| face.id))
+        });
+        let primary_family = primary_face
+            .and_then(|id| db.face(id))
             .and_then(|face| face.families.first())
             .map(|(name, _)| name.clone())
-            .unwrap_or_else(|| "LXGW Neo XiHei".to_owned());
-        db.set_sans_serif_family(&embedded_family);
+            .unwrap_or_default();
+        db.set_sans_serif_family(&primary_family);
 
         let mut font_system = FontSystem::new_with_locale_and_db("zh-CN".to_owned(), db);
         let (ascent_ratio, descent_ratio) = primary_face
@@ -78,10 +95,10 @@ impl StripRasterizer {
             pixels: Vec::new(),
             alpha_mask: Vec::new(),
             stroke_mask: Vec::new(),
-            primary_family: embedded_family,
+            primary_family,
             ascent_ratio,
             descent_ratio,
-            system_fonts_loaded: false,
+            fallbacks_loaded,
             glyph_draws: 0,
         }
     }
@@ -99,7 +116,7 @@ impl StripRasterizer {
         color_rgb: u32,
         is_up: bool,
     ) -> Option<RasterizedStrip<'_>> {
-        if text.is_empty() || font_size <= 0.0 || scale <= 0.0 {
+        if text.is_empty() || font_size <= 0.0 || scale <= 0.0 || self.font_system.db().is_empty() {
             return None;
         }
         if self.glyph_draws >= SWASH_RESET_THRESHOLD {
@@ -147,14 +164,14 @@ impl StripRasterizer {
         let physical_line_height = (font_size * LINE_HEIGHT * scale).round().max(1.0);
 
         self.shape_and_layout(line_text, &attrs_list, physical_font_size);
-        let has_missing = !self.system_fonts_loaded
+        let has_missing = !self.fallbacks_loaded
             && self
                 .layout_lines
                 .first()
                 .is_some_and(|line| line.glyphs.iter().any(|glyph| glyph.glyph_id == 0));
         if has_missing {
             self.font_system.db_mut().load_system_fonts();
-            self.system_fonts_loaded = true;
+            self.fallbacks_loaded = true;
             self.shape_and_layout(line_text, &attrs_list, physical_font_size);
         }
 
@@ -520,7 +537,7 @@ mod tests {
     use super::StripRasterizer;
 
     #[test]
-    fn rasterizes_cjk_danmaku_with_bundled_font_only() {
+    fn rasterizes_cjk_danmaku_with_system_fonts() {
         let mut raster = StripRasterizer::new();
         let strip = raster
             .rasterize("前方高能预警", 17.5, 1.75, 0x00ff_ffff, false)
@@ -529,7 +546,12 @@ mod tests {
         assert!(strip.height > 20);
         assert!(strip.logical_width > 40.0);
         assert!(strip.pixels.iter().skip(3).step_by(4).any(|&a| a > 128));
-        assert!(!raster.system_fonts_loaded);
+        assert!(
+            raster.layout_lines[0]
+                .glyphs
+                .iter()
+                .all(|glyph| glyph.glyph_id != 0)
+        );
     }
 
     #[test]

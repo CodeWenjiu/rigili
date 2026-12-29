@@ -14,6 +14,7 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_buffer_params_v1::{self, ZwpLinuxBufferParamsV1},
     zwp_linux_dmabuf_v1::{self, ZwpLinuxDmabufV1},
 };
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
 use crate::native::CachedBuffer;
 
@@ -85,6 +86,7 @@ impl DanmakuWorkerHandle {
     pub(super) fn spawn(
         connection: Connection,
         surface: WlSurface,
+        viewport: WpViewport,
     ) -> Result<(Self, Startup), String> {
         let signal = Arc::new(WorkerSignal {
             state: Mutex::new(SharedState {
@@ -109,7 +111,7 @@ impl DanmakuWorkerHandle {
 
         let thread = thread::Builder::new()
             .name("rigili-danmaku".into())
-            .spawn(move || run_worker(connection, surface, worker_signal, ready_tx))
+            .spawn(move || run_worker(connection, surface, viewport, worker_signal, ready_tx))
             .map_err(|error| error.to_string())?;
         Ok((
             Self {
@@ -250,6 +252,7 @@ impl Dispatch<wl_callback::WlCallback, ()> for WaylandState {
 fn run_worker(
     connection: Connection,
     surface: WlSurface,
+    viewport: WpViewport,
     signal: Arc<WorkerSignal>,
     ready_tx: mpsc::SyncSender<Result<(), String>>,
 ) {
@@ -297,6 +300,7 @@ fn run_worker(
 
     let mut rasterizer = StripRasterizer::new();
     let mut atlas = ShelfAtlas::new();
+    let mut destination = (0, 0);
     let mut cached: HashMap<u64, CachedStrip> = HashMap::new();
     let mut active_uids: HashSet<u64> = HashSet::new();
     let mut atlas_scale = None;
@@ -328,7 +332,7 @@ fn run_worker(
                     surface.commit();
                     buffers.fill_with(|| None);
                     gpu.release_textures();
-                    atlas.reset();
+                    atlas = ShelfAtlas::new();
                     cached.clear();
                     local_items.clear();
                     local_revision = u64::MAX;
@@ -577,6 +581,14 @@ fn run_worker(
                 continue;
             }
             wl_state.in_flight[slot] = Some(buffer.generation);
+            let size = (
+                logical_size.0.round().max(1.) as i32,
+                logical_size.1.round().max(1.) as i32,
+            );
+            if destination != size {
+                viewport.set_destination(size.0, size.1);
+                destination = size;
+            }
             surface.attach(Some(&buffer.buffer), 0, 0);
             if surface.version() >= 4 {
                 let (y, height) = if full_damage_pending {

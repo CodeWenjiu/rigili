@@ -54,6 +54,7 @@ impl Overlay {
             self.renderer = Some(Renderer::new(
                 self.connection.clone(),
                 self.surface.clone(),
+                self.viewport.clone(),
             )?);
         }
         self.renderer.as_mut().map_or(Ok(false), Renderer::ready)
@@ -264,7 +265,6 @@ impl Active {
             self.child.viewport.set_destination(width, height);
             if let Some(overlay) = &self.child.overlay {
                 overlay.subsurface.set_position(x, y);
-                overlay.viewport.set_destination(width, height);
             }
         }
 

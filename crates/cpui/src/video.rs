@@ -23,7 +23,7 @@ pub(crate) struct Video {
     hold: Option<Hold>,
     caption: Cell<Option<CaptionLayout>>,
     gesture: CaptionGesture,
-    overlay: bool,
+    caption_text: Option<Box<str>>,
     cpu_danmaku: bool,
     style_key: [u64; 6],
 }
@@ -73,14 +73,14 @@ fn right_key(
 impl Video {
     pub(crate) fn attach(&mut self, ui: &Ui<'_>, player: &Player) {
         if !self.fallback && self.surface.is_none() {
+            let waker = ui.waker();
+            player.set_frame_wake(Arc::new(move || waker.wake()));
             if let Ok(surface) = Surface::new(ui, player) {
-                let waker = ui.waker();
-                player.set_native_frame_wake(Arc::new(move || waker.wake()));
                 self.surface = Some(surface);
-                player.redraw();
             } else {
                 self.fallback = true;
             }
+            player.redraw();
         }
     }
 
@@ -104,14 +104,15 @@ impl Video {
         }
         self.caption.set(None);
         self.gesture.cancel();
-        player.clear_native_frame_wake();
+        player.clear_frame_wake();
+        self.fallback = false;
         if let Some(mut surface) = self.surface.take() {
             surface.disable(player);
         }
         self.frame = None;
         self.size = None;
         self.cpu_danmaku = false;
-        self.overlay = false;
+        self.caption_text = None;
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -141,7 +142,10 @@ impl Video {
             .is_some_and(|surface| surface.prepare_danmaku(visible));
         let cpu_danmaku = visible && !native;
         let caption = timed.caption(seconds);
-        let overlay = caption.is_some() || cpu_danmaku;
+        let caption_changed = self.caption_text.as_deref() != caption;
+        if caption_changed {
+            self.caption_text = caption.map(Into::into);
+        }
         let style_key = [
             u64::from(style.opacity.to_bits()),
             u64::from(style.font_scale.to_bits()),
@@ -151,18 +155,23 @@ impl Video {
             u64::from(style.y.to_bits()),
         ];
         if self.size != status.video_size
-            || self.overlay != overlay
+            || caption_changed
             || self.cpu_danmaku != cpu_danmaku
             || self.style_key != style_key
-            || (self.seconds != seconds && overlay)
+            || (self.seconds != seconds && cpu_danmaku)
         {
             self.revision = self.revision.wrapping_add(1);
         }
         self.style_key = style_key;
         self.cpu_danmaku = cpu_danmaku;
-        self.overlay = overlay;
         self.seconds = seconds;
         self.size = status.video_size;
+        if self.fallback
+            && let Some(frame) = player.take_frame()
+        {
+            self.frame = Some(frame);
+            self.revision = self.revision.wrapping_add(1);
+        }
         let response = ui
             .custom_area(PAINT_TAG, Sizing::FILL, Sizing::FILL)
             .revision(self.revision)
@@ -194,8 +203,9 @@ impl Video {
                 .present(player, (area.x, area.y, area.w, area.h))
                 .is_err()
             {
-                self.detach(player);
+                self.surface = None;
                 self.fallback = true;
+                self.revision = self.revision.wrapping_add(1);
                 ui.request_repaint();
             } else {
                 surface.sync_danmaku(
@@ -206,16 +216,6 @@ impl Video {
                     style,
                 );
             }
-        }
-        if self.fallback
-            && let Some(mut frame) = player.take_frame()
-        {
-            for pixel in frame.data.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
-            }
-            self.frame = Some(frame);
-            self.revision = self.revision.wrapping_add(1);
-            ui.request_repaint();
         }
         let pressed =
             interactive && ui.shortcut_pressed(Shortcut::new(Key::Right)) && status.duration > 0.;
@@ -236,8 +236,6 @@ impl Video {
             16
         } else if status.paused || status.phase == PlaybackPhase::Ended {
             250
-        } else if self.fallback {
-            12
         } else {
             50
         };
@@ -264,7 +262,7 @@ impl Video {
         if self.cpu_danmaku {
             danmaku::paint(frame, area, timed, self.seconds, style);
         }
-        if let Some(caption) = timed.caption(self.seconds) {
+        if let Some(caption) = self.caption_text.as_deref() {
             self.caption
                 .set(CaptionLayout::paint(frame, area, caption, style));
         }

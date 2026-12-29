@@ -100,6 +100,7 @@ unsafe extern "C" {
     fn rigili_av_open_custom(
         opaque: *mut c_void,
         read_fn: AvioReadFn,
+        read_sample_fn: Option<AvioReadFn>,
         seek_fn: AvioSeekFn,
         interrupt_fn: InterruptFn,
         interrupt_opaque: *mut c_void,
@@ -128,6 +129,8 @@ unsafe extern "C" {
         err_len: usize,
     ) -> *mut RigiliAv;
     fn rigili_av_close(ctx: *mut RigiliAv);
+    fn rigili_av_suspend_video(ctx: *mut RigiliAv) -> c_int;
+    fn rigili_av_resume_video(ctx: *mut RigiliAv) -> c_int;
     fn rigili_av_step_demux(ctx: *mut RigiliAv, decode_video: c_int, decode_audio: c_int) -> c_int;
     fn rigili_av_receive_video(ctx: *mut RigiliAv, out: *mut RawVideoFrame) -> c_int;
     fn rigili_av_export_vaapi_dmabuf(ctx: *mut RigiliAv, out: *mut RawVaapiDmabuf) -> c_int;
@@ -137,7 +140,6 @@ unsafe extern "C" {
         dst_w: c_int,
         dst_h: c_int,
         dst_stride: c_int,
-        bgra: c_int,
     ) -> c_int;
     fn rigili_av_receive_audio_f32(
         ctx: *mut RigiliAv,
@@ -230,12 +232,14 @@ impl AvSession {
         let (raw, source) = match input {
             StreamSource::Http(mut source) => {
                 source.wait_for_data()?;
+                let read_sample = source.seekable().then_some(avio_read::<true> as AvioReadFn);
                 let opaque = (&mut *source as *mut HttpStream).cast::<c_void>();
                 // SAFETY: opaque stays valid until rigili_av_close in Drop.
                 let raw = unsafe {
                     rigili_av_open_custom(
                         opaque,
-                        avio_read,
+                        avio_read::<false>,
+                        read_sample,
                         avio_seek,
                         io_interrupted,
                         interrupt_opaque,
@@ -280,12 +284,39 @@ impl AvSession {
         if raw.is_null() {
             return Err(read_c_error(&err_buf));
         }
+        let info = convert_info(&raw_info);
+        if let Some(source) = &source {
+            source.configure_cache(info.duration);
+        }
         Ok(Self {
             raw,
             interrupt: Arc::clone(interrupt),
             source,
-            info: convert_info(&raw_info),
+            info,
         })
+    }
+
+    pub(super) fn suspend_video(&mut self) {
+        if self
+            .source
+            .as_ref()
+            .is_some_and(|source| !source.seekable())
+        {
+            return;
+        }
+        // SAFETY: the worker has discarded pending frames and owns this session exclusively.
+        if unsafe { rigili_av_suspend_video(self.raw) } != 0
+            && let Some(source) = &mut self.source
+        {
+            source.suspend();
+        }
+    }
+
+    pub(super) fn resume_video(&mut self) -> bool {
+        // SAFETY: the demuxer and stream parameters remain alive until Drop.
+        let result = unsafe { rigili_av_resume_video(self.raw) };
+        self.info.hw_vaapi = result > 0;
+        result >= 0
     }
 
     pub(super) fn abort_io(&self) {
@@ -368,27 +399,20 @@ impl AvSession {
         })
     }
 
-    pub(super) fn video_to_rgba(
-        &mut self,
-        dst: &mut [u8],
-        width: u32,
-        height: u32,
-        bgra: bool,
-    ) -> bool {
-        let stride = (width as usize) * 4;
-        if dst.len() < stride * (height as usize) {
-            return false;
-        }
-        // SAFETY: dst has at least stride * height bytes.
+    pub(super) fn video_to_rgba(&mut self, width: u32, height: u32) -> Option<Arc<[u8]>> {
+        let width = c_int::try_from(width).ok()?;
+        let height = c_int::try_from(height).ok()?;
+        let stride = width.checked_mul(4)?;
+        let len = (stride as usize).checked_mul(height as usize)?;
+        let mut pixels = Arc::<[u8]>::new_uninit_slice(len);
+        let dst = Arc::get_mut(&mut pixels)?.as_mut_ptr().cast();
+        // SAFETY: dst is exclusive for stride * height bytes. The shim only reports
+        // success after writing every row of tightly packed RGBA8.
         unsafe {
-            rigili_av_video_to_rgba(
-                self.raw,
-                dst.as_mut_ptr(),
-                width as c_int,
-                height as c_int,
-                stride as c_int,
-                c_int::from(bgra),
-            ) == 0
+            if rigili_av_video_to_rgba(self.raw, dst, width, height, stride) != 0 {
+                return None;
+            }
+            Some(pixels.assume_init())
         }
     }
 
@@ -433,7 +457,11 @@ unsafe extern "C" fn io_interrupted(opaque: *mut c_void) -> c_int {
     c_int::from(interrupt.pending())
 }
 
-unsafe extern "C" fn avio_read(opaque: *mut c_void, buf: *mut u8, buf_size: c_int) -> c_int {
+unsafe extern "C" fn avio_read<const COMPLETE: bool>(
+    opaque: *mut c_void,
+    buf: *mut u8,
+    buf_size: c_int,
+) -> c_int {
     if opaque.is_null() || buf.is_null() || buf_size <= 0 {
         return -libc::EINVAL;
     }
@@ -441,7 +469,12 @@ unsafe extern "C" fn avio_read(opaque: *mut c_void, buf: *mut u8, buf_size: c_in
     let source = unsafe { &mut *opaque.cast::<HttpStream>() };
     // SAFETY: FFmpeg guarantees buf is valid for buf_size bytes.
     let slice = unsafe { std::slice::from_raw_parts_mut(buf, buf_size as usize) };
-    match source.read(slice) {
+    let result = if COMPLETE {
+        source.read_sample(slice)
+    } else {
+        source.read(slice)
+    };
+    match result {
         Ok(0) => AVERROR_EOF,
         Ok(n) => n as c_int,
         Err(_) => -libc::EIO,

@@ -796,7 +796,8 @@ impl CardFrame<'_> {
                 }
                 return;
             }
-            let pixels = layout.pixels(ui);
+            let scale = ui.scale_factor() * ui.subtree_scale();
+            let pixels = (layout.width * scale).ceil() as u32;
             let frame = preview.frame(ui, slot);
             let hit = self.hovered.filter(|(i, _)| *i == slot).map(|(_, hit)| hit);
             let view = CardView {
@@ -812,9 +813,9 @@ impl CardFrame<'_> {
                         return None;
                     }
                     if profile {
-                        self.covers.profile(ui, &card.cover, pixels * 9 / 16)
+                        self.covers.profile(ui, &card.cover, layout.avatar_size())
                     } else {
-                        self.covers.get(ui, &card.cover, pixels)
+                        self.covers.get(ui, &card.cover, layout.cover_pixels(scale))
                     }
                 }),
             };
@@ -1022,8 +1023,15 @@ impl Layout {
         }
     }
 
-    fn pixels(self, ui: &Ui<'_>) -> u32 {
-        (self.width * ui.scale_factor() * ui.subtree_scale()).ceil() as u32
+    fn avatar_size(self) -> f32 {
+        self.cover_height.min(96.)
+    }
+
+    fn cover_pixels(self, scale: f32) -> u32 {
+        // CPUI caches a second bitmap if either edge exceeds the drawn pixel bounds.
+        let width = (self.width * scale) as u32;
+        let height = (self.cover_height * scale) as u32;
+        width.min((height * 16).div_ceil(9))
     }
 
     fn title_range(self) -> std::ops::Range<f32> {
@@ -1112,8 +1120,7 @@ impl Layout {
                     .children(|ui| {
                         if profile {
                             ui.column().fill().center().children(|ui| {
-                                let avatar =
-                                    ui.avatar(&card.title).size(self.cover_height.min(96.));
+                                let avatar = ui.avatar(&card.title).size(self.avatar_size());
                                 if let Some(bitmap) = &bitmap {
                                     avatar.image(bitmap);
                                 }
@@ -2263,6 +2270,19 @@ mod tests {
         ));
         assert!(app.search.feature(app.history[2].feed()).is_none());
         Ok(())
+    }
+
+    #[test]
+    fn cover_pixels_fit_both_edges_at_fractional_scales() {
+        for available in [920., 1220., 1315., 1440., 1880.] {
+            let layout = Layout::new(available, 1.);
+            for scale in [1., 1.25, 1.5, 1.75, 2.] {
+                let width = layout.cover_pixels(scale);
+                let drawn = (layout.width * scale) as u32;
+                assert!(width <= drawn && drawn - width <= 2);
+                assert!(width * 9 / 16 <= (layout.cover_height * scale) as u32);
+            }
+        }
     }
 
     #[test]

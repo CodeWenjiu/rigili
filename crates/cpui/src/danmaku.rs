@@ -10,8 +10,9 @@ use cpui::{Color, Font, Frame, Rect};
 use rigili_bilibili::{Danmaku, DanmakuMode};
 use rigili_player::{PlaybackPhase, PlayerStatus};
 use wayland_client::{Connection, protocol::wl_surface::WlSurface};
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
-use crate::{font_bytes, preferences::Style, timed::Timed};
+use crate::{preferences::Style, timed::Timed};
 use common::{Lanes, MAX_LANES, outline_color_rgb, scroll_x};
 use worker::{DanmakuWorkerHandle, NativeItem, Startup};
 
@@ -43,6 +44,15 @@ impl Layout {
             height,
             duration: style.scroll_seconds.max(0.01),
         }
+    }
+
+    fn overlay_height(&self, mut tops: impl Iterator<Item = f32>) -> f32 {
+        let last_lane = (self.rows - 1) as f32 * self.line;
+        if tops.any(|top| top > last_lane) {
+            return self.height;
+        }
+        // One extra line covers the glyph outline without resizing for each new message.
+        self.height.min((last_lane + 2. * self.line).ceil())
     }
 
     fn place<'a>(&self, item: &'a Danmaku, seconds: f64) -> Option<Placement<'a>> {
@@ -166,8 +176,12 @@ pub(crate) struct Renderer {
 }
 
 impl Renderer {
-    pub(crate) fn new(connection: Connection, surface: WlSurface) -> Result<Self, String> {
-        let (worker, startup) = DanmakuWorkerHandle::spawn(connection, surface)?;
+    pub(crate) fn new(
+        connection: Connection,
+        surface: WlSurface,
+        viewport: WpViewport,
+    ) -> Result<Self, String> {
+        let (worker, startup) = DanmakuWorkerHandle::spawn(connection, surface, viewport)?;
         Ok(Self {
             worker,
             startup: Some(startup),
@@ -235,18 +249,19 @@ impl Renderer {
         } else {
             false
         };
+        let height = layout.overlay_height(state.items.iter().map(|item| item.top));
         let size = (
             (area.w * scale).round().max(1.) as u32,
-            (area.h * scale).round().max(1.) as u32,
+            (height * scale).round().max(1.) as u32,
         );
         let opacity = style.opacity.clamp(0., 1.);
-        let resized = state.logical_size != (area.w, area.h)
+        let resized = state.logical_size != (area.w, height)
             || state.surface_size != size
             || state.scale != scale;
         if !items_changed && !resized && !clock_changed && state.opacity == opacity {
             return;
         }
-        state.logical_size = (area.w, area.h);
+        state.logical_size = (area.w, height);
         state.surface_size = size;
         state.scale = scale;
         state.opacity = opacity;
@@ -261,6 +276,28 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_covers_the_last_lane_and_expands_for_bottom_messages() {
+        let mut style = Style {
+            area_ratio: 0.5,
+            ..Style::default()
+        };
+        let layout = Layout::new(520., &style);
+        let height = |tops: &[f32]| layout.overlay_height(tops.iter().copied());
+        assert_eq!(height(&[0.]), 286.);
+        assert_eq!(height(&[26., 234.]), 286.);
+        assert_eq!(height(&[26., 468.]), 520.);
+        style.area_ratio = 1.;
+        assert_eq!(
+            Layout::new(520., &style).overlay_height([0.].into_iter()),
+            520.
+        );
+        assert_eq!(
+            Layout::new(10., &style).overlay_height([0.].into_iter()),
+            10.
+        );
+    }
 
     #[test]
     fn simultaneous_live_messages_have_stable_distinct_strips() {

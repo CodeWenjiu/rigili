@@ -124,7 +124,8 @@ just profile                # 自动增量构建、在 perf 下运行、生成�
 
 - 使用当前锁定版本的 CPUI 接口，优先复用主题和虚拟列表。异步工作不要阻塞 UI 线程。
 - 主页管理应用生命周期。关闭主页时停止所有播放并退出，单独关闭播放器时保留主页。`--file` 可直接启动播放器。
-- 字体及其许可证位于 `crates/cpui/assets/fonts/`。Wayland DMA-BUF 呈现和弹幕渲染分别位于 `crates/cpui/src/native.rs` 和 `crates/cpui/src/danmaku/`。
+- 界面和弹幕使用 Fontconfig 选择的系统字体，测试环境需有中文字体。Wayland DMA-BUF 呈现和弹幕渲染分别位于 `crates/cpui/src/native.rs` 和 `crates/cpui/src/danmaku/`。
+- 封面、头像、横幅、表情和评论缩略图共用两级内存缓存。`covers.rs` 管理解码位图和在途任务，`image_cache.rs` 按实际请求地址保留压缩图片。查看评论大图时单独加载。
 
 ## API 与数据约定
 

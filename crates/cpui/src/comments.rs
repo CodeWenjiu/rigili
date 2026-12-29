@@ -1,17 +1,15 @@
 use std::collections::{HashMap, HashSet, hash_map::Entry};
-use std::io::Cursor;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cpui::{Bitmap, ClipboardImage, IconName, Key, Rect, Shortcut, Ui};
-use image::{ImageFormat, ImageReader, Limits};
 use rigili_bilibili::api::comment::{CommentReply, CommentSort};
 use rigili_bilibili::{
     Client, Comment, CommentPage, CommentPicture, PublicImageClient, scaled_png,
 };
 use tokio::sync::{OnceCell, Semaphore};
 
-use crate::{Covers, Job, Target};
+use crate::{Covers, Job, Target, covers::decode_picture};
 
 const MAX_CHARS: usize = 1000;
 const PREVIEWS: usize = 2;
@@ -21,8 +19,6 @@ const PICTURE_LIMIT: usize = 9;
 const THUMB_EDGE: u32 = 480;
 const PREVIEW_EDGE: u32 = 512;
 const THUMB_LIMIT: usize = 32;
-const CACHE_TTL: Duration = Duration::from_secs(90);
-const RETRY_AFTER: Duration = Duration::from_secs(30);
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(12);
 static IMAGE_WORKER: Semaphore = Semaphore::const_new(1);
 
@@ -300,31 +296,12 @@ impl Feed {
 #[derive(Default)]
 struct Pictures {
     client: Arc<OnceCell<PublicImageClient>>,
-    thumbs: HashMap<String, Thumbnail>,
-}
-
-struct Thumbnail {
-    image: PictureState,
-    last_visible: Instant,
-}
-
-impl Thumbnail {
-    fn retain(&mut self, visible: bool, now: Instant) -> bool {
-        if visible {
-            self.last_visible = now;
-        }
-        match self.image {
-            PictureState::Loading(_) => visible,
-            PictureState::Ready(_) => now.duration_since(self.last_visible) < CACHE_TTL,
-            PictureState::Failed(until) => visible || now < until,
-        }
-    }
 }
 
 enum PictureState {
     Loading(Job<Option<Bitmap>>),
     Ready(Bitmap),
-    Failed(Instant),
+    Failed,
 }
 
 struct Viewer {
@@ -575,17 +552,6 @@ fn fit_picture((w, h): (u32, u32), bounds: (f32, f32)) -> (f32, f32) {
     ((w as f32 * scale).max(1.0), (h as f32 * scale).max(1.0))
 }
 
-fn decode_picture(bytes: &[u8], edge: u32) -> Option<Bitmap> {
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(edge);
-    limits.max_image_height = Some(edge);
-    limits.max_alloc = Some(4 * 1024 * 1024);
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png);
-    reader.limits(limits);
-    let rgba = reader.decode().ok()?.into_rgba8();
-    Bitmap::from_rgba(rgba.width(), rgba.height(), rgba.into_raw())
-}
-
 async fn image_work<T: Send + 'static>(
     f: impl FnOnce() -> Option<T> + Send + 'static,
 ) -> Option<T> {
@@ -599,13 +565,13 @@ async fn image_work<T: Send + 'static>(
 }
 
 impl PictureState {
-    fn poll(&mut self, now: Instant) {
+    fn poll(&mut self) {
         if let Self::Loading(job) = self
             && let Some(result) = job.poll()
         {
             *self = match result {
                 Some(bitmap) => Self::Ready(bitmap),
-                None => Self::Failed(now + RETRY_AFTER),
+                None => Self::Failed,
             };
         }
     }
@@ -614,7 +580,7 @@ impl PictureState {
 fn visible_pictures(
     tiles: Vec<(Rect, &CommentPicture)>,
     viewport: Option<Rect>,
-) -> HashMap<&str, &CommentPicture> {
+) -> HashMap<&str, (&CommentPicture, f32)> {
     let mut visible = HashMap::new();
     if let Some(view) = viewport {
         for (rect, picture) in tiles {
@@ -623,7 +589,9 @@ fn visible_pictures(
                 && clipped.h > 0.0
                 && let Some(src) = picture_source(picture)
             {
-                visible.entry(src).or_insert(picture);
+                let side = rect.w.max(rect.h);
+                let (_, edge) = visible.entry(src).or_insert((picture, side));
+                *edge = edge.max(side);
                 if visible.len() == THUMB_LIMIT {
                     break;
                 }
@@ -652,83 +620,35 @@ impl Pictures {
         }))
     }
 
-    fn poll(&mut self) {
-        let now = Instant::now();
-        self.thumbs.retain(|_, thumb| {
-            if now.duration_since(thumb.last_visible) >= CACHE_TTL {
-                return false;
-            }
-            thumb.image.poll(now);
-            true
-        });
-    }
-
     fn sync(
-        &mut self,
         ui: &mut Ui<'_>,
+        covers: &mut Covers,
         tiles: Vec<(Rect, &CommentPicture)>,
         viewport: Option<Rect>,
     ) {
-        let now = Instant::now();
         if viewport.is_some() && tiles.iter().any(|(rect, _)| rect.w == 0.0 || rect.h == 0.0) {
             ui.request_repaint();
         }
-        let queue = visible_pictures(tiles, viewport);
-        self.thumbs.retain(|src, thumb| {
-            let visible = queue.contains_key(src.as_str());
-            if !thumb.retain(visible, now) {
-                return false;
-            }
-            if !visible {
-                let expires = match thumb.image {
-                    PictureState::Failed(until) => until,
-                    _ => thumb.last_visible + CACHE_TTL,
-                };
-                ui.request_repaint_after(expires.saturating_duration_since(now));
-            }
-            true
-        });
-        let mut pending = self
-            .thumbs
-            .values()
-            .filter(|t| matches!(t.image, PictureState::Loading(_)))
-            .count();
-        for (&src, &picture) in &queue {
-            // Leave one slot for the explicitly opened preview.
-            if pending >= PublicImageClient::MAX_IN_FLIGHT - 1 {
-                break;
-            }
-            if self.thumbs.contains_key(src) {
-                continue;
-            }
-            if self.thumbs.len() >= THUMB_LIMIT {
-                let Some((old, _)) = self
-                    .thumbs
-                    .iter()
-                    .filter(|(key, _)| !queue.contains_key(key.as_str()))
-                    .min_by_key(|(_, t)| t.last_visible)
-                else {
-                    break;
-                };
-                self.thumbs.remove(&old.clone());
-            }
-            let target = scaled_png(src, picture_width(picture, THUMB_EDGE));
-            let image = self.load(ui, target, THUMB_EDGE);
-            self.thumbs.insert(
-                src.to_owned(),
-                Thumbnail {
-                    image,
-                    last_visible: now,
-                },
-            );
-            pending += 1;
+        let visible = visible_pictures(tiles, viewport);
+        covers.retain_pictures(|src| visible.contains_key(src));
+        let scale = ui.scale_factor() * ui.subtree_scale();
+        for (src, (picture, side)) in visible {
+            let edge = ((side * scale).ceil() as u32)
+                .clamp(32, THUMB_EDGE)
+                .next_multiple_of(16);
+            covers.request_picture(ui, src, picture_width(picture, edge), edge);
         }
     }
 
-    fn tile(&self, ui: &mut Ui<'_>, picture: &CommentPicture, single: bool) -> cpui::Response {
+    fn tile(
+        ui: &mut Ui<'_>,
+        covers: &Covers,
+        picture: &CommentPicture,
+        single: bool,
+    ) -> cpui::Response {
         let bounds = tile_bounds(ui.available_width(), picture, single);
         let source = picture_source(picture);
-        let image = source.and_then(|s| self.thumbs.get(s)).map(|t| &t.image);
+        let image = source.and_then(|s| covers.picture(s));
         let theme = ui.theme();
         let (_, tile) = ui
             .column()
@@ -739,11 +659,11 @@ impl Pictures {
             .bg(theme.muted)
             .hover(|s| s.border(1, theme.accent))
             .children_with_response(|ui| match image {
-                Some(PictureState::Ready(bitmap)) => {
+                Some(Ok(bitmap)) => {
                     let (width, height) = fit_picture(bitmap.size(), bounds);
                     ui.image(bitmap).size(width, height).alt("查看评论图片");
                 }
-                Some(PictureState::Failed(_)) => {
+                Some(Err(())) => {
                     ui.text("加载失败").text_sm().muted();
                 }
                 _ if source.is_none() => {
@@ -768,7 +688,8 @@ struct CardContext<'a> {
 
 impl CardContext<'_> {
     fn avatar(&mut self, ui: &mut Ui<'_>, c: &Comment, size: u32) -> cpui::Response {
-        let bitmap = self.covers.profile(ui, c.member.avatar.trim(), 64);
+        let size = size as f32 - 2.;
+        let bitmap = self.covers.profile(ui, c.member.avatar.trim(), size);
         let border = ui.theme().border_strong;
         let (_, response) = ui
             .column()
@@ -776,7 +697,7 @@ impl CardContext<'_> {
             .p(1)
             .border(1, border)
             .children_with_response(|ui| {
-                let avatar = ui.avatar(&c.member.uname).size(size as f32 - 2.);
+                let avatar = ui.avatar(&c.member.uname).size(size);
                 if let Some(bitmap) = &bitmap {
                     avatar.image(bitmap);
                 }
@@ -958,7 +879,6 @@ impl Comments {
             };
         }
         self.poll(ui);
-        self.pictures.poll();
         let signed_in = account.is_some_and(|id| id != 0);
         if interactive {
             if ui.input().pressed || ui.key_pressed(Key::Tab) {
@@ -1286,15 +1206,12 @@ impl Comments {
                     }
                 })
         });
-        if !tiles.is_empty() || !self.pictures.thumbs.is_empty() {
-            let viewport = if self.viewer.is_none() && !matches!(action, Some(Action::Picture(..)))
-            {
-                ui.scroll_viewport(&list)
-            } else {
-                None
-            };
-            self.pictures.sync(ui, tiles, viewport);
-        }
+        let viewport = if self.viewer.is_none() && !matches!(action, Some(Action::Picture(..))) {
+            ui.scroll_viewport(&list)
+        } else {
+            None
+        };
+        Pictures::sync(ui, context.covers, tiles, viewport);
         self.reveal_body = None;
         if let Some((row, offset)) = self.restore.take() {
             ui.set_top_row(&list, row, offset);
@@ -1398,7 +1315,7 @@ impl Comments {
                 .children(|ui| {
                     for (index, picture) in pictures.iter().take(PICTURE_LIMIT).enumerate() {
                         let tile = ui.key(("picture", index), |ui| {
-                            self.pictures.tile(ui, picture, pictures.len() == 1)
+                            Pictures::tile(ui, covers, picture, pictures.len() == 1)
                         });
                         tiles.push((tile.rect(), picture));
                         if tile.clicked() {
@@ -1625,7 +1542,7 @@ impl Comments {
             });
         let image = match target {
             Some(target) => self.pictures.load(ui, target, edge),
-            None => PictureState::Failed(Instant::now()),
+            None => PictureState::Failed,
         };
         self.viewer = Some(Viewer {
             id,
@@ -1657,7 +1574,7 @@ impl Comments {
                 if !ui.is_dialog_open(key) {
                     return;
                 }
-                viewer.image.poll(Instant::now());
+                viewer.image.poll();
                 let width = ui.available_width().clamp(1.0, PREVIEW_EDGE as f32);
                 let groups = viewer.groups.total > 1 && viewer.groups.number != 0;
                 let navigation = groups || count > 1;
@@ -1680,7 +1597,7 @@ impl Comments {
                         PictureState::Loading(_) => {
                             ui.text("正在加载预览…").muted();
                         }
-                        PictureState::Failed(_) => {
+                        PictureState::Failed => {
                             ui.text("图片加载失败，地址不可用或图片超过限制").text_sm();
                             if ui.button("用较小尺寸重试").small().clicked() {
                                 next = Some(viewer.index);
@@ -1973,7 +1890,7 @@ impl Comments {
 
 #[cfg(test)]
 impl Comments {
-    pub(crate) fn fixture() -> anyhow::Result<Self> {
+    pub(crate) fn fixture(covers: &mut Covers) -> anyhow::Result<Self> {
         let mut result = Self {
             aid: 7,
             account: Some(42),
@@ -1998,13 +1915,7 @@ impl Comments {
         });
         let image = Bitmap::from_rgba(420, 240, [200, 220, 242, 255].repeat(420 * 240))
             .ok_or_else(|| anyhow::anyhow!("thumbnail"))?;
-        result.pictures.thumbs.insert(
-            src.into(),
-            Thumbnail {
-                image: PictureState::Ready(image),
-                last_visible: Instant::now(),
-            },
-        );
+        covers.seed_picture(src, image);
         let mut second = Comment {
             rpid: 2,
             rcount: 4,
@@ -2069,7 +1980,7 @@ mod tests {
                 self.0.header(ui);
             }
         }
-        let mut app = Header(Comments::fixture()?);
+        let mut app = Header(Comments::fixture(&mut Covers::new()?)?);
         app.0.roots.draft = "尚未发送的评论".into();
         let mut ctx = cpui::Context::new(crate::theme());
         let mut screen = cpui::Offscreen::new(340., 120., 1.)?;
@@ -2626,9 +2537,11 @@ mod tests {
         let partial = Rect::new(8.0, 209.0, 88.0, 76.0);
         assert!(visible_pictures(vec![(partial, &p)], None).is_empty());
         assert!(visible_pictures(vec![(above, &p), (below, &p)], Some(view)).is_empty());
+        let duplicates = visible_pictures(vec![(partial, &p), (view, &p)], Some(view));
+        assert_eq!(duplicates.len(), 1);
         assert_eq!(
-            visible_pictures(vec![(partial, &p), (view, &p)], Some(view)).len(),
-            1
+            duplicates.values().next().map(|(_, side)| *side),
+            Some(360.)
         );
         let pictures: Vec<_> = (0..=THUMB_LIMIT)
             .map(|i| CommentPicture {
@@ -2641,7 +2554,7 @@ mod tests {
     }
 
     #[test]
-    fn png_limits_clipboard_and_cache_expiry() -> anyhow::Result<()> {
+    fn png_limits_and_clipboard_round_trip() -> anyhow::Result<()> {
         let bitmap = Bitmap::from_rgba(2, 1, vec![0, 0, 255, 255, 32, 64, 128, 128])
             .ok_or_else(|| anyhow::anyhow!("invalid fixture"))?;
         let image = ClipboardImage::from_bitmap(&bitmap)
@@ -2651,16 +2564,6 @@ mod tests {
         let decoded = decode_picture(image.png(), THUMB_EDGE)
             .ok_or_else(|| anyhow::anyhow!("PNG decoding failed"))?;
         assert_eq!(decoded.rgba(), bitmap.rgba());
-        let now = Instant::now();
-        let mut thumb = Thumbnail {
-            image: PictureState::Ready(decoded),
-            last_visible: now,
-        };
-        assert!(thumb.retain(false, now));
-        assert!(!thumb.retain(false, now + CACHE_TTL));
-        thumb.image = PictureState::Failed(now + RETRY_AFTER);
-        assert!(thumb.retain(false, now));
-        assert!(!thumb.retain(false, now + RETRY_AFTER));
         Ok(())
     }
 

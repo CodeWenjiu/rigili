@@ -9,6 +9,7 @@ rigili_macro::mod_prv!(
     dynamics,
     feed,
     grid,
+    image_cache,
     info,
     library,
     messages,
@@ -35,7 +36,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cpui::{App, Color, FontSpec, Frame, Key, Options, Rect, Shortcut, Theme, Ui, Window};
+use cpui::{App, Color, Frame, Key, Options, Rect, Shortcut, Theme, Ui, Window};
 use rigili_bilibili::Client;
 use tokio::{runtime::Builder, task::JoinHandle};
 
@@ -191,10 +192,6 @@ impl Windows {
     }
 }
 
-fn font_bytes() -> &'static [u8] {
-    include_bytes!("../assets/fonts/LXGWNeoXiHei.ttf")
-}
-
 fn theme() -> Theme {
     Theme {
         background: Color::hex(0x18191c),
@@ -217,7 +214,6 @@ fn options(player: bool) -> Options {
         Options::new("Rigili").size(1224, 840)
     };
     options
-        .font(FontSpec::Bytes(font_bytes()))
         .app_id("rigili")
         .decorations(false)
         .min_size(720, 440)
@@ -277,6 +273,7 @@ impl Desktop {
     }
 
     fn reset_account(&mut self) {
+        self.covers.clear();
         self.history = VecDeque::from([Grid::new(Feed::Recommend)]);
         self.close_player();
         self.navigation.reset_session();
@@ -774,6 +771,7 @@ impl App for Desktop {
                 self.notice = None;
             }
         }
+        self.covers.finish_frame(ui);
         if let Some(action) = action {
             self.dispatch(ui, action);
         }
