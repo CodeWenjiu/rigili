@@ -33,6 +33,7 @@ pub(crate) struct Comments {
     roots: Feed,
     thread: Option<Feed>,
     restore: Option<(usize, f32)>,
+    top: Option<(usize, f32)>,
     focus_draft: bool,
     draft_input: Option<cpui::Response>,
     navigating: bool,
@@ -741,6 +742,13 @@ enum Action {
 }
 
 impl Comments {
+    pub(crate) fn leave_tab(&mut self) {
+        self.restore = self.restore.or(self.top);
+        self.viewer = None;
+        self.focus_draft = false;
+        self.draft_input = None;
+    }
+
     pub(crate) fn count(&self, aid: u64) -> Option<u64> {
         (self.aid == aid && self.roots.page > 0).then_some(self.roots.total)
     }
@@ -1138,6 +1146,9 @@ impl Comments {
         self.reveal_body = None;
         if let Some((row, offset)) = self.restore.take() {
             ui.set_top_row(&list, row, offset);
+            self.top = Some((row, offset));
+        } else if ui.scroll_metrics(&list).is_some() {
+            self.top = Some(ui.top_row(&list));
         }
         let action = action.or_else(|| {
             if !context.interactive {

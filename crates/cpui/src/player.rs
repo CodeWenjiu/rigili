@@ -1,5 +1,5 @@
 use std::{
-    sync::Arc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
@@ -234,19 +234,24 @@ impl PanelHeader {
                                 .gap(0)
                                 .hover(|s| s.bg(theme.surface))
                                 .children_with_response(|ui| {
-                                    ui.row().h_fill().items_center().gap(4).children(|ui| {
-                                        let color = if selected {
-                                            theme.foreground
-                                        } else {
-                                            theme.foreground.alpha(0.85)
-                                        };
-                                        ui.text(label).text_size(14).text_color(color);
-                                        if count > 0 {
-                                            ui.text(crate::feed::format_count(count))
-                                                .text_size(12)
-                                                .muted();
-                                        }
-                                    });
+                                    ui.row()
+                                        .h_fill()
+                                        .items_center()
+                                        .gap(if count == 0 { 0 } else { 4 })
+                                        .children(|ui| {
+                                            let color = if selected {
+                                                theme.foreground
+                                            } else {
+                                                theme.foreground.alpha(0.85)
+                                            };
+                                            ui.text(label).text_size(14).text_color(color);
+                                            let count = if count > 0 {
+                                                crate::feed::format_count(count)
+                                            } else {
+                                                String::new()
+                                            };
+                                            ui.text(count).text_size(12).muted();
+                                        });
                                     ui.column()
                                         .w_fill()
                                         .h(2)
@@ -378,6 +383,19 @@ struct Background {
     audio: usize,
 }
 
+struct TabView {
+    tab: u64,
+    metadata: Source,
+    comments: Comments,
+    details: Details,
+    panel: Panel,
+}
+
+struct Loading {
+    metadata: mpsc::Receiver<Source>,
+    stream: Job<Result<Source, String>>,
+}
+
 fn keep_audio(live: bool, status: &PlayerStatus) -> bool {
     !live
         && !status.paused
@@ -397,8 +415,11 @@ pub(crate) struct Playback {
     engine: Option<Player>,
     video: Video,
     scrub: Option<f64>,
-    loading: Option<Job<Result<Source, String>>>,
+    loading: Option<Loading>,
     source: Option<Source>,
+    pending: Option<Source>,
+    previous_view: Option<Box<TabView>>,
+    changing_part: bool,
     error: Option<String>,
     resume: Option<f64>,
     suspended: bool,
@@ -465,7 +486,59 @@ impl Playback {
         self.queue.id()
     }
 
+    fn change_view(&mut self, previous: Option<u64>) {
+        let current = self.queue.id();
+        let source = self.source.as_ref().or(self.pending.as_ref());
+        self.changing_part = false;
+        if current == previous
+            && let Some(target) = self.queue.current()
+            && let Some(part) = source.and_then(|s| s.part_metadata(target))
+        {
+            self.changing_part = true;
+            self.pending = Some(part);
+            self.details.change_part();
+            return;
+        }
+
+        let restore = if self
+            .previous_view
+            .as_ref()
+            .is_some_and(|v| Some(v.tab) == current)
+        {
+            self.previous_view.take()
+        } else {
+            None
+        };
+        if let Some(tab) = previous
+            && current != previous
+            && self.queue.contains(tab)
+            && let Some(source) = source
+            && source.aid != 0
+        {
+            self.comments.leave_tab();
+            self.details.change_part();
+            self.previous_view = Some(Box::new(TabView {
+                tab,
+                metadata: source.metadata(),
+                comments: std::mem::take(&mut self.comments),
+                details: std::mem::take(&mut self.details),
+                panel: self.panel,
+            }));
+        }
+        if let Some(view) = restore {
+            self.pending = Some(view.metadata);
+            self.comments = view.comments;
+            self.details = view.details;
+            self.panel = view.panel;
+        } else {
+            self.pending = None;
+            self.comments = Comments::default();
+            self.details = Details::default();
+        }
+    }
+
     fn switch(&mut self, previous: Option<u64>) {
+        self.change_view(previous);
         if let Some(tab) = previous
             && self.queue.id() != previous
             && let Some(target) = self.queue.target(tab)
@@ -487,7 +560,7 @@ impl Playback {
                 });
             }
         }
-        self.reset();
+        self.reset_stream();
         if let Some(index) = self
             .background
             .iter()
@@ -500,6 +573,7 @@ impl Playback {
                     tokio::task::spawn_blocking(move || drop(retired));
                 }
                 self.source = Some(bg.source);
+                self.pending = None;
                 self.quality = bg.quality;
                 self.audio = bg.audio;
                 self.suspended = true;
@@ -549,13 +623,12 @@ impl Playback {
 
     pub(crate) fn open(&mut self, target: Target, new_tab: bool) {
         let previous = self.remember_sound();
-        let restore_part = !self
-            .source
-            .as_ref()
-            .is_some_and(|s| s.parts.iter().any(|(_, part)| part == &target));
+        let metadata = self.source.as_ref().or(self.pending.as_ref());
+        let restore_part =
+            !metadata.is_some_and(|s| s.parts.iter().any(|(_, part)| part == &target));
         if self
             .queue
-            .open_or_select(target, new_tab, self.seconds(), self.source.as_ref())
+            .open_or_select(target, new_tab, self.seconds(), metadata)
         {
             self.switch(previous);
             self.restore_part = restore_part;
@@ -569,15 +642,20 @@ impl Playback {
     pub(crate) fn reload(&mut self) {
         self.remember_sound();
         let seconds = self.seconds();
-        self.reset();
+        if let Some(source) = &self.source {
+            self.pending = Some(source.metadata());
+        }
+        self.changing_part = false;
+        self.details.change_part();
+        self.reset_stream();
         self.resume = seconds;
     }
 
-    fn reset(&mut self) {
+    fn reset_stream(&mut self) {
         self.save();
         self.ended = false;
         self.scrub = None;
-        self.controls = Controls::default();
+        self.controls.interacting = false;
         self.retry_after = None;
         self.restore_part = false;
         if let Some(player) = &self.engine {
@@ -595,8 +673,6 @@ impl Playback {
         self.resume = None;
         self.quality = 0;
         self.audio = 0;
-        self.comments = Comments::default();
-        self.details = Details::default();
         let (danmaku, subtitles) = (self.timed.danmaku, self.timed.subtitles);
         self.timed = Timed::default();
         self.timed.danmaku = danmaku;
@@ -610,7 +686,13 @@ impl Playback {
             bg.player.stop();
             tokio::task::spawn_blocking(move || drop(bg));
         }
-        self.reset();
+        self.reset_stream();
+        self.comments = Comments::default();
+        self.details = Details::default();
+        self.previous_view = None;
+        self.pending = None;
+        self.changing_part = false;
+        self.controls = Controls::default();
         self.video = Video::default();
         if let Some(player) = self.engine.take() {
             tokio::task::spawn_blocking(move || drop(player));
@@ -630,20 +712,54 @@ impl Playback {
                 Target::Video { bvid, .. } if self.restore_part => self.preferences.last_cid(bvid),
                 _ => None,
             };
-            self.loading = Some(Job::new(ui, async move {
-                if last.is_some() {
-                    source::resolve_with_last_cid(&client, &target, last).await
-                } else {
-                    source::resolve(&client, &target).await
+            let part = self
+                .pending
+                .as_ref()
+                .filter(|_| self.changing_part)
+                .cloned();
+            let (send, metadata) = mpsc::channel();
+            let waker = ui.waker();
+            let stream = Job::new(ui, async move {
+                match (part, &target) {
+                    (Some(source), Target::Video { start, .. }) => {
+                        source.resolve_part(&client, *start).await
+                    }
+                    _ => {
+                        source::resolve(&client, &target, last, |source| {
+                            if send.send(source.metadata()).is_ok() {
+                                waker.wake();
+                            }
+                        })
+                        .await
+                    }
                 }
-            }));
+            });
+            self.loading = Some(Loading { metadata, stream });
         }
-        let Some(result) = self.loading.as_mut().and_then(Job::poll) else {
+        let Some(loading) = &mut self.loading else {
             return;
         };
+        let result = loading.stream.poll();
+        if let Ok(source) = loading.metadata.try_recv() {
+            self.queue.title(&source.title);
+            self.pending = Some(source);
+        }
+        let Some(result) = result else { return };
         self.loading = None;
+        self.changing_part = false;
         match result {
-            Ok(source) if !source.videos.is_empty() => {
+            Ok(mut source) if !source.videos.is_empty() => {
+                if let Some(metadata) = self.pending.take()
+                    && source.episode.is_none()
+                    && source.aid != 0
+                    && (source.aid, source.cid) == (metadata.aid, metadata.cid)
+                    && source.bvid == metadata.bvid
+                {
+                    source.title = metadata.title;
+                    source.parts = metadata.parts;
+                    source.detail = metadata.detail;
+                    source.next_related = metadata.next_related;
+                }
                 self.queue.title(&source.title);
                 let player = self.engine.get_or_insert_with(Player::new);
                 self.video.attach(ui, player);
@@ -670,7 +786,7 @@ impl Playback {
             }
             result => {
                 self.error = Some(result.err().unwrap_or_else(|| "没有可播放的视频流".into()));
-                self.queue.title("加载失败");
+                self.queue.load_failed();
             }
         }
         ui.request_repaint();
@@ -734,15 +850,15 @@ impl Playback {
         interactive: bool,
     ) -> Option<Action> {
         let interactive = interactive && !self.comments.preview_open(ui);
+        let mut action = None;
         if interactive {
             if ui.shortcut_pressed(Shortcut::new('s')) {
-                return Some(Action::Back);
-            }
-            if ui.shortcut_pressed(Shortcut::new('/').shift()) {
-                return Some(Action::Help);
+                action = Some(Action::Back);
+            } else if ui.shortcut_pressed(Shortcut::new('/').shift()) {
+                action = Some(Action::Help);
             }
             if ui.shortcut_pressed(Shortcut::new('r')) {
-                return Some(Action::Reload);
+                self.reload();
             }
             if ui.shortcut_pressed(Shortcut::new('f'))
                 || (self.fullscreen && crate::back::page(ui) && !self.sidebar_handles_back(ui))
@@ -756,7 +872,7 @@ impl Playback {
         let previous = self.remember_sound();
         let (back, changed) = self.title_bar(ui, interactive);
         if back {
-            return Some(Action::Back);
+            action = Some(Action::Back);
         }
         if changed {
             if !self.has_tab() {
@@ -773,58 +889,54 @@ impl Playback {
             self.reap_at = None;
             self.poll_background(ui);
         }
+        if self
+            .previous_view
+            .as_ref()
+            .is_some_and(|view| !self.queue.contains(view.tab))
+        {
+            self.previous_view = None;
+        }
         self.resolve(ui, client);
         if let Some(title) = self.queue.active_title() {
             ui.set_title(title);
         }
-        self.recover();
-        let (Some(player), Some(source), Some(target)) =
-            (&self.engine, &mut self.source, self.queue.current())
-        else {
-            return ui.column().fill().bg_surface().center().children(|ui| {
-                if let Some(error) = &self.error {
-                    ui.text(error);
-                    if ui.button("重试").clicked() {
-                        return Some(Action::Reload);
-                    }
-                } else {
-                    ui.text("正在获取播放地址…").muted();
-                }
-                None
-            });
-        };
-        if self.suspended {
-            self.video.attach(ui, player);
-            player.set_rendering(true);
-            player.set_video_enabled(true);
-            self.suspended = false;
-        }
-        let status = player.status();
-        self.preferences.remember(source, &status, false);
-        let ended = status.phase == PlaybackPhase::Ended && status.error.is_none();
-        if interactive
-            && !std::mem::replace(&mut self.ended, ended)
-            && ended
-            && let Some(next) = self.queue.advance(source)
-        {
-            return Some(Action::Open(next));
-        }
-        self.timed.scroll_seconds = self.preferences.controls.style.scroll_seconds;
-        self.timed.tick(ui, client, source, target, status.time_pos);
-        let live = matches!(target, Target::Live(_));
-        self.details
-            .tick(ui, client, source, &mut self.queue, &status);
+        let live = matches!(self.queue.current(), Some(Target::Live(_)));
         let (width, height) = ui.window_size();
         let narrow = narrow_window(width, self.fullscreen);
         let mut expanded = !live && self.sidebar.visible(narrow);
-        let mut action = if interactive {
-            self.shortcuts(ui, client, &status, &mut expanded)
-        } else {
-            None
-        };
-        let (Some(player), Some(source)) = (&self.engine, &self.source) else {
-            return action;
-        };
+        let status = self.update_stream(ui, client);
+        if let Some(source) = self.source.as_mut().or(self.pending.as_mut()) {
+            self.details
+                .tick(ui, client, source, &mut self.queue, status.as_deref());
+        }
+        if interactive && action.is_none() {
+            if let Some(status) = &status {
+                let ended = status.phase == PlaybackPhase::Ended && status.error.is_none();
+                if !std::mem::replace(&mut self.ended, ended) && ended {
+                    action = self
+                        .source
+                        .as_ref()
+                        .and_then(|source| self.queue.advance(source))
+                        .map(Action::Open);
+                }
+                if action.is_none() {
+                    action = self.shortcuts(ui, client, status, &mut expanded);
+                }
+            } else {
+                let empty = Source::default();
+                let metadata = self.pending.as_ref().unwrap_or(&empty);
+                action = self.queue.step_shortcut(ui, metadata).or_else(|| {
+                    self.queue
+                        .panel_shortcuts(ui, client, metadata, &mut self.panel, &mut expanded)
+                });
+            }
+        }
+        let playing = self
+            .engine
+            .as_ref()
+            .zip(self.source.as_ref())
+            .zip(status.as_ref());
+        let metadata = self.source.as_ref().or(self.pending.as_ref());
         let mut panel = if live {
             expanded = self.live_panel.is_some()
                 ^ (interactive && ui.shortcut_pressed(Shortcut::new('p')));
@@ -839,14 +951,17 @@ impl Playback {
         if interactive && !live && ui.shortcut_pressed(Shortcut::new('/')) {
             if visible && panel == Panel::Comments && self.comments.navigating() {
                 self.comments.focus_composer();
-            } else {
+            } else if playing.is_some() {
                 self.timed.focus_composer(ui, client);
             }
         }
         let bottom_input = !live && (!visible || panel != Panel::Timed);
         let inline = bottom_input && video_width >= 840.;
         let composing = bottom_input && self.timed.composing();
-        let seekable = !live && status.duration.is_finite() && status.duration > 0.;
+        let seekable = !live
+            && status
+                .as_ref()
+                .is_some_and(|s| s.duration.is_finite() && s.duration > 0.);
         if !seekable {
             self.scrub = None;
         }
@@ -855,15 +970,28 @@ impl Playback {
             .pointer()
             .filter(|_| interactive && ui.window_focused())
             .map(|(x, y)| (x, y - (height - layout.height)));
-        self.controls.interacting |= composing || self.scrub.is_some() || status.error.is_some();
-        let controls = self.controls.update(now, pointer, layout, ui.input());
+        self.controls.interacting |=
+            composing || self.scrub.is_some() || status.as_ref().is_some_and(|s| s.error.is_some());
+        let controls = if interactive {
+            self.controls.update(now, pointer, layout, ui.input())
+        } else if self.controls.until.is_some_and(|until| now < until) {
+            ControlState::Visible
+        } else {
+            ControlState::Outside
+        };
         let mut fullscreen = false;
+        let mut show_controls = false;
         layout.body(ui).children(|ui| {
             layout.video(ui).children(|ui| {
+                let Some(((player, _), status)) = playing else {
+                    self.video.pane(ui);
+                    video_indicators(ui, layout, None, false, false);
+                    return;
+                };
                 let video = self.video.ui(
                     ui,
                     player,
-                    &status,
+                    status,
                     &self.timed,
                     &mut self.preferences.controls.style,
                     interactive,
@@ -875,19 +1003,154 @@ impl Playback {
                 let dragging = self.video.dragging_caption();
                 self.video
                     .update_cursor(ui, controls == ControlState::Idle && !dragging);
-                let show_controls = controls == ControlState::Visible && !dragging;
-                video_indicators(ui, &status, self.video.has_frame(), show_controls);
-                if !show_controls {
-                    if seekable {
-                        ui.overlay(Place::Edge(Side::Bottom))
-                            .w(video_width)
-                            .gap(0)
-                            .children(|ui| {
-                                paint_progress(ui, &status, status.time_pos, true);
-                            });
+                show_controls = controls == ControlState::Visible && !dragging;
+                video_indicators(
+                    ui,
+                    layout,
+                    Some(status),
+                    self.video.has_frame(),
+                    show_controls,
+                );
+            });
+            if interactive && visible && panel == Panel::Details && metadata.is_some() {
+                self.details.like_key(
+                    ui,
+                    client,
+                    ui.shortcut_pressed(Shortcut::new('u')),
+                    self.video.like_down(),
+                );
+            } else {
+                self.details.cancel_press();
+            }
+            if visible {
+                layout.sidebar(ui).children(|ui| {
+                    let empty = Source::default();
+                    let source = metadata.unwrap_or(&empty);
+                    let pending_video = metadata.is_none()
+                        && matches!(self.queue.current(), Some(Target::Video { .. }));
+                    let later_button = if pending_video {
+                        Some(crate::watch_later::Button::Loading)
+                    } else if !live && !source.bvid.is_empty() {
+                        later.ensure(ui, client);
+                        Some(later.button(&source.bvid))
+                    } else {
+                        None
+                    };
+                    let header = PanelHeader {
+                        comments: self
+                            .comments
+                            .count(source.aid)
+                            .unwrap_or_else(|| source.comment_count()),
+                        future: self.queue.future_len(),
+                        live,
+                        later: later_button,
+                        has_parts: source.parts.len() > 1,
+                        has_related: !source.related().is_empty(),
+                        can_refresh: pending_video
+                            || (!source.bvid.is_empty()
+                                && (panel != Panel::Comments || source.aid != 0)),
+                        refreshing: pending_video
+                            || if panel == Panel::Comments {
+                                self.comments.refreshing()
+                            } else {
+                                self.details.refreshing()
+                            },
+                    };
+                    match header.show(ui, &mut panel) {
+                        Some(HeaderAction::Collapse) => expanded = false,
+                        Some(HeaderAction::Jump(selection)) => {
+                            panel = Panel::Details;
+                            if let Some((browser, _)) = self.queue.info() {
+                                browser.jump(selection);
+                            }
+                            ui.request_repaint();
+                        }
+                        Some(HeaderAction::Later) => {
+                            action = Some(Action::Later(source.bvid.clone()))
+                        }
+                        Some(HeaderAction::Refresh) => {
+                            if panel == Panel::Comments {
+                                self.comments.reload();
+                            } else {
+                                self.details.refresh(ui, client);
+                            }
+                            ui.request_repaint();
+                        }
+                        None => {}
                     }
-                    return;
+                    match panel {
+                        Panel::Details | Panel::Comments if metadata.is_none() => {
+                            ui.column().fill().p(16).children(|ui| {
+                                ui.text(self.queue.active_title().unwrap_or_default())
+                                    .muted();
+                            });
+                        }
+                        Panel::Style => ui
+                            .scroll()
+                            .w_fill()
+                            .h_fill()
+                            .scrollbar_gutter()
+                            .p(12)
+                            .gap(8)
+                            .children(|ui| {
+                                ui.switch(&mut self.timed.danmaku, "直播弹幕")
+                                    .response()
+                                    .hint(ui, "切换弹幕  D");
+                                self.preferences.controls.style.danmaku_sliders(ui);
+                            }),
+                        Panel::Comments => {
+                            if let Some(target) = self.comments.ui(
+                                ui,
+                                client,
+                                source.aid,
+                                covers,
+                                source.author(),
+                                interactive,
+                            ) {
+                                action = Some(Action::Open(target));
+                            }
+                        }
+                        Panel::Timed => {
+                            if let Some(((player, _), status)) = playing
+                                && let Some(seconds) =
+                                    self.timed.ui(ui, client, source, status.time_pos)
+                            {
+                                player.seek(seconds);
+                            }
+                        }
+                        Panel::Playlist => {
+                            if let Some(selected) = self.queue.playlist_ui(ui, interactive) {
+                                action = Some(selected);
+                            }
+                        }
+                        Panel::Details => {
+                            if let Some(selected) = self.details.ui(
+                                ui,
+                                client,
+                                source,
+                                covers,
+                                &mut self.queue,
+                                interactive,
+                            ) {
+                                action = Some(selected);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        // CPUI compares paints by index. Keep variable overlays after the sidebar.
+        if let Some(((player, source), status)) = playing {
+            if !show_controls {
+                if seekable {
+                    ui.overlay(Place::Edge(Side::Bottom))
+                        .w(video_width)
+                        .gap(0)
+                        .children(|ui| {
+                            paint_progress(ui, status, status.time_pos, true);
+                        });
                 }
+            } else {
                 layout.controls(ui).children(|ui| {
                     if status.error.is_some() {
                         ui.row().w_fill().items_center().children(|ui| {
@@ -904,7 +1167,7 @@ impl Playback {
                         });
                     }
                     if seekable {
-                        let (seek, preview) = progress_bar(ui, &status, &mut self.scrub);
+                        let (seek, preview) = progress_bar(ui, status, &mut self.scrub);
                         self.controls.interacting |= preview;
                         if let Some(seconds) = seek {
                             player.seek(seconds);
@@ -947,7 +1210,7 @@ impl Playback {
                         controls.interacting |= timed.subtitle_button(ui, style);
                     };
                     ui.row().w_fill().items_center().gap(4).children(|ui| {
-                        play_button(ui, player, &status);
+                        play_button(ui, player, status);
                         if live {
                             let accent = ui.theme().accent;
                             ui.text("直播中").text_size(14).text_color(accent);
@@ -971,7 +1234,7 @@ impl Playback {
                             panel = Panel::Timed;
                             ui.request_repaint();
                         }
-                        self.controls.interacting |= volume_button(ui, player, &status);
+                        self.controls.interacting |= volume_button(ui, player, status);
                         if !compact {
                             tracks(
                                 ui,
@@ -1013,117 +1276,27 @@ impl Playback {
                         self.timed.composer_row(ui, client, source, status.time_pos);
                     }
                 });
+            }
+        } else {
+            let w = video_width.min(320.);
+            let h = layout.height.min(96.);
+            ui.overlay(Place::At(
+                (video_width - w) / 2.,
+                height - (layout.height + h) / 2.,
+            ))
+            .size(w, h)
+            .center()
+            .children(|ui| {
+                if let Some(error) = &self.error {
+                    ui.text(error);
+                    if ui.button("重试").clicked() {
+                        action = Some(Action::Reload);
+                    }
+                } else {
+                    ui.text("正在获取播放地址…").muted();
+                }
             });
-            if interactive && visible && panel == Panel::Details {
-                self.details.like_key(
-                    ui,
-                    client,
-                    ui.shortcut_pressed(Shortcut::new('u')),
-                    self.video.like_down(),
-                );
-            } else {
-                self.details.cancel_press();
-            }
-            if visible {
-                layout.sidebar(ui).children(|ui| {
-                    let later_button = (!live && !source.bvid.is_empty()).then(|| {
-                        later.ensure(ui, client);
-                        later.button(&source.bvid)
-                    });
-                    let header = PanelHeader {
-                        comments: self
-                            .comments
-                            .count(source.aid)
-                            .unwrap_or_else(|| source.comment_count()),
-                        future: self.queue.future_len(),
-                        live,
-                        later: later_button,
-                        has_parts: source.parts.len() > 1,
-                        has_related: !source.related().is_empty(),
-                        can_refresh: !source.bvid.is_empty()
-                            && (panel != Panel::Comments || source.aid != 0),
-                        refreshing: if panel == Panel::Comments {
-                            self.comments.refreshing()
-                        } else {
-                            self.details.refreshing()
-                        },
-                    };
-                    match header.show(ui, &mut panel) {
-                        Some(HeaderAction::Collapse) => expanded = false,
-                        Some(HeaderAction::Jump(selection)) => {
-                            panel = Panel::Details;
-                            if let Some((browser, _)) = self.queue.info() {
-                                browser.jump(selection);
-                            }
-                            ui.request_repaint();
-                        }
-                        Some(HeaderAction::Later) => {
-                            action = Some(Action::Later(source.bvid.clone()))
-                        }
-                        Some(HeaderAction::Refresh) => {
-                            if panel == Panel::Comments {
-                                self.comments.reload();
-                            } else {
-                                self.details.refresh(ui, client);
-                            }
-                            ui.request_repaint();
-                        }
-                        None => {}
-                    }
-                    match panel {
-                        Panel::Style => ui
-                            .scroll()
-                            .w_fill()
-                            .h_fill()
-                            .scrollbar_gutter()
-                            .p(12)
-                            .gap(8)
-                            .children(|ui| {
-                                ui.switch(&mut self.timed.danmaku, "直播弹幕")
-                                    .response()
-                                    .hint(ui, "切换弹幕  D");
-                                self.preferences.controls.style.danmaku_sliders(ui);
-                            }),
-                        Panel::Comments => {
-                            if let Some(target) = self.comments.ui(
-                                ui,
-                                client,
-                                source.aid,
-                                covers,
-                                source.author(),
-                                interactive,
-                            ) {
-                                action = Some(Action::Open(target));
-                            }
-                        }
-                        Panel::Timed => {
-                            if let Some(seconds) =
-                                self.timed.ui(ui, client, source, status.time_pos)
-                            {
-                                player.seek(seconds);
-                            }
-                        }
-                        Panel::Playlist => {
-                            if let Some(selected) = self.queue.playlist_ui(ui, interactive) {
-                                action = Some(selected);
-                            }
-                        }
-                        Panel::Details => {
-                            if let Some(selected) = self.details.ui(
-                                ui,
-                                client,
-                                source,
-                                covers,
-                                &mut self.queue,
-                                interactive,
-                            ) {
-                                action = Some(selected);
-                            }
-                        }
-                    }
-                });
-            }
-        });
+        }
         if live {
             self.live_panel = expanded.then_some(panel);
         } else {
@@ -1140,6 +1313,28 @@ impl Playback {
         self.preferences.controls.subtitles = self.timed.subtitles;
         self.preferences.tick(ui);
         action
+    }
+
+    fn update_stream(
+        &mut self,
+        ui: &mut Ui<'_>,
+        client: &Arc<Client>,
+    ) -> Option<Arc<PlayerStatus>> {
+        self.recover();
+        let player = self.engine.as_ref()?;
+        let source = self.source.as_mut()?;
+        let target = self.queue.current()?;
+        if self.suspended {
+            self.video.attach(ui, player);
+            player.set_rendering(true);
+            player.set_video_enabled(true);
+            self.suspended = false;
+        }
+        let status = player.status();
+        self.preferences.remember(source, &status, false);
+        self.timed.scroll_seconds = self.preferences.controls.style.scroll_seconds;
+        self.timed.tick(ui, client, source, target, status.time_pos);
+        Some(status)
     }
 
     fn recover(&mut self) {
@@ -1295,50 +1490,58 @@ fn loading_label(status: &PlayerStatus, has_frame: bool) -> Option<&'static str>
     }
 }
 
-fn video_indicators(ui: &mut Ui<'_>, status: &PlayerStatus, has_frame: bool, controls: bool) {
-    let loading = loading_label(status, has_frame);
-    let paused = status.paused && status.error.is_none();
-    if loading.is_none() && !paused {
-        return;
-    }
-    ui.canvas(Sizing::FILL, Sizing::FILL)
-        .pointer_events_none()
-        .paint(|p| {
+fn video_indicators(
+    ui: &mut Ui<'_>,
+    layout: PlayerLayout,
+    status: Option<&PlayerStatus>,
+    has_frame: bool,
+    controls: bool,
+) {
+    let loading = status.and_then(|status| loading_label(status, has_frame));
+    let paused = status.is_some_and(|status| status.paused && status.error.is_none());
+    let scrim = Color::hex(0).alpha(0.6);
+    let white = Color::hex(0xffffff);
+    ui.column().fill().center().children(|ui| {
+        ui.canvas(192, 40).pointer_events_none().paint(|p| {
+            let Some(label) = loading else { return };
+            let font = cpui::Font::ui(14.);
+            let width = p.measure(font, label);
             let (w, h) = p.size();
-            let scrim = Color::hex(0).alpha(0.6);
-            let white = Color::hex(0xffffff);
-            if let Some(label) = loading {
-                let font = cpui::Font::ui(14.);
-                let width = p.measure(font, label);
-                let x = (w - width) / 2.;
-                p.rounded(
-                    Rect::new(x - 16., h / 2. - 18., width + 32., 36.),
-                    6.,
-                    scrim,
-                );
-                p.text(font, (x, h / 2. + 5.), label, white);
+            let x = (w - width) / 2.;
+            p.rounded(
+                Rect::new(x - 16., h / 2. - 18., width + 32., 36.),
+                6.,
+                scrim,
+            );
+            p.text(font, (x, h / 2. + 5.), label, white);
+        });
+    });
+    ui.column().fill().items_end().justify_end().children(|ui| {
+        ui.canvas(96, 194).pointer_events_none().paint(|p| {
+            if !paused {
+                return;
             }
-            if paused {
-                let bottom = if !controls {
-                    16.
-                } else if w < 640. {
-                    114.
-                } else {
-                    84.
-                };
-                let x = w - 96.;
-                let y = h - bottom - 80.;
-                p.rounded(Rect::new(x, y, 80., 80.), 40., scrim);
-                for left in [x + 29.5, x + 43.] {
-                    let right = left + 7.5;
-                    let (top, bottom) = (y + 26.5, y + 53.5);
-                    p.line((left, top), (right, top), 3., white);
-                    p.line((left, bottom), (right, bottom), 3., white);
-                    p.line((left, top), (left, bottom), 3., white);
-                    p.line((right, top), (right, bottom), 3., white);
-                }
+            let bottom = if !controls {
+                16.
+            } else if layout.video_width < 640. {
+                114.
+            } else {
+                84.
+            };
+            let (w, h) = p.size();
+            let x = w - 96.;
+            let y = h - bottom - 80.;
+            p.rounded(Rect::new(x, y, 80., 80.), 40., scrim);
+            for left in [x + 29.5, x + 43.] {
+                let right = left + 7.5;
+                let (top, bottom) = (y + 26.5, y + 53.5);
+                p.line((left, top), (right, top), 3., white);
+                p.line((left, bottom), (right, bottom), 3., white);
+                p.line((left, top), (left, bottom), 3., white);
+                p.line((right, top), (right, bottom), 3., white);
             }
         });
+    });
 }
 
 fn paint_progress(ui: &mut Ui<'_>, status: &PlayerStatus, time: f64, mini: bool) {
@@ -1864,7 +2067,7 @@ mod tests {
                                 phase: PlaybackPhase::Playing,
                                 ..Default::default()
                             };
-                            video_indicators(ui, &status, true, false);
+                            video_indicators(ui, layout, Some(&status), true, false);
                         });
                         layout.sidebar(ui).children(|ui| {
                             let comments = &mut self.playback.comments;
@@ -2259,6 +2462,207 @@ mod tests {
                 .is_some_and(|time| time >= after - 0.1)
         );
         app.playback.close();
+        Ok(())
+    }
+
+    fn hold_stream(
+        playback: &mut Playback,
+    ) -> (mpsc::Sender<Source>, mpsc::Sender<Result<Source, String>>) {
+        let (info, metadata) = mpsc::channel();
+        let (finish, result) = mpsc::channel();
+        playback.loading = Some(Loading {
+            metadata,
+            stream: Job {
+                result,
+                task: tokio::spawn(std::future::pending()),
+            },
+        });
+        (info, finish)
+    }
+
+    #[tokio::test]
+    async fn playlist_stays_interactive_during_switch_and_failure() -> anyhow::Result<()> {
+        let mut app = offline_player()?;
+        app.playback.timed.danmaku = false;
+        app.playback.panel = Panel::Playlist;
+        app.playback.queue.title("第一段");
+        for i in 2..16 {
+            app.playback.enqueue(format!("第{i}段"), Target::Episode(i));
+        }
+        let mut ctx = cpui::Context::new(crate::theme());
+        let (w, h) = (1418., 900.);
+        let mut screen = cpui::Offscreen::new(w, h, 1.)?;
+        let bounds = |ctx: &cpui::Context, text: &str| {
+            ctx.accessibility()
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(text) || n.value() == Some(text))
+                .and_then(|(_, n)| n.bounds())
+                .ok_or_else(|| anyhow::anyhow!("missing {text}"))
+        };
+        for _ in 0..4 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        let header = bounds(&ctx, "播放列表")?;
+        for pointer in [Some((360., 300.)), None] {
+            ctx.input.pointer = pointer;
+            let frame = ctx.frame(&mut screen, &mut app);
+            assert!(frame.damaged > 0. && frame.damaged < w * h * 0.3);
+        }
+        app.playback.open(Target::Episode(2), false);
+        let (_, finish) = hold_stream(&mut app.playback);
+        let frame = ctx.frame(&mut screen, &mut app);
+        assert!(frame.damaged < w * h * 0.4);
+        assert_eq!(bounds(&ctx, "播放列表")?, header);
+        assert!(bounds(&ctx, "正在获取播放地址…")?.x1 < header.x0);
+        assert!(bounds(&ctx, "第3段")?.x0 >= f64::from(w - SIDEBAR_WIDTH));
+        ctx.input.push_shortcut(Shortcut::new('i'));
+        ctx.frame(&mut screen, &mut app);
+        assert!(app.playback.queue.navigating(Panel::Playlist));
+        assert!(finish.send(Err("播放地址不可用".into())).is_ok());
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(bounds(&ctx, "播放列表")?, header);
+        assert!(bounds(&ctx, "重试")?.x1 < header.x0);
+        assert_eq!(app.playback.queue.active_title(), Some("第2段"));
+        ctx.input.push_shortcut(Shortcut::new('>'));
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.playback.queue.current(), Some(&Target::Episode(3)));
+        assert!(app.playback.error.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn switching_parts_and_tabs_preserves_the_right_archive_only() -> anyhow::Result<()> {
+        let mut app = offline_player()?;
+        let playback = &mut app.playback;
+        let target = |cid| source::video_target("BV1".into(), cid);
+        playback.queue.open(target(1), false, None);
+        playback.queue.title("演示");
+        playback.panel = Panel::Comments;
+        playback.comments = Comments::fixture(&mut app.covers)?;
+        playback.details.expanded_description = true;
+        let source = playback
+            .source
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("no source"))?;
+        source.aid = 7;
+        source.bvid = "BV1".into();
+        source.start = Some(21.);
+        let mut detail = rigili_bilibili::VideoDetail::default();
+        detail.view.aid = 7;
+        detail.view.bvid = "BV1".into();
+        detail.view.title = "演示".into();
+        detail.view.pages = (1..=2)
+            .map(|page| rigili_bilibili::VideoPage {
+                page,
+                cid: page.into(),
+                part: format!("第{page}段"),
+                duration: u64::from(page) * 60,
+            })
+            .collect();
+        assert!(source.update_detail(detail));
+        let detail = source.detail.clone();
+        playback.open(target(2), false);
+        assert!(playback.changing_part && playback.source.is_none());
+        let pending = playback
+            .pending
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no metadata"))?;
+        assert_eq!((pending.cid, pending.duration), (2, 120.));
+        assert!(pending.videos.is_empty() && pending.audios.is_empty());
+        assert!(pending.subtitles.is_none() && pending.start.is_none());
+        assert!(
+            detail
+                .as_ref()
+                .zip(pending.detail.as_ref())
+                .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+        );
+        assert!(pending.part_metadata(&target(99)).is_none());
+        assert!(
+            pending
+                .part_metadata(&source::video_target("BV2".into(), 1))
+                .is_none()
+        );
+        assert_eq!(playback.comments.count(7), Some(24));
+        assert!(playback.details.expanded_description);
+        let (stale_info, stale_stream) = hold_stream(playback);
+        playback.open(source::video_target("BV2".into(), 3), true);
+        assert!(stale_info.send(Source::default()).is_err());
+        assert!(stale_stream.send(Err("late error".into())).is_err());
+        assert!(!playback.changing_part && playback.pending.is_none());
+        assert_eq!(playback.comments.count(7), None);
+        assert!(!playback.details.expanded_description);
+        playback.panel = Panel::Playlist;
+        playback.open(target(2), true);
+        assert_eq!(playback.panel, Panel::Comments);
+        assert_eq!(playback.comments.count(7), Some(24));
+        assert!(playback.details.expanded_description);
+        assert_eq!(playback.pending.as_ref().map(|s| s.cid), Some(2));
+        playback.reload();
+        assert_eq!(playback.comments.count(7), Some(24));
+        playback.open(source::video_target("BV3".into(), 1), false);
+        assert!(playback.pending.is_none());
+        assert_eq!(playback.comments.count(7), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restored_comments_keep_their_anchor_before_playback_is_ready() -> anyhow::Result<()> {
+        let mut app = offline_player()?;
+        app.playback.timed.danmaku = false;
+        app.playback.comments = Comments::fixture(&mut app.covers)?;
+        app.playback.panel = Panel::Comments;
+        let source = app
+            .playback
+            .source
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("no source"))?;
+        source.aid = 7;
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(1120., 500., 1.)?;
+        let comment_y = |ctx: &cpui::Context| {
+            ctx.accessibility()
+                .nodes
+                .iter()
+                .find(|(_, n)| n.value() == Some("示例用户") || n.label() == Some("示例用户"))
+                .and_then(|(_, n)| n.bounds())
+                .map(|b| b.y0)
+                .ok_or_else(|| anyhow::anyhow!("missing comment"))
+        };
+        for _ in 0..4 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        let initial = comment_y(&ctx).ok();
+        ctx.input.pointer = Some((920., 365.));
+        ctx.input.scroll = 120.;
+        for _ in 0..4 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        let y = comment_y(&ctx)?;
+        assert!(initial.is_none_or(|top| y < top - 50.));
+        app.playback.open(Target::Episode(2), true);
+        let (info, _) = hold_stream(&mut app.playback);
+        assert!(
+            info.send(Source {
+                aid: 8,
+                cid: 2,
+                title: "下一条".into(),
+                ..Default::default()
+            })
+            .is_ok()
+        );
+        app.playback.panel = Panel::Playlist;
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.playback.queue.active_title(), Some("下一条"));
+        assert!(app.playback.source.is_none());
+        assert!(comment_y(&ctx).is_err());
+        app.playback.open(Target::Episode(1), true);
+        hold_stream(&mut app.playback);
+        for _ in 0..4 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        assert!((comment_y(&ctx)? - y).abs() < 1.);
+        assert_eq!(app.playback.comments.count(7), Some(24));
         Ok(())
     }
 

@@ -36,15 +36,12 @@ pub(crate) struct Source {
     pub(crate) detail: Option<Arc<VideoDetail>>,
 }
 
-pub(crate) async fn resolve(client: &Client, target: &Target) -> Result<Source, String> {
-    resolve_with_last_cid(client, target, None).await
-}
-
 /// Pass the remembered CID only on initial open, not when navigating to a specific part.
-pub(crate) async fn resolve_with_last_cid(
+pub(crate) async fn resolve(
     client: &Client,
     target: &Target,
     last_cid: Option<u64>,
+    on_metadata: impl FnOnce(&Source),
 ) -> Result<Source, String> {
     match target {
         Target::Video { bvid, cid, start } if !bvid.trim().is_empty() => {
@@ -56,15 +53,9 @@ pub(crate) async fn resolve_with_last_cid(
                 return resolve_pgc(client, &Target::Episode(ep_id), *start, Some(detail)).await;
             }
             let last_cid = last_cid.filter(|_| start.is_none());
-            let (mut source, duration) = video_source(detail, bvid, *cid, last_cid)?;
-            let (play, info) = tokio::join!(
-                client.playurl(&source.bvid, source.cid),
-                client.player_info(&source.bvid, source.cid, None)
-            );
-            let play = play.map_err(|_| "无法获取视频播放地址")?;
-            source.start = resume(*start, info.as_ref().ok(), None, duration);
-            source.subtitles = info.ok().map(|info| info.subtitle);
-            source.with_dash(play.dash, &play.accept_quality, &play.accept_description)
+            let source = video_source(detail, bvid, *cid, last_cid)?;
+            on_metadata(&source);
+            source.resolve_part(client, *start).await
         }
         Target::Season(id) | Target::Episode(id) if *id != 0 => {
             resolve_pgc(client, target, None, None).await
@@ -136,6 +127,62 @@ fn valid_related(video: &RecommendVideo, current: &str) -> bool {
 }
 
 impl Source {
+    pub(crate) fn metadata(&self) -> Self {
+        Self {
+            title: self.title.clone(),
+            aid: self.aid,
+            bvid: self.bvid.clone(),
+            cid: self.cid,
+            episode: self.episode,
+            duration: self.duration,
+            parts: self.parts.clone(),
+            next_related: self.next_related,
+            detail: self.detail.clone(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn part_metadata(&self, target: &Target) -> Option<Self> {
+        let Target::Video { bvid, cid, .. } = target else {
+            return None;
+        };
+        if self.episode.is_some()
+            || self.aid == 0
+            || *cid == 0
+            || bvid.trim().is_empty()
+            || self.bvid != *bvid
+        {
+            return None;
+        }
+        let page = self
+            .detail
+            .as_ref()?
+            .view
+            .pages
+            .iter()
+            .find(|p| p.cid == *cid)?;
+        Some(Self {
+            cid: *cid,
+            duration: page.duration as f64,
+            ..self.metadata()
+        })
+    }
+
+    pub(crate) async fn resolve_part(
+        mut self,
+        client: &Client,
+        start: Option<f64>,
+    ) -> Result<Self, String> {
+        let (play, info) = tokio::join!(
+            client.playurl(&self.bvid, self.cid),
+            client.player_info(&self.bvid, self.cid, None)
+        );
+        let play = play.map_err(|_| "无法获取视频播放地址")?;
+        self.start = resume(start, info.as_ref().ok(), None, self.duration);
+        self.subtitles = info.ok().map(|info| info.subtitle);
+        self.with_dash(play.dash, &play.accept_quality, &play.accept_description)
+    }
+
     pub(crate) fn update_detail(&mut self, mut detail: VideoDetail) -> bool {
         if detail.view.bvid != self.bvid
             || self.bvid.is_empty()
@@ -213,7 +260,7 @@ fn video_source(
     bvid: &str,
     requested: u64,
     last_cid: Option<u64>,
-) -> Result<(Source, f64), String> {
+) -> Result<Source, String> {
     if detail.view.bvid.is_empty() {
         bvid.clone_into(&mut detail.view.bvid);
     }
@@ -246,7 +293,7 @@ fn video_source(
         ..Source::default()
     };
     source.update_detail(detail);
-    Ok((source, duration as f64))
+    Ok(source)
 }
 
 fn redirect_episode(url: &str) -> Result<Option<u64>, String> {
@@ -825,12 +872,12 @@ mod tests {
         let first = detail.view.cid;
         let second = detail.view.pages[1].cid;
         let open = |cid, last| video_source(detail.clone(), &detail.view.bvid, cid, last);
-        let (source, duration) = open(0, Some(second))?;
-        assert_eq!((source.cid, duration), (second, 2881.));
-        assert_eq!(open(first, Some(second))?.0.cid, second);
-        assert_eq!(open(second, Some(first))?.0.cid, second);
-        assert_eq!(open(first, None)?.0.cid, first);
-        assert_eq!(open(0, Some(99))?.0.cid, first);
+        let source = open(0, Some(second))?;
+        assert_eq!((source.cid, source.duration), (second, 2881.));
+        assert_eq!(open(first, Some(second))?.cid, second);
+        assert_eq!(open(second, Some(first))?.cid, second);
+        assert_eq!(open(first, None)?.cid, first);
+        assert_eq!(open(0, Some(99))?.cid, first);
         assert!(open(99, Some(second)).is_err());
         Ok(())
     }
@@ -866,10 +913,10 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert_eq!(video_source(detail.clone(), "BV1", 0, None)?.0.cid, 11);
+        assert_eq!(video_source(detail.clone(), "BV1", 0, None)?.cid, 11);
         assert!(video_source(detail.clone(), "BV1", 99, None).is_err());
-        let (source, duration) = video_source(detail, "BV1", 22, None)?;
-        assert_eq!((source.aid, source.cid, duration), (8, 22, 100.));
+        let source = video_source(detail, "BV1", 22, None)?;
+        assert_eq!((source.aid, source.cid, source.duration), (8, 22, 100.));
         assert_eq!(source.parts[1].1, video_target("BV1".into(), 22));
         assert_eq!(source.related()[0].bvid, "BV2");
         assert_eq!(source.related()[0].cid, 33);
@@ -891,7 +938,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let (mut source, _) = video_source(detail.clone(), "BV1", 0, None)?;
+        let mut source = video_source(detail.clone(), "BV1", 0, None)?;
         assert_eq!(source.author(), Some(30));
         assert_eq!(source.comment_count(), 24);
         assert_eq!(source.related().len(), 1);

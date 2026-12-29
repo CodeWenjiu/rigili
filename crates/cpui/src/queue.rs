@@ -10,6 +10,8 @@ use crate::tooltip::{self, Hint};
 use crate::{Action, Job, Panel, Target};
 
 type Entry = (String, Target);
+const LOADING: &str = "正在加载…";
+const FAILED: &str = "加载失败";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Sound {
@@ -69,11 +71,10 @@ pub(crate) struct Queue {
 impl Queue {
     pub(crate) fn open(&mut self, target: Target, new_tab: bool, previous_seconds: Option<f64>) {
         self.author = None;
-        let title = "正在加载…".to_owned();
         if new_tab || self.tabs.is_empty() {
             self.remember(previous_seconds);
             let mut playlist = std::mem::take(&mut self.pending);
-            playlist.open(&target);
+            let title = playlist.open(&target).to_owned();
             self.active = (self.active + 1).min(self.tabs.len());
             self.next_id += 1;
             self.tabs.insert(
@@ -91,13 +92,21 @@ impl Queue {
             );
         } else {
             let tab = &mut self.tabs[self.active];
-            tab.playlist.open(&target);
+            let same_archive = matches!((&tab.target, &target),
+                (Target::Video { bvid: a, .. }, Target::Video { bvid: b, .. })
+                    if !a.is_empty() && a == b);
+            let title = tab.playlist.open(&target);
+            if !same_archive || matches!(tab.title.as_str(), LOADING | FAILED) {
+                title.clone_into(&mut tab.title);
+            }
+            if !same_archive {
+                tab.info = Browser::default();
+            }
             tab.target = target;
-            tab.title = title;
             tab.resume = None;
             tab.sound.paused = false;
             tab.nav.selected = None;
-            tab.info = Browser::default();
+            tab.nav.top = None;
         }
     }
 
@@ -122,12 +131,12 @@ impl Queue {
         if !new_tab
             && matches!(target, Target::Episode(_))
             && let Some(source) = source
-            && source.parts.iter().any(|(_, part)| *part == target)
+            && let Some(entry) = source.parts.iter().find(|(_, part)| *part == target)
             && let Some(tab) = self.tabs.get_mut(self.active)
             && let Some(index) = tab.playlist.current
             && tab.playlist.find(&target).is_none()
         {
-            tab.playlist.nodes[index].entry.1 = target.clone();
+            tab.playlist.nodes[index].entry.clone_from(entry);
         }
         self.open(target, new_tab, previous_seconds);
         true
@@ -195,6 +204,12 @@ impl Queue {
             if let Some(index) = tab.playlist.current {
                 name.clone_into(&mut tab.playlist.nodes[index].entry.0);
             }
+        }
+    }
+
+    pub(crate) fn load_failed(&mut self) {
+        if self.active_title() == Some(LOADING) {
+            self.title(FAILED);
         }
     }
 
@@ -282,9 +297,7 @@ impl Queue {
                                     .truncate()
                                     .text_size(14)
                                     .response();
-                                if !indicators.is_empty() {
-                                    ui.text(indicators).text_size(12).text_color(theme.accent);
-                                }
+                                ui.text(indicators).text_size(12).text_color(theme.accent);
                                 if tooltip::small_button(
                                     ui,
                                     "关闭标签页",
@@ -581,6 +594,27 @@ impl Queue {
     }
 }
 
+pub(crate) fn sync_scroll(
+    ui: &mut Ui<'_>,
+    list: &cpui::Response,
+    top: &mut Option<(usize, f32)>,
+    reveal: bool,
+    selected: Option<usize>,
+) {
+    let mounted = ui.scroll_metrics(list).is_some();
+    if reveal || (!mounted && top.is_none()) {
+        match selected {
+            Some(0) => ui.set_top_row(list, 0, 0.),
+            Some(row) => ui.scroll_to_row(list, row),
+            None => {}
+        }
+    } else if mounted {
+        *top = Some(ui.top_row(list));
+    } else if let Some((row, offset)) = *top {
+        ui.set_top_row(list, row, offset);
+    }
+}
+
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 enum Media<'a> {
     Video(&'a str, u64),
@@ -699,7 +733,7 @@ impl Playlist {
             .position(|n| media(&n.entry.1) == Some(item))
     }
 
-    fn open(&mut self, target: &Target) {
+    fn open(&mut self, target: &Target) -> &str {
         let index = if let Some(i) = self.find(target) {
             i
         } else if let Some(i) = self.current
@@ -708,7 +742,7 @@ impl Playlist {
             self.nodes[i].entry.1 = target.clone();
             i
         } else {
-            self.insert(self.current, ("正在加载…".into(), target.clone()))
+            self.insert(self.current, (LOADING.into(), target.clone()))
         };
         self.current = Some(index);
         self.nodes[index].collapsed = false;
@@ -728,6 +762,11 @@ impl Playlist {
             child = parent;
         }
         self.rebuild();
+        let title = &mut self.nodes[index].entry.0;
+        if title.trim().is_empty() || title == FAILED {
+            LOADING.clone_into(title);
+        }
+        title
     }
 
     fn append(&mut self, entry: Entry) {
@@ -868,6 +907,7 @@ struct Navigation {
     active: bool,
     selected: Option<usize>,
     reveal: bool,
+    top: Option<(usize, f32)>,
 }
 
 impl Navigation {
@@ -876,6 +916,7 @@ impl Navigation {
         if count == 0 {
             self.selected = None;
             self.active = false;
+            self.top = None;
         } else if self.active {
             if let Some(index) = self.selected {
                 self.selected = Some(index.min(count - 1));
@@ -908,7 +949,12 @@ impl Navigation {
         }
     }
 
-    fn show(&self, ui: &mut Ui<'_>, playlist: &Playlist, reveal: bool) -> Option<(usize, Command)> {
+    fn show(
+        &mut self,
+        ui: &mut Ui<'_>,
+        playlist: &Playlist,
+        reveal: bool,
+    ) -> Option<(usize, Command)> {
         let playing = playlist.playing();
         let selected = self.selected.filter(|_| self.active);
         let mut choice = None;
@@ -936,11 +982,7 @@ impl Navigation {
                     choice = Some((i, command));
                 }
             });
-        if (reveal || ui.scroll_metrics(&list).is_none())
-            && let Some(i) = selected.or(playing)
-        {
-            ui.scroll_to_row(&list, i);
-        }
+        sync_scroll(ui, &list, &mut self.top, reveal, selected.or(playing));
         if choice.is_some() {
             return choice;
         }
@@ -1072,6 +1114,46 @@ mod tests {
         assert_eq!(queue.resume(), None);
         assert!(queue.close(1));
         assert_eq!(queue.resume(), Some(12.5));
+    }
+
+    #[test]
+    fn parts_keep_the_archive_title_and_browser_until_the_next_archive() {
+        let mut queue = Queue::default();
+        queue.open(video(1, None), false, None);
+        queue.title("分集教程");
+        queue.tabs[0].info.jump(crate::info::Selection::Related(3));
+        queue.open(video(2, None), false, None);
+        assert_eq!(queue.active_title(), Some("分集教程"));
+        assert_eq!(queue.tabs[0].info.related(), Some(3));
+
+        let next = crate::source::video_target("BV2".into(), 21);
+        queue.enqueue("下一部教程".into(), next.clone());
+        queue.open(next, false, None);
+        assert_eq!(queue.active_title(), Some("下一部教程"));
+        assert_eq!(queue.tabs[0].info.selected(), None);
+        queue.load_failed();
+        assert_eq!(queue.active_title(), Some("下一部教程"));
+        queue.open(video(2, None), false, None);
+        assert_eq!(queue.active_title(), Some("分集教程"));
+        assert!(!queue.tabs[0].info.active());
+    }
+
+    #[test]
+    fn queued_titles_survive_open_and_episode_replacement_uses_the_new_name() {
+        let mut queue = Queue::default();
+        queue.enqueue("第一集".into(), Target::Episode(1));
+        queue.open(Target::Episode(1), true, None);
+        assert_eq!(queue.active_title(), Some("第一集"));
+        let source = Source {
+            parts: vec![("第二集".into(), Target::Episode(2))],
+            ..Source::default()
+        };
+        queue.open_or_select(Target::Episode(2), false, None, Some(&source));
+        assert_eq!(queue.active_title(), Some("第二集"));
+        queue.open(Target::Episode(3), false, None);
+        assert_eq!(queue.active_title(), Some(LOADING));
+        queue.load_failed();
+        assert_eq!(queue.active_title(), Some(FAILED));
     }
 
     #[test]
@@ -1353,6 +1435,41 @@ mod tests {
                 assert!(self.action.replace(action).is_none());
             }
         }
+    }
+
+    #[test]
+    fn playlist_scroll_positions_stay_with_their_tabs() -> anyhow::Result<()> {
+        let mut app = Sidebar {
+            panel: Panel::Playlist,
+            ..Sidebar::default()
+        };
+        let mut screen = cpui::Offscreen::new(340., 310., 1.25)?;
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut render = |app: &mut Sidebar, delta| {
+            ctx.input.pointer = Some((150., 150.));
+            ctx.input.scroll = delta;
+            for _ in 0..3 {
+                ctx.frame(&mut screen, app);
+            }
+        };
+        let mut saved = Vec::new();
+        for id in [1, 101] {
+            app.queue.open(Target::Episode(id), true, None);
+            for next in id + 1..id + 30 {
+                app.queue
+                    .enqueue(format!("第 {next} 集"), Target::Episode(next));
+            }
+            render(&mut app, 0.);
+            render(&mut app, if id == 1 { 271. } else { 454. });
+            saved.push(app.queue.tabs[app.queue.active].nav.top);
+        }
+        assert_ne!(saved[0], saved[1]);
+        for (index, top) in saved.into_iter().enumerate() {
+            assert!(app.queue.select(index, None));
+            render(&mut app, 0.);
+            assert_eq!(app.queue.tabs[index].nav.top, top);
+        }
+        Ok(())
     }
 
     #[test]

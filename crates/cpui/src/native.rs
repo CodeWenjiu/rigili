@@ -179,6 +179,14 @@ impl WaylandOutput {
         }
     }
 
+    pub(super) fn reset_stream(&mut self) {
+        self.buffers.fill_with(|| None);
+        self.state.released.clear();
+        if self.applied_color != VideoColorInfo::default() {
+            self.apply_color_description(VideoColorInfo::default());
+        }
+    }
+
     /// Dispatches compositor events and returns the buffers it released.
     pub(super) fn poll(&mut self) -> Result<Vec<NativeBufferId>, String> {
         let _ = self.connection.flush();

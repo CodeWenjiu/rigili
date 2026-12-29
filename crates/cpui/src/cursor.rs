@@ -1,10 +1,4 @@
-use std::{
-    fs::File,
-    io::Write,
-    os::fd::{AsFd, FromRawFd},
-    ptr::NonNull,
-    time::Duration,
-};
+use std::{fs::File, ptr::NonNull, time::Duration};
 
 use cpui::raw_window_handle::{
     HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
@@ -17,7 +11,7 @@ use wayland_client::{
         wl_compositor::WlCompositor,
         wl_pointer::{self, WlPointer},
         wl_seat::{self, WlSeat},
-        wl_shm::{Format, WlShm},
+        wl_shm::WlShm,
         wl_shm_pool::WlShmPool,
         wl_surface::WlSurface,
     },
@@ -251,28 +245,14 @@ impl Arrow {
             .ok()?
             .into_iter()
             .min_by_key(|image| image.size.abs_diff(size))?;
-        let len = i32::try_from(image.pixels_rgba.len()).ok()?;
-        let (width, height) = (image.width as i32, image.height as i32);
-        if width <= 0 || height <= 0 || width.checked_mul(height)?.checked_mul(4)? != len {
-            return None;
-        }
-        // SAFETY: the name is NUL-terminated and a successful call returns a new owned fd.
-        let mut file = unsafe {
-            let fd = libc::memfd_create(c"rigili-cursor".as_ptr(), libc::MFD_CLOEXEC);
-            if fd < 0 {
-                return None;
-            }
-            File::from_raw_fd(fd)
-        };
-        file.write_all(&image.pixels_rgba).ok()?;
         let compositor: WlCompositor = globals.bind(qh, 3..=6, ()).ok()?;
-        let shm: WlShm = globals.bind(qh, 1..=2, ()).ok()?;
-        let pool = shm.create_pool(file.as_fd(), len, qh, ());
-        let buffer = pool.create_buffer(0, width, height, width * 4, Format::Argb8888, qh, ());
-        pool.destroy();
-        if shm.version() >= 2 {
-            shm.release();
-        }
+        let buffer = crate::surface::shm_buffer(
+            globals,
+            qh,
+            image.width as i32,
+            image.height as i32,
+            &image.pixels_rgba,
+        )?;
         let surface = compositor.create_surface(qh, ());
         let scale = if image.width.is_multiple_of(scale) && image.height.is_multiple_of(scale) {
             scale

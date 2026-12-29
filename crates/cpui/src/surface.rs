@@ -1,4 +1,10 @@
-use std::{io::ErrorKind, marker::PhantomData, rc::Rc};
+use std::{
+    fs::File,
+    io::{ErrorKind, Write},
+    marker::PhantomData,
+    os::fd::{AsFd, FromRawFd},
+    rc::Rc,
+};
 
 use cpui::raw_window_handle::{
     HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
@@ -9,11 +15,14 @@ use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop,
     globals::{GlobalList, GlobalListContents, registry_queue_init},
     protocol::{
+        wl_buffer::WlBuffer,
         wl_compositor::WlCompositor,
         wl_keyboard::{self, WlKeyboard},
         wl_region::WlRegion,
         wl_registry::WlRegistry,
         wl_seat::{self, WlSeat},
+        wl_shm::{Format, WlShm},
+        wl_shm_pool::WlShmPool,
         wl_subcompositor::WlSubcompositor,
         wl_subsurface::WlSubsurface,
         wl_surface::WlSurface,
@@ -30,8 +39,7 @@ use crate::{
     preferences::Style,
 };
 
-/// Bound to one CPUI window and player. Disable on the UI thread before closing
-/// the window or exiting the event loop, not in the app's eventual destructor.
+/// Bound to one CPUI window. Drop on the UI thread before closing that window.
 pub(crate) struct Surface {
     active: Option<Active>,
     _ui_thread: PhantomData<Rc<()>>,
@@ -77,6 +85,7 @@ impl Drop for Overlay {
 
 struct Child {
     overlay: Option<Overlay>,
+    black: Option<WlBuffer>,
     surface: WlSurface,
     subsurface: WlSubsurface,
     viewport: WpViewport,
@@ -108,11 +117,7 @@ pub(crate) fn wayland_window(ui: &cpui::Ui<'_>) -> Result<(Connection, WlSurface
 }
 
 impl Surface {
-    pub(crate) fn new(
-        ui: &cpui::Ui<'_>,
-        player: &Player,
-        cursor: &mut Option<Cursor>,
-    ) -> Result<Self, String> {
+    pub(crate) fn new(ui: &cpui::Ui<'_>, cursor: &mut Option<Cursor>) -> Result<Self, String> {
         let (connection, parent) = wayland_window(ui).inspect_err(|_| {
             if cursor.is_none() {
                 *cursor = Cursor::x11(ui);
@@ -125,11 +130,12 @@ impl Surface {
         }
         let child = Child::new(&connection, &parent, &globals, queue);
         globals.destroy();
-        let child = child?;
+        Self::from_child(connection, child?)
+    }
+
+    fn from_child(connection: Connection, child: Child) -> Result<Self, String> {
         let output = WaylandOutput::new(connection, child.surface.clone())?;
         child.flush()?;
-        player.set_hdr_capabilities(output.hdr_capabilities());
-        player.set_native_output(true);
         Ok(Self {
             active: Some(Active {
                 output,
@@ -139,6 +145,25 @@ impl Surface {
             }),
             _ui_thread: PhantomData,
         })
+    }
+
+    pub(crate) fn bind(&self, player: &Player) {
+        if let Some(active) = &self.active {
+            player.set_hdr_capabilities(active.output.hdr_capabilities());
+            player.set_native_output(true);
+        }
+    }
+
+    pub(crate) fn detach(&mut self, player: &Player) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        player.set_native_output(false);
+        player.set_hdr_capabilities(Default::default());
+        active.output.reset_stream();
+        active.clear(true);
+        active.child.events.right = false;
+        active.child.events.like = false;
     }
 
     pub(crate) fn prepare_danmaku(&mut self, start: bool) -> bool {
@@ -196,6 +221,19 @@ impl Surface {
         self.active.as_ref().is_some_and(|active| active.has_frame)
     }
 
+    pub(crate) fn has_backdrop(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| active.bounds.is_some() && active.child.black.is_some())
+    }
+
+    pub(crate) fn covers(&self, pane: cpui::Rect) -> bool {
+        let Some(active) = &self.active else {
+            return false;
+        };
+        (active.has_frame || active.child.black.is_some()) && active.bounds == Some(bounds(pane))
+    }
+
     pub(crate) fn like_down(&self) -> bool {
         self.active
             .as_ref()
@@ -203,11 +241,7 @@ impl Surface {
     }
 
     /// Pump releases even without a new frame. An error switches back to software.
-    pub(crate) fn present(
-        &mut self,
-        player: &Player,
-        rect: (f32, f32, f32, f32),
-    ) -> Result<(), String> {
+    pub(crate) fn present(&mut self, player: &Player, rect: cpui::Rect) -> Result<(), String> {
         let active = self.active.as_mut().ok_or("native video is disabled")?;
         let result = active.present(player, rect);
         if result.is_err() {
@@ -216,7 +250,7 @@ impl Surface {
         result
     }
 
-    pub(crate) fn disable(&mut self, player: &Player) {
+    fn disable(&mut self, player: &Player) {
         let Some(active) = self.active.take() else {
             return;
         };
@@ -230,12 +264,21 @@ impl Surface {
 impl Drop for Active {
     fn drop(&mut self) {
         self.child.overlay.take();
-        self.unmap();
+        self.clear(false);
     }
 }
 
+fn bounds(rect: cpui::Rect) -> (i32, i32, i32, i32) {
+    (
+        rect.x.round() as i32,
+        rect.y.round() as i32,
+        (rect.w.round() as i32).max(1),
+        (rect.h.round() as i32).max(1),
+    )
+}
+
 impl Active {
-    fn unmap(&mut self) {
+    fn clear(&mut self, keep_backdrop: bool) {
         self.has_frame = false;
         if let Some(renderer) = self
             .child
@@ -245,13 +288,19 @@ impl Active {
         {
             renderer.clear();
         }
-        if self.bounds.take().is_some() {
-            self.child.surface.attach(None, 0, 0);
-            self.output.commit();
+        if self.bounds.is_none() {
+            return;
         }
+        if keep_backdrop && self.child.black.is_some() {
+            self.child.show_backdrop();
+        } else {
+            self.bounds = None;
+            self.child.surface.attach(None, 0, 0);
+        }
+        self.output.commit();
     }
 
-    fn present(&mut self, player: &Player, rect: (f32, f32, f32, f32)) -> Result<(), String> {
+    fn present(&mut self, player: &Player, rect: cpui::Rect) -> Result<(), String> {
         self.child
             .queue
             .dispatch_pending(&mut self.child.events)
@@ -263,26 +312,25 @@ impl Active {
             return Err("the renderer cannot export GPU frames".into());
         }
 
-        let (x, y, w, h) = rect;
-        if ![x, y, w, h].into_iter().all(f32::is_finite) {
+        if ![rect.x, rect.y, rect.w, rect.h]
+            .into_iter()
+            .all(f32::is_finite)
+        {
             return Err("invalid video bounds".into());
         }
         let frames = player.take_native_frames();
-        if w <= 0.0 || h <= 0.0 {
-            self.unmap();
+        if rect.w <= 0.0 || rect.h <= 0.0 {
+            self.clear(false);
             for frame in frames {
                 player.native_frame_released(frame.buffer_id());
             }
             return self.child.flush();
         }
 
-        let x = x.round() as i32;
-        let y = y.round() as i32;
-        let width = (w.round() as i32).max(1);
-        let height = (h.round() as i32).max(1);
-        let bounds = (x, y, width, height);
+        let bounds = bounds(rect);
         let previous = self.bounds.replace(bounds);
         if previous != Some(bounds) {
+            let (x, y, width, height) = bounds;
             // Position is latched by CPUI's next parent commit, even in desync mode.
             self.child.subsurface.set_position(x, y);
             self.child.viewport.set_destination(width, height);
@@ -301,6 +349,9 @@ impl Active {
             }
             self.has_frame = true;
         } else if previous != Some(bounds) {
+            if previous.is_none() {
+                self.child.show_backdrop();
+            }
             self.output.commit();
             if previous.is_none() {
                 player.redraw();
@@ -308,6 +359,39 @@ impl Active {
         }
         self.child.flush()
     }
+}
+
+pub(crate) fn shm_buffer<State>(
+    globals: &GlobalList,
+    qh: &QueueHandle<State>,
+    width: i32,
+    height: i32,
+    pixels: &[u8],
+) -> Option<WlBuffer>
+where
+    State: Dispatch<WlShm, ()> + Dispatch<WlShmPool, ()> + Dispatch<WlBuffer, ()> + 'static,
+{
+    let len = i32::try_from(pixels.len()).ok()?;
+    if width <= 0 || height <= 0 || width.checked_mul(height)?.checked_mul(4)? != len {
+        return None;
+    }
+    // SAFETY: the name is NUL-terminated and a successful call returns a new owned fd.
+    let mut file = unsafe {
+        let fd = libc::memfd_create(c"rigili-shm".as_ptr(), libc::MFD_CLOEXEC);
+        if fd < 0 {
+            return None;
+        }
+        File::from_raw_fd(fd)
+    };
+    file.write_all(pixels).ok()?;
+    let shm: WlShm = globals.bind(qh, 1..=2, ()).ok()?;
+    let pool = shm.create_pool(file.as_fd(), len, qh, ());
+    let buffer = pool.create_buffer(0, width, height, width * 4, Format::Argb8888, qh, ());
+    pool.destroy();
+    if shm.version() >= 2 {
+        shm.release();
+    }
+    Some(buffer)
 }
 
 impl Child {
@@ -329,6 +413,7 @@ impl Child {
             format!("wp_viewporter unavailable: {error}")
         })?;
         let seat = globals.bind::<WlSeat, Events, _>(&qh, 5..=5, ()).ok();
+        let black = shm_buffer(globals, &qh, 1, 1, &0xff000000_u32.to_ne_bytes());
 
         let surface = compositor.create_surface(&qh, ());
         let subsurface = subcompositor.get_subsurface(&surface, parent, &qh, ());
@@ -358,6 +443,7 @@ impl Child {
         viewporter.destroy();
         Ok(Self {
             overlay: Some(overlay),
+            black,
             surface,
             subsurface,
             viewport,
@@ -371,6 +457,13 @@ impl Child {
                 like: false,
             },
         })
+    }
+
+    fn show_backdrop(&self) {
+        if let Some(black) = &self.black {
+            self.surface.attach(Some(black), 0, 0);
+            self.surface.damage(0, 0, i32::MAX, i32::MAX);
+        }
     }
 
     fn flush(&self) -> Result<(), String> {
@@ -388,6 +481,9 @@ impl Drop for Child {
         self.events.release_keyboard();
         if let Some(seat) = self.events.seat.take() {
             seat.release();
+        }
+        if let Some(black) = self.black.take() {
+            black.destroy();
         }
         self.viewport.destroy();
         self.subsurface.destroy();
@@ -497,3 +593,51 @@ delegate_noop!(Events: WlSubsurface);
 delegate_noop!(Events: ignore WlSurface);
 delegate_noop!(Events: WpViewporter);
 delegate_noop!(Events: WpViewport);
+delegate_noop!(Events: ignore WlShm);
+delegate_noop!(Events: WlShmPool);
+delegate_noop!(Events: ignore WlBuffer);
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires RIGILI_TEST_VIDEO, Wayland and DMA-BUF export"]
+fn switch_native_video_on_the_same_surface() -> anyhow::Result<()> {
+    use std::time::{Duration, Instant};
+
+    let path = std::env::var("RIGILI_TEST_VIDEO")?;
+    let connection = Connection::connect_to_env()?;
+    let (globals, queue) = registry_queue_init::<Events>(&connection)?;
+    let compositor = globals.bind::<WlCompositor, Events, _>(&queue.handle(), 1..=6, ())?;
+    let parent = compositor.create_surface(&queue.handle(), ());
+    let child = Child::new(&connection, &parent, &globals, queue).map_err(anyhow::Error::msg)?;
+    globals.destroy();
+    let backdrop = child.black.is_some();
+    let mut surface = Surface::from_child(connection.clone(), child).map_err(anyhow::Error::msg)?;
+    let pane = cpui::Rect::new(0., 34., 640., 360.);
+    let player = Player::new();
+    player.set_viewport(rigili_player::VideoSize::new(640, 360));
+    player.set_muted(true);
+    for start in [0., 1.] {
+        surface.bind(&player);
+        player.switch_video(&path, None, start, false);
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while !surface.has_frame() {
+            surface.present(&player, pane).map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(player.status().error.is_none(), "local playback failed");
+            anyhow::ensure!(Instant::now() < deadline, "no native video frame");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(surface.covers(pane));
+        connection.roundtrip()?;
+        player.stop();
+        surface.detach(&player);
+        connection.roundtrip()?;
+        assert!(!surface.has_frame());
+        assert_eq!(surface.covers(pane), backdrop);
+        assert!(!surface.covers(cpui::Rect::new(0., 0., 800., 450.)));
+    }
+    println!("Wayland single-pixel backdrop: {backdrop}");
+    drop(surface);
+    parent.destroy();
+    connection.roundtrip()?;
+    Ok(())
+}

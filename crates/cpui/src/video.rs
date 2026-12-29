@@ -21,7 +21,8 @@ pub(crate) struct VideoResponse {
 pub(crate) struct Video {
     surface: Option<Surface>,
     cursor: Option<Cursor>,
-    fallback: bool,
+    window: Option<cpui::Window>,
+    attached: bool,
     frame: Option<VideoFrame>,
     size: Option<VideoSize>,
     revision: u64,
@@ -78,13 +79,25 @@ fn right_key(
 
 impl Video {
     pub(crate) fn attach(&mut self, ui: &Ui<'_>, player: &Player) {
-        if !self.fallback && self.surface.is_none() {
-            let waker = ui.waker();
-            player.set_frame_wake(Arc::new(move || waker.wake()));
-            self.surface = Surface::new(ui, player, &mut self.cursor).ok();
-            self.fallback = self.surface.is_none();
-            player.redraw();
+        if self.window.is_some_and(|window| window != ui.window()) {
+            self.detach(player);
+            self.surface = None;
+            self.cursor = None;
         }
+        if self.attached {
+            return;
+        }
+        self.window = Some(ui.window());
+        self.attached = true;
+        let waker = ui.waker();
+        player.set_frame_wake(Arc::new(move || waker.wake()));
+        if self.surface.is_none() {
+            self.surface = Surface::new(ui, &mut self.cursor).ok();
+        }
+        if let Some(surface) = &self.surface {
+            surface.bind(player);
+        }
+        player.redraw();
     }
 
     pub(crate) fn has_frame(&self) -> bool {
@@ -106,6 +119,16 @@ impl Video {
     }
 
     pub(crate) fn detach(&mut self, player: &Player) {
+        if self.frame.is_some()
+            || self.caption_text.is_some()
+            || self.cpu_danmaku
+            || self
+                .surface
+                .as_ref()
+                .is_some_and(|s| s.has_frame() && !s.has_backdrop())
+        {
+            self.revision = self.revision.wrapping_add(1);
+        }
         if let Some(hold) = self.hold.take()
             && hold.active
         {
@@ -117,16 +140,22 @@ impl Video {
             cursor.restore();
         }
         player.clear_frame_wake();
-        self.fallback = false;
-        if let Some(mut surface) = self.surface.take() {
-            surface.disable(player);
+        self.attached = false;
+        if let Some(surface) = &mut self.surface {
+            surface.detach(player);
         }
         self.frame = None;
         self.size = None;
         self.danmaku = danmaku::Scene::default();
         self.cpu_danmaku = false;
         self.caption_text = None;
-        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(crate) fn pane(&self, ui: &mut Ui<'_>) -> cpui::Response {
+        ui.custom_area(PAINT_TAG, Sizing::FILL, Sizing::FILL)
+            .revision(self.revision)
+            .track_pointer()
+            .response()
     }
 
     pub(crate) fn ui(
@@ -166,7 +195,8 @@ impl Video {
             u64::from(style.x.to_bits()),
             u64::from(style.y.to_bits()),
         ];
-        if self.size != status.video_size
+        if (self.size != status.video_size
+            && (self.surface.is_none() || caption.is_some() || self.cpu_danmaku))
             || caption_changed
             || self.style_key != style_key
             || (self.cpu_danmaku && self.danmaku.animating())
@@ -175,17 +205,14 @@ impl Video {
         }
         self.style_key = style_key;
         self.size = status.video_size;
-        if self.fallback
+        if self.surface.is_none()
+            && self.size.is_some()
             && let Some(frame) = player.take_frame()
         {
             self.frame = Some(frame);
             self.revision = self.revision.wrapping_add(1);
         }
-        let response = ui
-            .custom_area(PAINT_TAG, Sizing::FILL, Sizing::FILL)
-            .revision(self.revision)
-            .track_pointer()
-            .response();
+        let response = self.pane(ui);
         let pane = response.rect();
         let area = fit(pane, self.size);
         let scale = ui.scale_factor();
@@ -237,15 +264,16 @@ impl Video {
             ui.request_repaint();
         }
         if let Some(surface) = &mut self.surface {
-            if surface
-                .present(player, (pane.x, pane.y, pane.w, pane.h))
-                .is_err()
-            {
+            let covered = surface.covers(pane);
+            if surface.present(player, pane).is_err() {
                 self.surface = None;
-                self.fallback = true;
                 self.revision = self.revision.wrapping_add(1);
                 ui.request_repaint();
             } else {
+                if surface.covers(pane) != covered {
+                    self.revision = self.revision.wrapping_add(1);
+                    ui.request_repaint();
+                }
                 surface.sync_danmaku(
                     (native && enabled && mapped).then_some(&self.danmaku),
                     scale,
@@ -288,8 +316,10 @@ impl Video {
     pub(crate) fn paint(&self, frame: &mut Frame<'_>, rect: Rect, style: &Style) {
         self.caption.set(None);
         let black = Color::hex(0);
-        if self.size.is_none() || self.surface.is_none() && self.frame.is_none() {
-            frame.rect(rect, black);
+        if self.size.is_none() || !self.has_frame() {
+            if !self.surface.as_ref().is_some_and(|s| s.covers(rect)) {
+                frame.rect(rect, black);
+            }
             return;
         }
         let area = fit(rect, self.size);
@@ -503,6 +533,52 @@ fn fit(rect: Rect, size: Option<VideoSize>) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_players_clears_the_old_frame_and_reconnects_offscreen() -> anyhow::Result<()> {
+        struct Probe {
+            video: Video,
+            player: Player,
+        }
+        impl cpui::App for Probe {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                self.video.attach(ui, &self.player);
+                ui.custom_area(PAINT_TAG, Sizing::FILL, Sizing::FILL)
+                    .revision(self.video.revision)
+                    .response();
+            }
+
+            fn paint(&mut self, _: u32, frame: &mut Frame<'_>, rect: Rect) {
+                self.video.paint(frame, rect, &Style::default());
+            }
+        }
+        let mut app = Probe {
+            video: Video {
+                size: Some(VideoSize::new(2, 2)),
+                frame: Some(VideoFrame {
+                    width: 2,
+                    height: 2,
+                    data: [64, 64, 64, 255].repeat(4).into(),
+                }),
+                caption_text: Some("上一条字幕".into()),
+                ..Video::default()
+            },
+            player: Player::new_software(),
+        };
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(160., 160., 1.)?;
+        ctx.frame(&mut screen, &mut app);
+        assert!(app.video.attached && app.video.has_frame());
+        assert_eq!(screen.snapshot().pixels[0] & 0xffffff, 0x404040);
+        app.video.detach(&app.player);
+        assert!(!app.video.attached && !app.video.has_frame());
+        assert!(app.video.caption_text.is_none() && app.video.caption.get().is_none());
+        app.player = Player::new_software();
+        ctx.frame(&mut screen, &mut app);
+        assert!(app.video.attached && app.video.surface.is_none());
+        assert!(screen.snapshot().pixels.iter().all(|p| p & 0xffffff == 0));
+        Ok(())
+    }
 
     #[test]
     fn short_press_seeks_hold_restores_and_focus_loss_cancels() {

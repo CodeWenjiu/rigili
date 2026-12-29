@@ -9,7 +9,7 @@ use rigili_player::{PlaybackPhase, PlayerStatus};
 
 use crate::info::{Group, Rows, Selection};
 use crate::player::{SIDEBAR_FOCUS_WIDTH, sidebar_card, sidebar_expand};
-use crate::queue::Queue;
+use crate::queue::{Queue, sync_scroll};
 use crate::source::{Source, video_target};
 use crate::tooltip::{self, Hint};
 use crate::{Covers, Job, Load, Target};
@@ -21,6 +21,7 @@ pub(crate) struct Details {
     aid: u64,
     bvid: String,
     account: Option<u64>,
+    top: Option<(usize, f32)>,
     refresh: Option<Job<Option<VideoDetail>>>,
     refresh_failed: bool,
     more: Option<Job<Option<Vec<rigili_bilibili::RecommendVideo>>>>,
@@ -125,17 +126,7 @@ async fn triple(client: &Client, account: u64, aid: u64, bvid: &str) -> Option<A
 }
 
 impl Details {
-    pub(crate) fn tick(
-        &mut self,
-        ui: &Ui<'_>,
-        client: &Arc<Client>,
-        source: &mut Source,
-        queue: &mut Queue,
-        status: &PlayerStatus,
-    ) {
-        if source.bvid.trim().is_empty() {
-            return;
-        }
+    fn sync_identity(&mut self, client: &Client, source: &Source) {
         let account = client.account_uid().ok().filter(|id| *id != 0);
         if self.bvid != source.bvid || self.aid != source.aid || self.account != account {
             *self = Self {
@@ -144,6 +135,27 @@ impl Details {
                 account,
                 ..Self::default()
             };
+        }
+    }
+
+    pub(crate) fn change_part(&mut self) {
+        self.history = History::default();
+        self.cancel_press();
+        self.picker = None;
+        self.message = None;
+    }
+
+    pub(crate) fn tick(
+        &mut self,
+        ui: &Ui<'_>,
+        client: &Arc<Client>,
+        source: &mut Source,
+        queue: &mut Queue,
+        status: Option<&PlayerStatus>,
+    ) {
+        self.sync_identity(client, source);
+        if source.bvid.trim().is_empty() {
+            return;
         }
         self.tags.poll();
         if let Some(result) = self.more.as_mut().and_then(Job::poll) {
@@ -169,11 +181,13 @@ impl Details {
                 })
             }));
         }
-        let (Some(account), Some(target)) = (account, queue.current()) else {
+        let (Some(account), Some(target)) = (self.account, queue.current()) else {
             return;
         };
-        self.history
-            .tick(ui, client, source, target, status, account);
+        if let Some(status) = status {
+            self.history
+                .tick(ui, client, source, target, status, account);
+        }
         self.relation.poll();
         self.following.poll();
 
@@ -378,7 +392,13 @@ impl Details {
         let reveal = browser.take_reveal();
         let outline = browser.color(ui, interactive);
         ui.key(
-            ("video-details", tab, source.aid, source.cid, self.account),
+            (
+                "video-details",
+                tab,
+                source.aid,
+                source.bvid.as_str(),
+                self.account,
+            ),
             |ui| {
                 let list = ui
                     .list(rows.len() + 1)
@@ -441,13 +461,13 @@ impl Details {
                             }
                         });
                     });
-                if reveal || ui.scroll_metrics(&list).is_none() {
-                    match selection {
-                        Some(Selection::Intro) => ui.set_top_row(&list, 0, 0.),
-                        Some(selected) => ui.scroll_to_row(&list, rows.index(selected)),
-                        None => {}
-                    }
-                }
+                sync_scroll(
+                    ui,
+                    &list,
+                    &mut self.top,
+                    reveal,
+                    selection.map(|s| rows.index(s)),
+                );
                 if let Some(page) = source.next_related
                     && self.more.is_none()
                     && !self.more_failed
@@ -1589,6 +1609,8 @@ mod tests {
             source.next_related = None;
             let mut queue = Queue::default();
             queue.open(video_target(source.bvid.clone(), source.cid), false, None);
+            let client = Arc::new(Client::with_data_dir(None)?);
+            client.set_cookies([("DedeUserID".into(), "42".into())]);
             Ok(Self {
                 details: Details {
                     aid: source.aid,
@@ -1600,7 +1622,7 @@ mod tests {
                     ..Default::default()
                 },
                 source,
-                client: Arc::new(Client::with_data_dir(None)?),
+                client,
                 covers: Covers::new()?,
                 queue,
                 action: None,
@@ -1716,6 +1738,70 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("avatar"))?;
         app.covers.seed_avatar("fixture/profile", face);
         Ok(app)
+    }
+
+    #[test]
+    fn change_part_resets_history_and_popups_but_keeps_archive_state() -> anyhow::Result<()> {
+        let mut app = intro_fixture()?;
+        let details = &mut app.details;
+        details.history.started_at = Some(123);
+        details.history.progress.last = 15;
+        details.picker = Some(Picker::Coins);
+        details.keyboard.since = Some(Instant::now());
+        details.pointer.since = Some(Instant::now());
+        details.expanded_description = true;
+        details.top = Some((2, 15.));
+        details.change_part();
+        app.source.cid += 1;
+        details.sync_identity(&app.client, &app.source);
+        assert_eq!(details.history.started_at, None);
+        assert_eq!(details.history.progress.last, 0);
+        assert!(!details.picking());
+        assert!(details.keyboard.since.is_none() && details.pointer.since.is_none());
+        assert!(details.expanded_description);
+        assert!(details.relation.value().is_some());
+        assert_eq!(details.top, Some((2, 15.)));
+        app.client.set_cookies([("DedeUserID".into(), "84".into())]);
+        details.sync_identity(&app.client, &app.source);
+        assert_eq!(details.account, Some(84));
+        assert!(details.relation.value().is_none());
+        assert!(!details.expanded_description);
+        assert_eq!(details.top, None);
+        details.top = Some((3, 12.));
+        app.source.bvid = "BV8".into();
+        details.sync_identity(&app.client, &app.source);
+        assert_eq!(details.top, None);
+        Ok(())
+    }
+
+    #[test]
+    fn details_restore_the_top_row_unless_navigation_requests_a_jump() -> anyhow::Result<()> {
+        let mut app = intro_fixture()?;
+        let mut other = intro_fixture()?;
+        other.queue.open(video_target("BV7".into(), 42), true, None);
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(340., 420., 1.25)?;
+        let mut render = |app: &mut Fixture, delta| {
+            ctx.input.pointer = Some((120., 100.));
+            ctx.input.scroll = delta;
+            for _ in 0..4 {
+                ctx.frame(&mut screen, app);
+            }
+        };
+        render(&mut app, 0.);
+        render(&mut app, 634.);
+        let top = app.details.top;
+        assert!(top.is_some_and(|(row, _)| row > 1));
+        render(&mut other, 0.);
+        render(&mut app, 0.);
+        assert_eq!(app.details.top, top);
+        render(&mut other, 0.);
+        if let Some((browser, _)) = app.queue.info() {
+            browser.jump(Selection::Intro);
+        }
+        render(&mut app, 0.);
+        assert_eq!(app.details.top, Some((0, 0.)));
+        Ok(())
     }
 
     #[test]
