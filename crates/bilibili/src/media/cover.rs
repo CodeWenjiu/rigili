@@ -8,6 +8,13 @@ pub fn normalize_url(url: &str) -> String {
     }
 }
 
+/// Builds the HTTPS URL of the original CDN image without resize parameters.
+pub fn original_image(url: &str) -> String {
+    let (prefix, rest) = image_parts(url.trim());
+    let path = rest.split(['?', '#']).next().unwrap_or(rest);
+    format!("{prefix}{path}")
+}
+
 /// Builds a 16:9 thumbnail URL for a Bilibili cover image.
 pub fn thumbnail(url: &str, width: u32) -> String {
     cropped(url, width, width * 9 / 16, "jpg")
@@ -119,9 +126,27 @@ fn image_parts(url: &str) -> (&'static str, &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        avatar, avatar_jpeg, banner, banner_jpeg, emote, normalize_url, scaled, scaled_gif,
-        scaled_png, sprite, square, thumbnail,
+        avatar, avatar_jpeg, banner, banner_jpeg, emote, normalize_url, original_image, scaled,
+        scaled_gif, scaled_png, sprite, square, thumbnail,
     };
+
+    #[test]
+    fn original_images_share_a_url_across_cdn_transformations() {
+        let expected = "https://i0.hdslb.com/bfs/new_dyn/a.jpg";
+        for src in [
+            expected,
+            "bfs/new_dyn/a.jpg@240w.png",
+            " //i0.hdslb.com/bfs/new_dyn/a.jpg?size=120#image ",
+            "http://i0.hdslb.com/bfs/new_dyn/a.jpg#image",
+            "https://i0.hdslb.com/bfs/new_dyn/a.jpg@480w_1c.webp?size=480",
+        ] {
+            assert_eq!(original_image(src), expected);
+        }
+        assert_eq!(
+            original_image("//i2.hdslb.com/bfs/new_dyn/a.png@64w.jpg"),
+            "https://i2.hdslb.com/bfs/new_dyn/a.png"
+        );
+    }
 
     #[test]
     fn builds_feed_and_banner_urls() {

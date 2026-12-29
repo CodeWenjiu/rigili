@@ -4,7 +4,9 @@ use cpui::{CursorIcon, IconName, Key, Shortcut, Ui};
 use rigili_bilibili::Client;
 
 use crate::info::Browser;
+use crate::player::SIDEBAR_FOCUS_WIDTH;
 use crate::source::Source;
+use crate::tooltip::{self, Hint};
 use crate::{Action, Job, Panel, Target};
 
 type Entry = (String, Target);
@@ -261,7 +263,7 @@ impl Queue {
                     ui.key(tab.id, |ui| {
                         let active = index == self.active;
                         let indicators = tab.indicators(playing(tab.id));
-                        let (_, response) = ui
+                        let (title, response) = ui
                             .row()
                             .w(200)
                             .h_fill()
@@ -274,30 +276,36 @@ impl Queue {
                             })
                             .hover(|s| s.bg(theme.surface))
                             .children_with_response(|ui| {
-                                ui.text(&tab.title).w_fill().truncate().text_size(14);
+                                let title = ui
+                                    .text(&tab.title)
+                                    .w_fill()
+                                    .truncate()
+                                    .text_size(14)
+                                    .response();
                                 if !indicators.is_empty() {
                                     ui.text(indicators).text_size(12).text_color(theme.accent);
                                 }
-                                if ui
-                                    .button("关闭标签页")
-                                    .icon(IconName::Close)
-                                    .icon_only()
-                                    .small()
-                                    .ghost()
-                                    .tooltip("关闭标签页")
-                                    .clicked()
+                                if tooltip::small_button(
+                                    ui,
+                                    "关闭标签页",
+                                    IconName::Close,
+                                    |b| b.response(),
+                                )
+                                .hint(ui, "关闭标签页")
+                                .clicked()
                                 {
                                     closed = Some(index);
                                 }
                                 ui.column().w(1).h_fill().bg(theme.border).children(|_| {});
+                                title
                             });
+                        title.hint_for(ui, &response, &tab.title);
                         if active && self.revealed_tab != Some(tab.id) {
                             ui.scroll_into_view(&response);
                             self.revealed_tab = Some(tab.id);
                         }
                         if response.hovered() {
                             ui.set_cursor(CursorIcon::Pointer);
-                            ui.tooltip(&response, &tab.title);
                         }
                         if response.middle_clicked() {
                             closed = Some(index);
@@ -473,11 +481,23 @@ impl Queue {
         Some((&mut tab.info, &tab.playlist))
     }
 
+    pub(crate) fn navigating(&self, panel: Panel) -> bool {
+        self.tabs.get(self.active).is_some_and(|tab| match panel {
+            Panel::Details => tab.info.active(),
+            Panel::Playlist => tab.nav.active,
+            _ => false,
+        })
+    }
+
     pub(crate) fn playlist_ui(&mut self, ui: &mut Ui<'_>, interactive: bool) -> Option<Action> {
         let tab = self.tabs.get_mut(self.active)?;
         let nav = &mut tab.nav;
         let playlist = &mut tab.playlist;
         let mut reveal = nav.sync(playlist.visible.len(), playlist.playing());
+        if interactive && nav.active && crate::back::page(ui) {
+            nav.active = false;
+            ui.request_repaint();
+        }
         if interactive
             && let Some(key) = ['i', 'j', 'k', 'h', 'l']
                 .into_iter()
@@ -962,7 +982,7 @@ fn row(
         row = row.bg(theme.background.mix(theme.accent, 0.12));
     }
     if selected {
-        row = row.border(2, theme.accent);
+        row = row.border(SIDEBAR_FOCUS_WIDTH, theme.accent);
     }
     row.children(|ui| {
         let mut toggle = false;
@@ -977,15 +997,11 @@ fn row(
                     } else {
                         ("折叠分支", IconName::ChevronDown)
                     };
-                    toggle = ui
-                        .button(label)
-                        .icon(icon)
-                        .icon_only()
-                        .small()
-                        .ghost()
-                        .disabled(!playing && !branch.removable)
-                        .tooltip(label)
-                        .clicked();
+                    toggle = tooltip::small_button(ui, label, icon, |b| {
+                        b.disabled(!playing && !branch.removable).response()
+                    })
+                    .hint(ui, label)
+                    .clicked();
                 }
             });
         let (_, response) = ui
@@ -1003,17 +1019,13 @@ fn row(
             });
         if response.hovered() {
             ui.set_cursor(CursorIcon::Pointer);
-            ui.tooltip(&response, title);
+            response.hint(ui, title);
         }
-        if ui
-            .button("移除分支")
-            .icon(IconName::Close)
-            .icon_only()
-            .small()
-            .ghost()
-            .disabled(!branch.removable)
-            .tooltip("从播放列表移除此分支  Delete")
-            .clicked()
+        if tooltip::small_button(ui, "移除分支", IconName::Close, |b| {
+            b.disabled(!branch.removable).response()
+        })
+        .hint(ui, "从播放列表移除此分支  Delete")
+        .clicked()
         {
             Some(Command::Remove)
         } else if toggle {

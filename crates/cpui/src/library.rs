@@ -1,6 +1,6 @@
 use std::{collections::HashSet, sync::Arc};
 
-use cpui::{CursorIcon, Key, Shortcut, Ui};
+use cpui::{CursorIcon, Shortcut, Ui};
 use rigili_bilibili::api::space::SpaceVideoOrder;
 use rigili_bilibili::{ApiError, Client, CollectionArchives, FavFolder, Nav, SpaceCollections};
 
@@ -10,6 +10,7 @@ use crate::{
     feed::{Feed, Folder},
     navigation::{self, inset},
     space::{self, Profile, Tab},
+    tooltip::Hint,
     watch_later::{Button as LaterButton, WatchLater},
 };
 
@@ -19,6 +20,7 @@ pub(crate) struct View<'a> {
     pub(crate) total: Option<u64>,
     pub(crate) keyword: &'a str,
     pub(crate) interactive: bool,
+    pub(crate) scroll: &'a mut space::ProfileScroll,
 }
 
 #[derive(Default)]
@@ -27,6 +29,7 @@ pub(crate) struct Library {
 
     account: Option<u64>,
     profile: Profile,
+    pub(crate) toolbar_back: bool,
     order: SpaceVideoOrder,
     browser: Option<Browser>,
     folders: Folders,
@@ -55,6 +58,15 @@ impl Library {
     }
 
     pub(crate) fn back(&mut self) -> bool {
+        if std::mem::take(&mut self.profile.confirming) {
+            return true;
+        }
+        if self.folders.editor.is_some() {
+            if self.folders.saving.is_none() {
+                self.folders = Folders::default();
+            }
+            return true;
+        }
         let Some(browser) = &mut self.browser else {
             return false;
         };
@@ -145,7 +157,7 @@ impl Library {
         let key = ("library", std::mem::discriminant(feed), scope, account);
         ui.key(key, |ui| match feed {
             Feed::Folders => ui.with_theme(ui.theme().compact(), |ui| {
-                self.folders.ui(ui, client, account, view.interactive)
+                self.folders.ui(ui, client, account)
             }),
             Feed::Folder(..) => {
                 ui.with_theme(ui.theme().compact(), |ui| (false, toolbar(ui, feed)))
@@ -188,11 +200,11 @@ impl Library {
             total,
             keyword,
             interactive,
+            scroll,
         } = view;
-        let allow_escape = interactive && !self.profile.confirming;
         let (width, height) = ui.window_size();
         let pad = inset(width);
-        let short = height < 620.;
+        let (top, gap) = if height < 620. { (8., 8.) } else { (pad, 16.) };
         let tab = if self.browser.is_some() {
             Tab::Collections
         } else if matches!(feed, Feed::Dynamics(_)) {
@@ -200,15 +212,17 @@ impl Library {
         } else {
             Tab::Videos
         };
+        let (scroll, detail) = match &mut self.browser {
+            Some(browser) => match &mut browser.detail {
+                Some((_, _, detail)) => (&mut detail.profile, true),
+                None => (&mut browser.directory.profile, false),
+            },
+            None => (scroll, false),
+        };
         let mut next = None;
-        let mut action = ui
-            .column()
-            .w_fill()
-            .px(pad)
-            .pt(if short { 8. } else { pad })
-            .gap(if short { 8 } else { 16 })
-            .children(|ui| {
-                let action = self.profile.ui(
+        let mut action = ui.column().w_fill().px(pad).gap(gap).children(|ui| {
+            let action = scroll.header(ui, interactive, top, gap, |ui| {
+                self.profile.ui(
                     ui,
                     client,
                     covers,
@@ -216,22 +230,24 @@ impl Library {
                         mid,
                         account: self.account,
                         viewer,
-                        interactive,
+                        toolbar_back: self.toolbar_back,
                     },
-                );
-                if !self
-                    .browser
-                    .as_ref()
-                    .is_some_and(|browser| browser.detail.is_some())
-                {
-                    next = tab.ui(ui);
-                }
-                if tab == Tab::Videos {
-                    action.or(space::order(ui, feed, total))
-                } else {
-                    action
-                }
+                )
             });
+            let toolbar_back = scroll.toolbar_back(top);
+            if self.toolbar_back != toolbar_back {
+                self.toolbar_back = toolbar_back;
+                ui.request_repaint();
+            }
+            if !detail {
+                next = tab.ui(ui);
+            }
+            if tab == Tab::Videos {
+                action.or(space::order(ui, feed, total))
+            } else {
+                action
+            }
+        });
         if let Some(tab) = next
             && interactive
         {
@@ -263,12 +279,6 @@ impl Library {
         let result = browser.ui(ui, client, mid, Some((covers, later)), interactive);
         if matches!(result, Some(Action::Open(Target::Space(_)))) {
             self.browser = None;
-        } else if allow_escape
-            && ui.input().preedit.is_empty()
-            && ui.shortcut_pressed(Shortcut::new(Key::Escape))
-        {
-            self.leave_collection();
-            ui.request_repaint();
         }
         (true, action.or(result))
     }
@@ -306,7 +316,8 @@ fn toolbar(ui: &mut Ui<'_>, feed: &Feed) -> Option<Action> {
                 let back = ui
                     .button("← 返回")
                     .ghost()
-                    .tooltip("返回上一页  B")
+                    .response()
+                    .hint(ui, "返回上一页  B")
                     .clicked()
                     .then_some(Action::Back);
                 ui.text(title).w_fill().truncate();
@@ -615,19 +626,16 @@ impl Browser {
                 .items_center()
                 .gap(12)
                 .children(|ui| {
-                    let back = ui
-                        .button("返回合集列表")
-                        .icon(cpui::IconName::ChevronLeft)
-                        .icon_only()
-                        .tooltip("返回合集列表")
-                        .ghost()
-                        .clicked();
-                    ui.text(title)
-                        .w_fill()
-                        .text_size(18)
-                        .font_semibold()
-                        .truncate()
-                        .tooltip(title);
+                    let back =
+                        crate::tooltip::icon(ui, "返回合集列表", cpui::IconName::ChevronLeft);
+                    let (_, heading) = ui.column().w_fill().min_w(0).children_with_response(|ui| {
+                        ui.text(title)
+                            .w_fill()
+                            .text_size(18)
+                            .font_semibold()
+                            .truncate();
+                    });
+                    heading.hint(ui, title);
                     let kind = match kind {
                         Collection::Season(_) => "合集",
                         Collection::Series(_) => "系列",
@@ -636,7 +644,7 @@ impl Browser {
                         ui.text(format_args!("{kind} · {} 个视频", listing.total))
                             .muted();
                     }
-                    back
+                    back.clicked()
                 });
             if back {
                 self.detail = None;
@@ -700,6 +708,8 @@ enum Intent {
 
 #[derive(Default)]
 struct Listing {
+    profile: space::ProfileScroll,
+    on_profile: bool,
     items: Vec<Item>,
     seen: HashSet<ItemId>,
     visible: Vec<usize>,
@@ -755,6 +765,8 @@ impl Listing {
         self.seasons = 0;
         self.selected = None;
         self.top = (0, 0.0);
+        self.on_profile = true;
+        self.profile = space::ProfileScroll::default();
         self.reset_scroll = true;
         self.index_new(0);
     }
@@ -810,16 +822,16 @@ impl Listing {
             len: self.visible.len(),
         };
         let count = rows.count();
-        let list = ui
-            .list(count + usize::from(!self.done || count == 0))
-            .estimated_row_height(height)
-            .fill()
-            .row_key(|row| {
+        let list = self.profile.list(
+            ui,
+            count + usize::from(!self.done || count == 0),
+            height,
+            |row| {
                 self.visible
                     .get(rows.range(row).start)
                     .map(|&i| &self.items[i].id)
-            })
-            .show(|ui, row| {
+            },
+            |ui, row| {
                 load |= row + 1 >= count && self.error.is_none() && self.query.is_empty();
                 if row == count {
                     ui.row().w_fill().h(80).center().gap(8).children(|ui| {
@@ -879,7 +891,7 @@ impl Listing {
                                 });
                                 if response.hovered() {
                                     ui.set_cursor(CursorIcon::Pointer);
-                                    ui.tooltip(&response, &item.title);
+                                    response.hint(ui, &item.title);
                                 }
                                 if response.clicked() {
                                     choice = Some((index, Intent::Open));
@@ -888,7 +900,7 @@ impl Listing {
                                 }
                                 if let ItemId::Video(bvid) = &item.id
                                     && let Some(intent) =
-                                        ui.context_menu(&response).children(|ui| {
+                                        crate::back::context_menu(ui, &response, |ui| {
                                             video_menu(
                                                 ui,
                                                 later
@@ -903,18 +915,29 @@ impl Listing {
                             }
                         });
                 });
-            });
-        if self.page == 0
+            },
+        );
+        if !interactive
+            || self.page == 0
             || self.reset_scroll
             || self.columns != columns
             || ui.scroll_metrics(&list).is_none()
         {
-            ui.set_top_row(&list, rows.row(self.top.0), self.top.1);
+            if self.columns == 0 {
+                self.on_profile = true;
+            }
+            let row = if self.on_profile {
+                0
+            } else {
+                rows.row(self.top.0) + 1
+            };
+            ui.set_top_row(&list, row, self.top.1);
             self.columns = columns;
             self.reset_scroll = false;
         } else {
             let (row, offset) = ui.top_row(&list);
-            self.top = (rows.range(row.min(count)).start, offset);
+            self.on_profile = row == 0;
+            self.top = (rows.range(row.saturating_sub(1).min(count)).start, offset);
         }
         if load && !self.done && self.loading.is_none() {
             self.error = None;
@@ -977,7 +1000,7 @@ impl Listing {
         }
         if let Some(index) = self.selected {
             let position = self.visible.iter().position(|&i| i == index)?;
-            ui.scroll_to_row(list, rows.row(position));
+            ui.scroll_to_row(list, rows.row(position) + 1);
         }
         ui.request_repaint();
         None
@@ -1021,7 +1044,6 @@ impl Folders {
         ui: &mut Ui<'_>,
         client: &Arc<Client>,
         account: Option<u64>,
-        interactive: bool,
     ) -> (bool, Option<Action>) {
         if let Some(result) = self.saving.as_mut().and_then(Job::poll) {
             self.saving = None;
@@ -1120,10 +1142,7 @@ impl Folders {
                     self.error = None;
                     ui.text("保存中…").muted();
                 } else {
-                    cancel = ui.button("取消").ghost().clicked()
-                        || (interactive
-                            && ui.input().preedit.is_empty()
-                            && ui.take_key(Key::Escape));
+                    cancel = ui.button("取消").ghost().clicked();
                 }
             });
         if cancel {
@@ -1195,18 +1214,16 @@ impl Order {
             .show(|ui, i| {
                 let folder = &self.folders[i];
                 let theme = ui.theme();
-                ui.row()
+                let (title, row) = ui
+                    .row()
                     .fill()
                     .px(pad)
                     .items_center()
                     .gap(8)
                     .hover(|s| s.bg(theme.muted))
-                    .children(|ui| {
+                    .children_with_response(|ui| {
                         ui.text(i + 1).w(36).text_sm().muted();
-                        ui.text(&folder.title)
-                            .w_fill()
-                            .truncate()
-                            .tooltip(&folder.title);
+                        let title = ui.text(&folder.title).w_fill().truncate().response();
                         ui.text(format_args!("{} 个内容", folder.media_count))
                             .text_sm()
                             .muted();
@@ -1229,7 +1246,9 @@ impl Order {
                         {
                             movement = Some((i, i + 1));
                         }
+                        title
                     });
+                title.hint_for(ui, &row, &folder.title);
             });
         if let Some((from, to)) = movement {
             self.folders.swap(from, to);
@@ -1242,6 +1261,7 @@ impl Order {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cpui::Key;
     use rigili_bilibili::{CollectionArchive, SeasonEntry, SeriesEntry};
 
     #[test]
@@ -1299,7 +1319,7 @@ mod tests {
     }
 
     #[test]
-    fn back_exits_selection_then_detail_then_directory_before_history() {
+    fn back_exits_confirmation_then_selection_then_collection_before_history() {
         let mut library = Library::default();
         assert!(!library.back());
         let detail = Listing {
@@ -1310,6 +1330,16 @@ mod tests {
             detail: Some((Collection::Series(7), "系列".into(), detail)),
             ..Default::default()
         });
+        library.profile.confirming = true;
+        assert!(library.back());
+        assert!(!library.profile.confirming);
+        assert_eq!(
+            library
+                .browser
+                .as_ref()
+                .and_then(|b| b.detail.as_ref()?.2.selected),
+            Some(0)
+        );
         assert!(library.in_collections());
         assert!(library.back());
         assert!(library.browser.as_ref().is_some_and(|b| b.detail.is_some()));
@@ -1324,6 +1354,64 @@ mod tests {
         assert!(library.in_collections());
         assert!(library.back());
         assert!(!library.in_collections());
+        assert!(!library.back());
+    }
+
+    #[test]
+    fn escape_leaves_the_folder_name_intact_until_back_closes_the_editor() -> anyhow::Result<()> {
+        struct View(Library, Arc<Client>);
+        impl cpui::App for View {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                crate::back::begin(ui);
+                let back = crate::back::page(ui);
+                self.0.folders.ui(ui, &self.1, Some(1));
+                if back {
+                    self.0.back();
+                }
+            }
+        }
+        let mut view = View(Library::default(), Arc::new(Client::with_data_dir(None)?));
+        view.0.folders.editor = Some(Editor::Create {
+            title: "草稿".into(),
+            private: true,
+        });
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut screen = cpui::Offscreen::new(720., 200., 1.)?;
+        ctx.frame(&mut screen, &mut view);
+        for key in [
+            Shortcut::new('b'),
+            Shortcut::new(Key::Escape),
+            Shortcut::new(Key::Escape),
+        ] {
+            ctx.input.push_shortcut(key);
+            ctx.frame(&mut screen, &mut view);
+            assert!(matches!(
+                &view.0.folders.editor,
+                Some(Editor::Create { title, private: true }) if title == "草稿"
+            ));
+        }
+        ctx.input.push_shortcut(Shortcut::new('b'));
+        ctx.frame(&mut screen, &mut view);
+        assert!(view.0.folders.editor.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn back_does_not_cancel_an_in_flight_folder_save() {
+        let mut library = Library::default();
+        library.folders.editor = Some(Editor::Sort(Load::Idle));
+        library.folders.saving = Some(Job {
+            result: std::sync::mpsc::channel().1,
+            task: tokio::spawn(std::future::pending()),
+        });
+        assert!(library.back());
+        assert!(library.folders.saving.is_some());
+        assert!(library.folders.editor.is_some());
+        library.folders.saving = None;
+        library.folders.error = Some("保存失败");
+        assert!(library.back());
+        assert!(library.folders.editor.is_none());
+        assert!(library.folders.error.is_none());
         assert!(!library.back());
     }
 

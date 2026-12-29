@@ -1,9 +1,9 @@
 use std::time::Instant;
 
 const PLL_DEADBAND: f64 = 0.012;
-const PLL_GAIN: f64 = 3.0;
-const PLL_MIN_RATIO: f64 = 0.65;
-const PLL_MAX_RATIO: f64 = 1.5;
+const PLL_GAIN: f64 = 1.0;
+const PLL_MIN_RATIO: f64 = 0.9;
+const PLL_MAX_RATIO: f64 = 1.1;
 const HARD_RESYNC_SECONDS: f64 = 2.5;
 const DARK_OUTLINE_LUMA_THRESHOLD: f32 = 45.;
 
@@ -28,35 +28,25 @@ pub(super) struct DanmakuClock {
     playing: bool,
 }
 
-impl DanmakuClock {
-    pub(super) fn paused_at(time: f64) -> Self {
+impl Default for DanmakuClock {
+    fn default() -> Self {
         Self {
-            media_time: time,
+            media_time: 0.,
             at: Instant::now(),
             speed: 1.,
             rate: 0.,
             playing: false,
         }
     }
+}
 
+impl DanmakuClock {
     pub(super) fn playing(self) -> bool {
         self.playing
     }
 
     pub(super) fn speed(self) -> f64 {
         self.speed.max(0.01)
-    }
-
-    pub(super) fn set_playing(&mut self, playing: bool) {
-        let now = Instant::now();
-        self.media_time = self.time_at(now);
-        self.at = now;
-        self.playing = playing;
-        self.rate = if playing { self.speed() } else { 0. };
-    }
-
-    pub(super) fn time(self) -> f64 {
-        self.time_at(Instant::now())
     }
 
     pub(super) fn time_at(self, now: Instant) -> f64 {
@@ -76,48 +66,18 @@ impl DanmakuClock {
         self.playing = playing;
     }
 
-    pub(super) fn follow(&mut self, time: f64, speed: f64, playing: bool, at: Instant) -> bool {
-        let base = speed.max(0.01);
+    pub(super) fn follow(&mut self, time: f64, speed: f64, playing: bool, at: Instant) {
         let current = self.time_at(at);
-        if !playing {
-            if self.playing {
-                self.media_time = current;
-                self.at = at;
-                self.speed = base;
-                self.rate = 0.;
-                self.playing = false;
-                return true;
-            }
-            if (time - current).abs() > HARD_RESYNC_SECONDS {
-                self.anchor(time, base, false, at);
-                return true;
-            }
-            self.speed = base;
-            return false;
-        }
-
         let err = time - current;
-        if err.abs() > HARD_RESYNC_SECONDS {
-            self.anchor(time, base, true, at);
-            return true;
+        if err.abs() > HARD_RESYNC_SECONDS && (playing || !self.playing) {
+            self.anchor(time, speed, playing, at);
+            return;
         }
-
-        let next_rate = if err.abs() < PLL_DEADBAND {
-            base
-        } else {
-            (base + err * PLL_GAIN).clamp(base * PLL_MIN_RATIO, base * PLL_MAX_RATIO)
-        };
-        let changed = !self.playing
-            || (base - self.speed).abs() > 1e-3
-            || (next_rate - self.rate).abs() > 0.01;
-        if changed {
-            self.media_time = current;
-            self.at = at;
-            self.speed = base;
-            self.rate = next_rate;
-            self.playing = true;
+        self.anchor(current, speed, playing, at);
+        if playing && err.abs() >= PLL_DEADBAND {
+            self.rate = (self.speed + err * PLL_GAIN)
+                .clamp(self.speed * PLL_MIN_RATIO, self.speed * PLL_MAX_RATIO);
         }
-        changed
     }
 }
 
@@ -132,52 +92,11 @@ pub(super) fn scroll_x(
     width - elapsed / scroll_seconds as f32 * (width + text_width)
 }
 
-pub(super) const MAX_LANES: usize = 32;
-
-#[derive(Default)]
-pub(super) struct Lanes([Option<(f32, f32)>; MAX_LANES]);
-
-impl Lanes {
-    pub(super) fn place(
-        &mut self,
-        lane: usize,
-        width: f32,
-        text_width: f32,
-        x: f32,
-        reverse: bool,
-    ) -> Option<f32> {
-        let x = if reverse { width - x - text_width } else { x };
-        let right = x + text_width;
-        if x > width || right < 0. {
-            return None;
-        }
-        let span = self.0.get_mut(lane)?;
-        *span = Some(match *span {
-            Some((left, end)) if right + 10. <= left || x >= end + 10. => {
-                (left.min(x), end.max(right))
-            }
-            Some(_) => return None,
-            None => (x, right),
-        });
-        Some(x)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{DanmakuClock, Lanes, scroll_x};
-
-    #[test]
-    fn reverse_motion_and_lane_occupancy_use_the_drawn_width() {
-        let mut lanes = Lanes::default();
-        let x = scroll_x(800., 100., 0., 1., 4.);
-        assert_eq!(lanes.place(0, 800., 100., x, true), Some(125.));
-        assert_eq!(lanes.place(0, 800., 100., 200., false), None);
-        assert_eq!(lanes.place(super::MAX_LANES, 800., 100., 200., false), None);
-        assert_eq!(lanes.place(1, 800., 100., 200., false), Some(200.));
-    }
+    use super::{DanmakuClock, scroll_x};
 
     #[test]
     fn scrolling_crosses_the_whole_video() {

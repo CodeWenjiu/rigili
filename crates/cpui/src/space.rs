@@ -1,13 +1,87 @@
 use std::sync::Arc;
 
-use cpui::{Color, Gradient, IconName, Key, Theme, Ui};
+use cpui::{Color, Gradient, IconName, Response, Theme, Ui};
 use rigili_bilibili::{ApiError, Client, Nav, SpaceProfile, api::space::SpaceVideoOrder};
 
 use crate::{
     Action, Job, account::profile_avatar, covers::Covers, feed::Feed, library, mine, navigation,
+    tooltip::Hint,
 };
 
 pub(crate) const SEARCH: &str = "搜索动态、投稿、合集";
+const BACK_INSET: f32 = 12.;
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct ProfileScroll {
+    list: Option<Response>,
+    height: f32,
+    hidden: f32,
+}
+
+impl ProfileScroll {
+    pub(crate) fn height(&self) -> f32 {
+        self.height
+    }
+
+    pub(crate) fn toolbar_back(&self, padding: f32) -> bool {
+        self.hidden > padding + BACK_INSET
+    }
+
+    pub(crate) fn header<R>(
+        &mut self,
+        ui: &mut Ui<'_>,
+        interactive: bool,
+        padding: f32,
+        gap: f32,
+        render: impl FnOnce(&mut Ui<'_>) -> R,
+    ) -> R {
+        if interactive
+            && let Some(list) = self.list
+            && let Some(metrics) = ui.scroll_metrics(&list)
+        {
+            self.hidden = metrics.offset.min(self.height);
+        }
+        let (result, profile) = ui
+            .column()
+            .w_fill()
+            .mt(-self.hidden)
+            .pt(padding)
+            .gap(gap)
+            .children_with_response(render);
+        let height = profile.rect().h;
+        if height != self.height || height == 0. {
+            if height > 0. {
+                self.height = height;
+                self.hidden = self.hidden.min(height);
+            }
+            ui.request_repaint();
+        }
+        result
+    }
+
+    pub(crate) fn list<K: std::hash::Hash>(
+        &mut self,
+        ui: &mut Ui<'_>,
+        count: usize,
+        estimate: f32,
+        key: impl Fn(usize) -> K,
+        mut render: impl FnMut(&mut Ui<'_>, usize),
+    ) -> Response {
+        // The spacer scrolls inside a constant viewport, so the header and cards move only once.
+        let height = self.height.max(1.);
+        let list = ui
+            .list(count + 1)
+            .style(cpui::Style::column().fill().pt(self.hidden - height))
+            .estimated_row_height(estimate)
+            .row_key(|row| row.checked_sub(1).map(&key))
+            .show(|ui, row| match row.checked_sub(1) {
+                Some(index) => render(ui, index),
+                None => ui.column().w_fill().h(height).children(|_| {}),
+            });
+        self.list = Some(list);
+        list
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Tab {
@@ -50,7 +124,7 @@ pub(crate) struct Header<'a> {
     pub(crate) mid: u64,
     pub(crate) account: Option<u64>,
     pub(crate) viewer: Option<&'a Nav>,
-    pub(crate) interactive: bool,
+    pub(crate) toolbar_back: bool,
 }
 
 #[derive(Default)]
@@ -137,7 +211,7 @@ impl Profile {
             mid,
             account,
             viewer,
-            interactive,
+            toolbar_back,
         } = header;
         self.poll(ui, client, mid);
         let seed = viewer.filter(|user| account == Some(mid) && user.mid == mid);
@@ -170,13 +244,13 @@ impl Profile {
                 .children(|ui| {
                     stats(ui, info, compact);
                     if visitor {
-                        intent = self.actions(ui, account.is_some(), interactive);
+                        intent = self.actions(ui, account.is_some());
                     }
                 });
         };
         ui.stack().w_fill().children(|ui| {
             ui.column().w_fill().gap(8).children(|ui| {
-                if banner(ui, covers, photo, banner_height) {
+                if banner(ui, covers, photo, banner_height, toolbar_back) {
                     action = Some(Action::CloseSpace);
                 }
                 ui.row()
@@ -240,7 +314,7 @@ impl Profile {
         action
     }
 
-    fn actions(&self, ui: &mut Ui<'_>, signed_in: bool, interactive: bool) -> Option<Intent> {
+    fn actions(&self, ui: &mut Ui<'_>, signed_in: bool) -> Option<Intent> {
         let info = self.info.as_ref();
         let followed = self
             .followed
@@ -264,9 +338,7 @@ impl Profile {
                     if ui.key("confirm-follow", |ui| ui.button(label).primary().clicked()) {
                         return Some(Intent::Follow(!followed));
                     }
-                    if ui.button("取消").ghost().clicked()
-                        || (interactive && ui.take_key(Key::Escape))
-                    {
+                    if ui.button("取消").ghost().clicked() {
                         return Some(Intent::Confirm(false));
                     }
                     return None;
@@ -275,22 +347,18 @@ impl Profile {
                 let button = if unknown {
                     ui.button("重试关注状态").ghost()
                 } else if followed {
-                    ui.button("已关注")
-                        .icon(IconName::Check)
-                        .w(84)
-                        .tooltip("取消关注")
+                    ui.button("已关注").icon(IconName::Check).w(84)
                 } else {
-                    ui.button("关注")
-                        .icon(IconName::Plus)
-                        .w(84)
-                        .primary()
-                        .tooltip("关注 UP 主")
+                    ui.button("关注").icon(IconName::Plus).w(84).primary()
                 };
-                if button
+                let button = button
                     .loading(busy)
                     .disabled(busy || (signed_in && info.is_none()))
-                    .clicked()
-                {
+                    .response();
+                if followed && !unknown {
+                    button.hint(ui, "取消关注");
+                }
+                if button.clicked() {
                     if !signed_in {
                         return Some(Intent::Login);
                     }
@@ -305,7 +373,7 @@ impl Profile {
                         border_strong: t.accent,
                         ..theme
                     },
-                    |ui| ui.button("发消息").outline().tooltip("发送私信").clicked(),
+                    |ui| ui.button("发消息").outline().clicked(),
                 )
                 .then_some(if signed_in {
                     Intent::Message
@@ -325,7 +393,13 @@ enum Intent {
     Retry,
 }
 
-fn banner(ui: &mut Ui<'_>, covers: &mut Covers, url: &str, height: f32) -> bool {
+fn banner(
+    ui: &mut Ui<'_>,
+    covers: &mut Covers,
+    url: &str,
+    height: f32,
+    toolbar_back: bool,
+) -> bool {
     let t = ui.theme();
     let width = ui.window_size().0;
     let width = width - navigation::rail_width(width) - 2. * navigation::inset(width);
@@ -350,10 +424,13 @@ fn banner(ui: &mut Ui<'_>, covers: &mut Covers, url: &str, height: f32) -> bool 
                         ui.image(&photo).size(w, h);
                     });
             }
+            if toolbar_back {
+                return false;
+            }
             ui.column()
                 .self_start()
                 .justify_self_start()
-                .p(12)
+                .p(BACK_INSET)
                 .children(|ui| {
                     ui.column()
                         .size(32, 32)
@@ -361,12 +438,7 @@ fn banner(ui: &mut Ui<'_>, covers: &mut Covers, url: &str, height: f32) -> bool 
                         .bg_surface()
                         .center()
                         .children(|ui| {
-                            ui.button("返回")
-                                .icon(IconName::ChevronLeft)
-                                .icon_only()
-                                .ghost()
-                                .tooltip("返回")
-                                .clicked()
+                            crate::tooltip::icon(ui, "返回", IconName::ChevronLeft).clicked()
                         })
                 })
         })
@@ -416,19 +488,21 @@ impl<'a> Identity<'a> {
 
     fn ui(&self, ui: &mut Ui<'_>, compact: bool) {
         let t = ui.theme();
-        ui.column()
+        let ((name, sign), profile) = ui
+            .column()
             .w_fill()
             .min_w(0)
             .pt(if compact { 0 } else { 8 })
             .gap(4)
-            .children(|ui| {
-                ui.row().w_fill().items_center().gap(8).children(|ui| {
-                    ui.text(self.name)
+            .children_with_response(|ui| {
+                let name = ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    let name = ui
+                        .text(self.name)
                         .text_size(if compact { 16 } else { 18 })
                         .line_height(26)
                         .font_medium()
                         .truncate()
-                        .tooltip(self.name);
+                        .response();
                     if let Some(level) = self.level {
                         mine::badge(ui, &format!("LV{level}"), t.accent.alpha(0.15), t.accent);
                     }
@@ -436,29 +510,35 @@ impl<'a> Identity<'a> {
                         mine::badge(ui, vip, t.accent, Color::hex(0xffffff));
                     }
                     if !compact && let Some(title) = self.official {
-                        ui.column()
+                        let (_, badge) = ui
+                            .column()
                             .max_w(220)
                             .bg(t.muted)
                             .rounded(4)
                             .px(8)
                             .py(4)
-                            .children(|ui| {
+                            .children_with_response(|ui| {
                                 ui.text(title)
                                     .text_size(12)
                                     .line_height(20)
                                     .muted()
-                                    .truncate()
-                                    .tooltip(title);
+                                    .truncate();
                             });
+                        badge.hint(ui, title);
                     }
+                    name
                 });
-                ui.text(self.sign)
+                let sign = ui
+                    .text(self.sign)
                     .w_fill()
                     .line_height(18)
                     .muted()
                     .truncate()
-                    .tooltip(self.sign);
+                    .response();
+                (name, sign)
             });
+        name.hint_for(ui, &profile, self.name);
+        sign.hint_for(ui, &profile, self.sign);
     }
 }
 

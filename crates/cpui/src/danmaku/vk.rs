@@ -19,8 +19,6 @@ const ATLAS_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 const WGSL_SRC: &str = r#"
 struct Params {
     viewport: vec2<f32>,
-    opacity: f32,
-    _pad: f32,
 };
 
 @group(0) @binding(0) var atlas_sampler: sampler;
@@ -31,11 +29,13 @@ struct VsIn {
     @builtin(vertex_index) vertex_index: u32,
     @location(0) rect: vec4<f32>,
     @location(1) uv: vec4<f32>,
+    @location(2) opacity: f32,
 };
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) opacity: f32,
 };
 
 @vertex
@@ -52,12 +52,13 @@ fn vs_main(input: VsIn) -> VsOut {
     var out: VsOut;
     out.pos = vec4<f32>(ndc, 0.0, 1.0);
     out.uv = input.uv.xy + corner * input.uv.zw;
+    out.opacity = input.opacity;
     return out;
 }
 
 @fragment
 fn fs_main(input: VsOut) -> @location(0) vec4<f32> {
-    return textureSample(atlas_tex, atlas_sampler, input.uv) * params.opacity;
+    return textureSample(atlas_tex, atlas_sampler, input.uv) * input.opacity;
 }
 "#;
 
@@ -66,14 +67,13 @@ fn fs_main(input: VsOut) -> @location(0) vec4<f32> {
 pub(super) struct QuadInstance {
     pub(super) rect: [f32; 4],
     pub(super) uv: [f32; 4],
+    pub(super) opacity: f32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct DrawParams {
     viewport: [f32; 2],
-    opacity: f32,
-    _pad: f32,
 }
 
 struct VkBufferAlloc {
@@ -447,7 +447,6 @@ impl DanmakuVk {
         &mut self,
         slot_index: usize,
         instances: &[QuadInstance],
-        opacity: f32,
     ) -> (i32, i32) {
         let (width, height) = self.surface_size;
         if width == 0 || height == 0 {
@@ -500,8 +499,6 @@ impl DanmakuVk {
             }
             let params = DrawParams {
                 viewport: [width as f32, height as f32],
-                opacity,
-                _pad: 0.0,
             };
             // SAFETY: params_buf.mapped has size >= size_of::<DrawParams>().
             unsafe {
@@ -979,7 +976,7 @@ fn create_descriptor_set_layout(device: &ash::Device) -> Result<vk::DescriptorSe
             .binding(2)
             .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
             .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+            .stage_flags(vk::ShaderStageFlags::VERTEX),
     ];
     let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
     // SAFETY: valid device and binding info.
@@ -1113,7 +1110,13 @@ fn create_pipeline(
             location: 1,
             binding: 0,
             format: vk::Format::R32G32B32A32_SFLOAT,
-            offset: 16,
+            offset: std::mem::offset_of!(QuadInstance, uv) as u32,
+        },
+        vk::VertexInputAttributeDescription {
+            location: 2,
+            binding: 0,
+            format: vk::Format::R32_SFLOAT,
+            offset: std::mem::offset_of!(QuadInstance, opacity) as u32,
         },
     ];
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
@@ -1602,6 +1605,7 @@ mod tests {
         let quad = QuadInstance {
             rect: [10.0, 20.0, 16.0, 8.0],
             uv: [0.0, 0.0, 16.0 / 256.0, 8.0 / 128.0],
+            opacity: 0.9,
         };
         for ix in 0..SLOTS {
             let slot = vk
@@ -1613,7 +1617,12 @@ mod tests {
             assert_eq!(slot.generation, vk.surface_generation);
             assert_eq!(slot.planes.len(), 1);
             assert!(slot.planes[0].stride >= 320 * 4);
-            let damage = vk.draw_slot(ix, std::slice::from_ref(&quad), 0.9);
+            let focused = QuadInstance {
+                rect: [40., 20., 16., 8.],
+                opacity: 1.,
+                ..quad
+            };
+            let damage = vk.draw_slot(ix, &[quad, focused]);
             assert_eq!(damage, (20, 8));
             assert!(vk.ensure_slot(ix).expect("reuse slot").is_none());
         }

@@ -7,7 +7,8 @@ use crate::{
     Action, Covers, Job, Library, Target,
     account::balance,
     feed::{Feed, Folder, format_count},
-    navigation::{direction, inset, step},
+    navigation::{choice_menu, direction, inset, step},
+    tooltip::Hint,
 };
 
 const TABS: &[(Feed, &str)] = &[
@@ -314,20 +315,21 @@ pub(crate) fn badge(ui: &mut Ui<'_>, label: &str, bg: Color, fg: Color) {
         } else {
             12. * label.chars().count().min(8) as f32
         } * ui.theme().text_scale;
-    ui.row()
+    let (_, badge) = ui
+        .row()
         .min_w(minimum)
         .bg(bg)
         .rounded(4)
         .px(8)
         .py(4)
-        .children(|ui| {
+        .children_with_response(|ui| {
             ui.text(label)
                 .text_size(12)
                 .line_height(20)
                 .text_color(fg)
-                .truncate()
-                .tooltip(label);
+                .truncate();
         });
+    badge.hint(ui, label);
 }
 
 pub(crate) fn stat(ui: &mut Ui<'_>, label: &str, value: Option<u64>, link: Option<bool>) -> bool {
@@ -367,7 +369,6 @@ pub(crate) fn stat(ui: &mut Ui<'_>, label: &str, value: Option<u64>, link: Optio
     if response.hovered() {
         ui.set_cursor(CursorIcon::Pointer);
     }
-    ui.tooltip(&response, "我的关注");
     clicked || response.clicked()
 }
 
@@ -381,14 +382,7 @@ fn favorite_tabs(
     let threshold = if manage { 840. } else { 640. };
     ui.row().w_fill().items_center().gap(8).children(|ui| {
         let next = if ui.window_size().0 < threshold * ui.theme().text_scale {
-            let mut selected = current.clone();
-            let changed = ui
-                .select(&mut selected, FAVORITES)
-                .small()
-                .aria_label("收藏分类")
-                .changed();
-            changed
-                .then_some(selected)
+            choice_menu(ui, "收藏分类", FAVORITES, current)
                 .or_else(|| step(FAVORITES, current, direction(ui, true)))
         } else {
             tabs(ui, FAVORITES, current, false)

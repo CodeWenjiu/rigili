@@ -5,12 +5,14 @@ use cosmic_text::{
 
 use super::{atlas::ATLAS_WIDTH, common::outline_color_rgb};
 
-const LINE_HEIGHT: f32 = 1.2;
+pub(super) const LINE_HEIGHT: f32 = 1.2;
 const PAD_X: u32 = 2;
 const PAD_Y: u32 = 4;
-const STROKE_LOGICAL_RADIUS: f32 = 1.25;
-const STROKE_ALPHA: u32 = 225;
 const SWASH_RESET_THRESHOLD: usize = 2048;
+
+pub(super) fn stroke_radius(font_size: f32) -> f32 {
+    (font_size * 0.1).clamp(1., 1.8)
+}
 
 pub(super) struct RasterizedStrip<'a> {
     pub(super) pixels: &'a [u8],
@@ -175,7 +177,7 @@ impl StripRasterizer {
             self.shape_and_layout(line_text, &attrs_list, physical_font_size);
         }
 
-        let stroke_radius = (STROKE_LOGICAL_RADIUS * scale).clamp(1.0, 4.0);
+        let stroke_radius = (stroke_radius(font_size) * scale).clamp(1.0, 4.0);
         let stroke_r = (stroke_radius + 0.5).floor() as i32;
         let pad_x = (stroke_r as u32 + 2).max(PAD_X);
         let pad_y = (stroke_r as u32 + 2).max(PAD_Y);
@@ -481,10 +483,7 @@ fn paint_outline(mask: &[u8], pixels: &mut [u8], outline_rgb: u32) {
         if cov == 0 {
             continue;
         }
-        let sa = (cov as u32 * STROKE_ALPHA + 127) / 255;
-        if sa == 0 {
-            continue;
-        }
+        let sa = u32::from(cov);
         let dst = index * 4;
         pixels[dst] = ((r * sa + 127) / 255) as u8;
         pixels[dst + 1] = ((g * sa + 127) / 255) as u8;
@@ -535,6 +534,28 @@ fn blend_premultiplied_over(dst: &mut [u8], sr: u32, sg: u32, sb: u32, sa: u32) 
 #[cfg(test)]
 mod tests {
     use super::StripRasterizer;
+
+    #[test]
+    fn default_outline_has_a_solid_core_and_a_soft_outer_edge() {
+        let mut mask = [0; 49];
+        mask[24] = 255;
+        let mut outline = [0; 49];
+        let radius = super::stroke_radius(18.);
+        super::dilate_circular(
+            &mask,
+            &mut outline,
+            7,
+            7,
+            radius,
+            (radius + 0.5).floor() as i32,
+        );
+        for step in [1, 7] {
+            assert_eq!(outline[24 + step], 255);
+            assert!((1..255).contains(&outline[24 + 2 * step]));
+            assert_eq!(outline[24 + 3 * step], 0);
+        }
+        assert!(super::stroke_radius(9.) < radius);
+    }
 
     #[test]
     fn rasterizes_cjk_danmaku_with_system_fonts() {

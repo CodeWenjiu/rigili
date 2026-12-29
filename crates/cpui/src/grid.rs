@@ -5,15 +5,17 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
-use cpui::{Bitmap, Color, CursorIcon, Gradient, IconName, Response, Shortcut, Ui};
+use cpui::{Bitmap, Color, CursorIcon, IconName, Rect, Response, Shortcut, Ui};
 use rigili_bilibili::Client;
 
 use crate::covers::Covers;
 use crate::feed::{self, Card, CardOverlay, CardRow, Cursor, Feed, Page, SearchTab};
 use crate::preview::{Preview, Slot};
 use crate::search::{self, Feature};
+use crate::tooltip::Hint;
 use crate::watch_later::{Button as LaterButton, WatchLater};
 use crate::{Action, Job, Target};
 
@@ -27,6 +29,7 @@ const META_LINE: f32 = 16.0;
 const COVER_RADIUS: f32 = 6.0;
 const PINK: Color = Color::hex(0xfb7299);
 const MAX_EMPTY_PAGES: u8 = 2;
+const SCROLL_SETTLE: Duration = Duration::from_millis(120);
 static NEXT_GRID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct Grid {
@@ -129,8 +132,25 @@ impl Grid {
         }
     }
 
-    pub(crate) fn space_total(&self) -> Option<u64> {
-        self.space_total
+    pub(crate) fn library_view<'a>(
+        &'a mut self,
+        viewer: Option<&'a rigili_bilibili::Nav>,
+        interactive: bool,
+    ) -> crate::library::View<'a> {
+        crate::library::View {
+            feed: &self.feed,
+            viewer,
+            total: self.space_total,
+            keyword: if matches!(self.feed, Feed::Dynamics(_)) {
+                self.filter
+                    .as_ref()
+                    .map_or("", |filter| filter.text.as_str())
+            } else {
+                self.feed.keyword()
+            },
+            interactive,
+            scroll: &mut self.position.profile,
+        }
     }
 
     pub(crate) fn reload(&mut self) {
@@ -236,6 +256,10 @@ impl Grid {
 
     pub(crate) fn stop_preview(&mut self) {
         self.preview.stop();
+    }
+
+    pub(crate) fn scrolling(&self, ui: &Ui<'_>) -> bool {
+        ui.elapsed() < self.position.scrolling_until
     }
 
     fn finish(&mut self, result: Result<Page, String>) {
@@ -375,21 +399,26 @@ impl Grid {
                 return interaction;
             }
 
+            let recommendations = matches!(self.feed, Feed::Recommend);
             let hovered = ui.local("hovered-card", || None::<(Slot, Hit)>);
             let mut frame = CardFrame {
                 covers,
                 later,
                 interactive,
+                scrolling: self.scrolling(ui),
+                cached_overscan: recommendations,
                 hovered,
                 next_hover: None,
                 interaction,
             };
             let rows = len.div_ceil(layout.columns);
-            let header = usize::from(feature.is_some());
-            let count = header + rows + usize::from(self.next.is_some());
+            let space = self.feed.space_mid().is_some();
+            let header = usize::from(feature.is_some() || space);
+            let count = usize::from(feature.is_some()) + rows + usize::from(self.next.is_some());
             let uploads = Layout::uploads(ui.available_width(), ui.theme().text_scale);
             let previews = feature.map(|f| f.uploads.len().min(uploads.columns));
-            let header_height = previews.map_or(0., |n| {
+            let mut profile = self.position.profile;
+            let header_height = previews.map_or(profile.height(), |n| {
                 uploads.feature_height(n == 0) + layout.style.row_gap
             });
             let visible = self.position.visible(layout, header_height);
@@ -403,7 +432,7 @@ impl Grid {
                     frame.feature(ui, &mut self.preview, feature, uploads, &self.selection);
                     return;
                 }
-                let row = row - header;
+                let row = row - usize::from(feature.is_some());
                 if row == rows {
                     frame.interaction.near_end = dynamics && self.filter.is_none();
                     frame.interaction.retry = ui
@@ -457,39 +486,57 @@ impl Grid {
                         }
                     });
             };
-            let list = ui.list(count).fill();
-            let list = if combined || dynamics {
-                list.estimated_row_height(layout.height)
+            let list = if space {
+                let list = profile.list(ui, count, layout.height, |row| row, render);
+                self.position.profile = profile;
+                list
+            } else if combined {
+                ui.list(count)
+                    .fill()
+                    .estimated_row_height(layout.height)
                     .row_key(|row| row.checked_sub(header))
                     .show(render)
             } else {
-                list.row_height(layout.height).show(render)
+                ui.list(count).fill().row_height(layout.height).show(render)
             };
             let CardFrame {
                 mut interaction,
                 mut next_hover,
                 ..
             } = frame;
-            if interaction.menu_open || !ui.window_focused() {
+            if self.position.columns != layout.columns
+                && let Some(index) = self.selection.index
+            {
+                self.selection.column = index % layout.columns;
+            }
+            let previous = (self.position.first, self.position.within);
+            self.position.update(ui, &list, layout, interactive, header);
+            if recommendations && previous != (self.position.first, self.position.within) {
+                self.position.scrolling_until = ui.elapsed() + SCROLL_SETTLE;
+            }
+            let scrolling = self.scrolling(ui);
+            if scrolling {
+                ui.request_repaint_after(self.position.scrolling_until - ui.elapsed());
+                interaction.hovered = None;
+            }
+            if scrolling || interaction.menu_open || !ui.window_focused() {
                 next_hover = None;
             }
             if hovered != next_hover {
                 ui.local_mut("hovered-card", || None, |hover| *hover = next_hover);
                 ui.request_repaint();
             }
-            if self.position.columns != layout.columns
-                && let Some(index) = self.selection.index
-            {
-                self.selection.column = index % layout.columns;
-            }
-            self.position.update(ui, &list, layout, interactive, header);
             let current = self.position.visible(layout, header_height);
             if current != visible {
                 ui.request_repaint();
             }
+            let scrolled = self.position.first > 0 || self.position.within > 0.;
+            let ahead = if recommendations && scrolled { 2 } else { 0 };
             interaction.near_end |= interaction.retry
                 || len == 0
-                || (self.filter.is_none() && self.position.viewport > 0.0 && current.end >= rows);
+                || (self.filter.is_none()
+                    && self.position.viewport > 0.0
+                    && current.end >= rows.saturating_sub(ahead));
             if interactive && !interaction.menu_open && interaction.action.is_none() {
                 interaction.action = self.keyboard(ui, &list, layout.columns, feature, previews);
             }
@@ -502,9 +549,11 @@ impl Grid {
 
     fn status(&self, ui: &mut Ui<'_>, interactive: bool) -> bool {
         let label = if let Some(error) = &self.error {
-            let message = ui.text(error).muted().truncate();
+            let (_, message) = ui.column().min_w(0).children_with_response(|ui| {
+                ui.text(error).muted().truncate();
+            });
             if interactive {
-                message.tooltip(error);
+                message.hint(ui, error);
             }
             "重试"
         } else if self.filter.is_some() && self.job.is_none() {
@@ -551,7 +600,8 @@ impl Grid {
                     if self.selection.header.is_some() {
                         ui.scroll_to_row(list, 0);
                     } else if let Some(index) = self.selection.index {
-                        ui.scroll_to_row(list, index / columns + usize::from(feature.is_some()));
+                        let header = feature.is_some() || self.feed.space_mid().is_some();
+                        ui.scroll_to_row(list, index / columns + usize::from(header));
                     }
                 }
                 ui.request_repaint();
@@ -617,10 +667,7 @@ impl Interaction {
                 Some(Action::Open(target))
             };
         }
-        if let Some(choice) = ui
-            .context_menu(&response)
-            .children(|ui| menu(ui, card, later))
-        {
+        if let Some(choice) = crate::back::context_menu(ui, &response, |ui| menu(ui, card, later)) {
             self.menu_open = true;
             self.action = choice;
         }
@@ -682,6 +729,8 @@ struct CardFrame<'a> {
     covers: &'a mut Covers,
     later: &'a WatchLater,
     interactive: bool,
+    scrolling: bool,
+    cached_overscan: bool,
     hovered: Option<(Slot, Hit)>,
     next_hover: Option<(Slot, Hit)>,
     interaction: Interaction,
@@ -799,18 +848,23 @@ impl CardFrame<'_> {
             let scale = ui.scale_factor() * ui.subtree_scale();
             let pixels = (layout.width * scale).ceil() as u32;
             let frame = preview.frame(ui, slot);
+            let show_hover = self.interactive && !self.scrolling;
             let hit = self.hovered.filter(|(i, _)| *i == slot).map(|(_, hit)| hit);
             let view = CardView {
                 selected,
                 later,
                 profile,
                 footer_icon,
-                hit: hit.filter(|_| self.interactive),
-                interactive: self.interactive,
+                hit: hit.filter(|_| show_hover),
+                interactive: show_hover,
+                scrolling: self.scrolling,
                 playing: frame.is_some(),
                 bitmap: frame.or_else(|| {
                     if !visible {
-                        return None;
+                        return self
+                            .cached_overscan
+                            .then(|| self.covers.peek_thumbnail(&card.cover))
+                            .flatten();
                     }
                     if profile {
                         self.covers.profile(ui, &card.cover, layout.avatar_size())
@@ -829,7 +883,7 @@ impl CardFrame<'_> {
             {
                 let rect = response.rect();
                 let scale = ui.subtree_scale();
-                let part = layout.hit(card, (x - rect.x) / scale, (y - rect.y) / scale);
+                let part = layout.hit(card, (x - rect.x) / scale, (y - rect.y) / scale, show_hover);
                 hit = Some(part);
                 self.next_hover = Some((slot, part));
                 if part == Hit::Cover && bvid(card).is_some() && !response.pressed() {
@@ -846,6 +900,7 @@ struct CardView {
     later: LaterButton,
     profile: bool,
     interactive: bool,
+    scrolling: bool,
     footer_icon: Option<IconName>,
     playing: bool,
     hit: Option<Hit>,
@@ -1039,9 +1094,10 @@ impl Layout {
         top..top + self.title_height
     }
 
-    fn hit(self, card: &Card, x: f32, y: f32) -> Hit {
+    fn hit(self, card: &Card, x: f32, y: f32, show_hover: bool) -> Hit {
         if (0.0..self.cover_height).contains(&y) {
-            if bvid(card).is_some()
+            if show_hover
+                && bvid(card).is_some()
                 && (INSET..INSET + LATER_SIZE).contains(&(self.width - x))
                 && (INSET..INSET + LATER_SIZE).contains(&y)
             {
@@ -1097,6 +1153,7 @@ impl Layout {
             later,
             profile,
             interactive,
+            scrolling,
             footer_icon,
             playing,
             hit,
@@ -1116,6 +1173,8 @@ impl Layout {
                     .size(self.width, self.cover_height)
                     .rounded(COVER_RADIUS)
                     .overflow_hidden()
+                    // CPUI 0.4.3 reuses scrolled pixels on shadowed cards with no floating controls.
+                    .when(scrolling, |s| s.shadow_sm())
                     .bg_muted()
                     .children(|ui| {
                         if profile {
@@ -1129,6 +1188,9 @@ impl Layout {
                             ui.image(&bitmap)
                                 .size(self.width, self.cover_height)
                                 .alt(&card.title);
+                        } else if scrolling {
+                            // Keep subsequent paint indices stable when this bitmap arrives.
+                            ui.spacer();
                         }
                         let over_cover = matches!(hit, Some(Hit::Cover | Hit::Later));
                         if over_cover && !playing && !profile {
@@ -1152,7 +1214,7 @@ impl Layout {
                                 });
                         }
                         if let Some(overlay) = &card.overlay {
-                            cover_overlay(ui, overlay, self.style);
+                            cover_overlay(ui, overlay, self);
                         }
                         if over_cover && bvid(card).is_some() {
                             ui.row()
@@ -1248,13 +1310,35 @@ impl Layout {
                 Some(Hit::Meta) => &card.subtitle,
                 _ => &card.title,
             };
-            ui.tooltip(&response, label);
+            response.hint(ui, label);
         }
         response
     }
 }
 
-fn cover_overlay(ui: &mut Ui<'_>, overlay: &CardOverlay, style: CardStyle) {
+fn cover_gradient(ui: &mut Ui<'_>, width: f32, height: f32) {
+    // Binary fractions keep adjacent bands on the same pixel edge after scroll translation.
+    let scale = ui.scale_factor() * ui.subtree_scale();
+    let step = if scale <= 1. {
+        1.
+    } else if scale <= 2. {
+        0.5
+    } else {
+        0.25
+    };
+    ui.row().w_fill().self_end().children(|ui| {
+        ui.canvas(width, height).pointer_events_none().paint(|p| {
+            for row in 0..(height / step).ceil() as u32 {
+                let top = row as f32 * step;
+                let band = step.min(height - top);
+                let alpha = 0.75 * (top + band * 0.5) / height;
+                p.rect(Rect::new(0., top, width, band), Color::hex(0).alpha(alpha));
+            }
+        });
+    });
+}
+
+fn cover_overlay(ui: &mut Ui<'_>, overlay: &CardOverlay, layout: Layout) {
     if let Some(badge) = &overlay.badge {
         ui.row()
             .self_start()
@@ -1278,15 +1362,19 @@ fn cover_overlay(ui: &mut Ui<'_>, overlay: &CardOverlay, style: CardStyle) {
     if overlay.leading.is_none() && overlay.secondary.is_none() && overlay.trailing.is_empty() {
         return;
     }
-    let black = Color::hex(0);
+    const TOP: f32 = 14.;
+    const BOTTOM: f32 = 4.;
+    const ICON: f32 = 12.;
+    let style = layout.style;
+    let line = (style.meta_line * ui.theme().text_scale).max(ICON);
+    cover_gradient(ui, layout.width, TOP + line + BOTTOM);
     ui.row()
         .w_fill()
         .self_end()
         .px(7)
-        .pt(14)
-        .pb(4)
+        .pt(TOP)
+        .pb(BOTTOM)
         .gap(4)
-        .bg_gradient(Gradient::linear(180.0, black.alpha(0.0), black.alpha(0.75)))
         .text_color(Color::hex(0xffffff))
         .text_size(style.meta_size)
         .line_height(style.meta_line)
@@ -1294,7 +1382,7 @@ fn cover_overlay(ui: &mut Ui<'_>, overlay: &CardOverlay, style: CardStyle) {
             ui.row().w_fill().gap(8).overflow_hidden().children(|ui| {
                 for (icon, label) in overlay.leading.iter().chain(&overlay.secondary) {
                     ui.row().gap(3).children(|ui| {
-                        ui.icon(*icon).size(12);
+                        ui.icon(*icon).size(ICON);
                         ui.text(label).truncate();
                     });
                 }
@@ -1307,6 +1395,8 @@ fn cover_overlay(ui: &mut Ui<'_>, overlay: &CardOverlay, style: CardStyle) {
 
 #[derive(Default)]
 struct Position {
+    scrolling_until: Duration,
+    profile: crate::space::ProfileScroll,
     viewport: f32,
     first: usize,
     within: f32,
@@ -1347,7 +1437,7 @@ impl Position {
             || self.height != layout.height
         {
             if self.columns != 0 {
-                if self.height != layout.height {
+                if self.height != layout.height && !(self.on_header && self.profile.height() > 0.) {
                     self.within *= layout.height / self.height;
                 }
                 let row = if self.on_header {
@@ -1895,6 +1985,164 @@ mod tests {
     }
 
     #[test]
+    fn cached_recommendation_cover_is_visible_on_the_first_scroll_frame() -> anyhow::Result<()> {
+        let mut grid = Grid::new(Feed::Recommend);
+        let mut second = video("BV2", 2);
+        second.cover = "image".into();
+        grid.finish(Ok(more(vec![video("BV1", 1), second, video("BV3", 3)])));
+        let mut app = TestGrid::new(grid)?;
+        let bitmap = Bitmap::from_rgba(208, 117, [0, 255, 0, 255].repeat(208 * 117))
+            .ok_or_else(|| anyhow::anyhow!("invalid test cover"))?;
+        app.covers.seed_thumbnail("image", bitmap);
+        let mut ctx = cpui::Context::new(crate::theme());
+        let height = Layout::new(208., 1.).height;
+        let mut screen = cpui::Offscreen::new(208., height, 1.)?;
+        ctx.input.pointer = Some((50., 5.));
+        ctx.frame(&mut screen, &mut app);
+        ctx.frame(&mut screen, &mut app);
+        let index = (height as usize - 30) * 208 + 104;
+        assert_ne!(screen.snapshot().pixels[index] & 0xffffff, 0x00ff00);
+        ctx.input.scroll = 60.;
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(screen.snapshot().pixels[index] & 0xffffff, 0x00ff00);
+        Ok(())
+    }
+
+    #[test]
+    fn scrolling_recommendations_match_full_repaints_and_restore_controls() -> anyhow::Result<()> {
+        let desktop = || -> anyhow::Result<_> {
+            let mut app = crate::Desktop::with_state(
+                Client::with_data_dir(None)?,
+                crate::Navigation::default(),
+                crate::Playback::default(),
+            )?;
+            let mut items = Vec::new();
+            for i in 0..24 {
+                let mut item = card(&format!("推荐视频 {i}"), Target::Local(i.to_string()));
+                item.subtitle = "作者 · 12-28".into();
+                item.overlay = Some(CardOverlay::video("123".into(), "4".into(), "01:20".into()));
+                item.cover = format!("cover-{}", i % 4);
+                if i < 4 {
+                    let pixels = [i as u8 * 64, 128, 80, 255].repeat(480 * 270);
+                    let bitmap = Bitmap::from_rgba(480, 270, pixels)
+                        .ok_or_else(|| anyhow::anyhow!("invalid test cover"))?;
+                    app.covers.seed_thumbnail(&item.cover, bitmap);
+                }
+                if i == 3 {
+                    item.cover.clear();
+                }
+                items.push(item);
+            }
+            app.history[0].finish(Ok(Page { items, next: None }));
+            Ok((app, cpui::Context::new(crate::theme())))
+        };
+        let (mut app, mut ctx) = desktop()?;
+        let (mut reference, mut full) = desktop()?;
+        let (width, height) = (724., 445.);
+        let mut screen = cpui::Offscreen::new(width, height, 1.75)?.with_buffers(3);
+        let mut expected = cpui::Offscreen::new(width, height, 1.75)?;
+        let mut now = std::time::Instant::now();
+        let mut partial = 0;
+        for (step, delta) in [
+            0., 0., 15., 19.5, 21., 94., 55., 27., -31., -13., -17., 0., 0.,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if step == 4 {
+                for desktop in [&mut app, &mut reference] {
+                    desktop.history[0].items[3].cover = "cover-3".into();
+                }
+            }
+            now += if delta == 0. {
+                SCROLL_SETTLE
+            } else {
+                Duration::from_millis(8)
+            };
+            for context in [&mut ctx, &mut full] {
+                context.input.pointer = Some((160., 125.));
+                context.input.time = Some(now);
+                context.input.scroll = delta;
+            }
+            let out = ctx.frame(&mut screen, &mut app);
+            expected.invalidate();
+            full.frame(&mut expected, &mut reference);
+            if delta != 0. && out.damaged > 0. && out.damaged < width * height * 0.3 {
+                partial += 1;
+            }
+            if step == 4 {
+                assert!(out.damaged < width * height * 0.3);
+            }
+            assert_eq!(top(&ctx, "刷新  R").is_ok(), delta == 0.);
+            let actual = screen.snapshot();
+            let difference = actual
+                .pixels
+                .iter()
+                .zip(&expected.snapshot().pixels)
+                .position(|(a, b)| a != b);
+            assert_eq!(difference, None, "delta {delta}");
+        }
+        assert!(partial >= 3);
+        Ok(())
+    }
+
+    #[test]
+    fn recommendation_previews_wait_until_scrolling_settles() -> anyhow::Result<()> {
+        let mut grid = Grid::new(Feed::Recommend);
+        grid.finish(Ok(more(vec![video("BV1", 1), video("BV2", 2)])));
+        let mut app = TestGrid::new(grid)?;
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(208., 182., 1.)?;
+        let start = std::time::Instant::now();
+        ctx.input.pointer = Some((60., 30.));
+        for (ms, delta, hovering) in [
+            (0, 0., true),
+            (16, 10., false),
+            (96, 10., false),
+            (180, 0., false),
+            (216, 0., true),
+        ] {
+            ctx.input.time = Some(start + Duration::from_millis(ms));
+            ctx.input.scroll = delta;
+            ctx.frame(&mut screen, &mut app);
+            assert_eq!(app.interaction.hovered.is_some(), hovering, "at {ms} ms");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_scrolled_recommendations_request_the_next_page_two_rows_early() -> anyhow::Result<()> {
+        for feed in [Feed::Recommend, Feed::Popular] {
+            let mut grid = Grid::new(feed);
+            grid.finish(Ok(more(
+                (0..30).map(|i| video(&format!("BV{i}"), i)).collect(),
+            )));
+            let mut app = TestGrid::new(grid)?;
+            let mut ctx = cpui::Context::new(crate::theme());
+            let mut screen = cpui::Offscreen::new(1134., 320., 1.)?;
+            ctx.input.pointer = Some((20., 20.));
+            ctx.frame(&mut screen, &mut app);
+            ctx.frame(&mut screen, &mut app);
+            assert!(!app.interaction.near_end);
+            ctx.input.scroll = 80.;
+            ctx.frame(&mut screen, &mut app);
+            ctx.frame(&mut screen, &mut app);
+            let layout = Layout::new(1134., 1.);
+            assert_eq!(app.grid.position.visible(layout, 0.), 0..3);
+            assert_eq!(
+                app.interaction.near_end,
+                matches!(app.grid.feed(), Feed::Recommend)
+            );
+            app.grid.finish(Ok(more(
+                (30..60).map(|i| video(&format!("BV{i}"), i)).collect(),
+            )));
+            ctx.frame(&mut screen, &mut app);
+            assert!(!app.interaction.near_end);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn card_controls_do_not_open_the_video_or_trigger_premature_paging() -> anyhow::Result<()> {
         let mut grid = Grid::new(Feed::Recommend);
         let mut first = video("BV1", 1);
@@ -2368,6 +2616,10 @@ mod tests {
                         {"id_str": "102", "modules": {
                             "module_author": {"mid": mid, "face": "fixture/face", "name": "示例作者"},
                             "module_dynamic": {"desc": {"text": "第二条动态"}}
+                        }},
+                        {"id_str": "103", "modules": {
+                            "module_author": {"mid": mid, "face": "fixture/face", "name": "示例作者"},
+                            "module_dynamic": {"desc": {"text": "第三条动态"}}
                         }}
                     ]),
                 )?;
@@ -2391,6 +2643,99 @@ mod tests {
             cpui::Bitmap::from_rgba(1200, 200, pixels).ok_or_else(|| anyhow::anyhow!("banner"))?;
         app.covers.seed_banner("fixture/banner", banner);
         Ok(app)
+    }
+
+    fn top(ctx: &cpui::Context, label: &str) -> anyhow::Result<f64> {
+        ctx.accessibility()
+            .nodes
+            .into_iter()
+            .find(|(_, n)| n.label() == Some(label) || n.value() == Some(label))
+            .and_then(|(_, n)| n.bounds())
+            .map(|b| b.y0)
+            .ok_or_else(|| anyhow::anyhow!("missing {label}"))
+    }
+
+    #[test]
+    fn space_profile_scrolls_with_content_and_stops_at_tabs() -> anyhow::Result<()> {
+        let mut app = space_browser(42)?;
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen =
+            cpui::Offscreen::with_fonts(1419., 800., 1., &crate::options(false).fonts)?;
+        for _ in 0..3 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        let tab = top(&ctx, "投稿")?;
+        let first = top(&ctx, "示例作者 1 · 12-28")?;
+        ctx.input.pointer = Some((670., 655.));
+        ctx.input.scroll = 60.;
+        ctx.frame(&mut screen, &mut app);
+        let delta = tab - top(&ctx, "投稿")?;
+        assert!((delta - 60.).abs() < 1., "{delta}");
+        assert!((first - top(&ctx, "示例作者 1 · 12-28")? - delta).abs() < 1.);
+        ctx.frame(&mut screen, &mut app);
+        assert!(top(&ctx, "返回")? < 65.);
+        ctx.input.scroll = 260.;
+        ctx.frame(&mut screen, &mut app);
+        let pinned = top(&ctx, "投稿")?;
+        assert!(pinned < 110. && pinned > top(&ctx, crate::space::SEARCH)?);
+        ctx.input.scroll = 300.;
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(pinned, top(&ctx, "投稿")?);
+        ctx.input.scroll = -1000.;
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(tab, top(&ctx, "投稿")?);
+        assert_eq!(first, top(&ctx, "示例作者 1 · 12-28")?);
+        ctx.frame(&mut screen, &mut app);
+        assert!(top(&ctx, "返回")? > 65.);
+        ctx.input.pointer = None;
+        for key in ['i', 'j', 'j'] {
+            ctx.input.push_shortcut(Shortcut::new(key));
+            ctx.frame(&mut screen, &mut app);
+        }
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(pinned, top(&ctx, "投稿")?);
+        assert!(top(&ctx, "示例作者 13 · 12-28")? < 760.);
+        Ok(())
+    }
+
+    #[test]
+    fn space_dynamics_restore_scroll_and_reset_on_filter() -> anyhow::Result<()> {
+        let mut app = space_browser(7)?;
+        app.browse(Feed::Dynamics(7));
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen =
+            cpui::Offscreen::with_fonts(1419., 660., 1., &crate::options(false).fonts)?;
+        for _ in 0..3 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        let tab = top(&ctx, "动态")?;
+        let caption = top(&ctx, "分享一段 Rust 实验")?;
+        ctx.input.pointer = Some((700., 520.));
+        ctx.input.scroll = 85.;
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(tab - top(&ctx, "动态")?, 85.);
+        assert_eq!(caption - top(&ctx, "分享一段 Rust 实验")?, 85.);
+        ctx.input.scroll = 500.;
+        ctx.frame(&mut screen, &mut app);
+        let pinned = top(&ctx, "动态")?;
+        assert!(pinned < 110., "{pinned}");
+        let post = top(&ctx, "第二条动态")?;
+        click_control(&mut ctx, &mut screen, &mut app, "投稿")?;
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(tab, top(&ctx, "动态")?);
+        click_control(&mut ctx, &mut screen, &mut app, "动态")?;
+        for _ in 0..3 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        assert_eq!(pinned, top(&ctx, "动态")?);
+        assert_eq!(post, top(&ctx, "第二条动态")?);
+        app.history
+            .back_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing space"))?
+            .set_filter("无匹配");
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(tab, top(&ctx, "动态")?);
+        Ok(())
     }
 
     #[test]
@@ -2485,6 +2830,19 @@ mod tests {
                         directory.iter().any(|(_, n)| n.value() == Some(label)),
                         "{label}"
                     );
+                }
+                let mut screen =
+                    cpui::Offscreen::with_fonts(1419., 920., 1., &crate::options(false).fonts)?;
+                ctx.frame(&mut screen, &mut app);
+                let expanded = top(&ctx, "合集和系列")?;
+                ctx.input.pointer = Some((700., 500.));
+                ctx.input.scroll = 2000.;
+                ctx.frame(&mut screen, &mut app);
+                let bottom = top(&ctx, "合集和系列")?;
+                assert!(bottom > 110. && bottom < expanded, "{bottom} {expanded}");
+                for _ in 0..3 {
+                    ctx.frame(&mut screen, &mut app);
+                    assert_eq!(bottom, top(&ctx, "合集和系列")?);
                 }
                 click_control(&mut ctx, &mut screen, &mut app, "返回")?;
                 assert_eq!(app.history.back().map(Grid::feed), Some(&Feed::Popular));
@@ -2744,11 +3102,23 @@ mod tests {
             &mut app,
             Shortcut::new(cpui::Key::Escape),
         );
+        assert!(matches!(app.page, crate::Page::Account(_)));
+        press(&mut ctx, &mut screen, &mut app, Shortcut::new('b'));
         assert!(matches!(app.page, crate::Page::Grid));
         press(&mut ctx, &mut screen, &mut app, Shortcut::new('b'));
         assert_eq!(app.history.back().map(Grid::feed), Some(&Feed::Popular));
         press(&mut ctx, &mut screen, &mut app, Shortcut::new('/').shift());
         assert!(matches!(app.page, crate::Page::Help));
+        press(
+            &mut ctx,
+            &mut screen,
+            &mut app,
+            Shortcut::new(cpui::Key::Escape),
+        );
+        assert!(matches!(app.page, crate::Page::Help));
+        press(&mut ctx, &mut screen, &mut app, Shortcut::new('b'));
+        assert!(matches!(app.page, crate::Page::Grid));
+        press(&mut ctx, &mut screen, &mut app, Shortcut::new('/').shift());
         for (point, inside) in [((110., 42.), true), ((690., 28.), false)] {
             ctx.input.pointer = Some(point);
             (ctx.input.pressed, ctx.input.down) = (true, true);
@@ -2851,6 +3221,38 @@ mod tests {
         ctx.input.down = false;
         ctx.input.released = true;
         assert!(ctx.frame(&mut compact, &mut app).request_close);
+        Ok(())
+    }
+
+    #[test]
+    fn cover_stats_fade_smoothly_at_fractional_scales() -> anyhow::Result<()> {
+        struct CoverStats;
+        impl cpui::App for CoverStats {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let layout = Layout::new(208., 1.);
+                let stats = CardOverlay::video("42".into(), String::new(), "01:23".into());
+                ui.stack()
+                    .size(layout.width, layout.cover_height)
+                    .bg(Color::hex(0xffffff))
+                    .children(|ui| cover_overlay(ui, &stats, layout));
+            }
+        }
+
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            let mut ctx = cpui::Context::new(crate::theme());
+            let mut screen = cpui::Offscreen::new(208., 117., scale)?;
+            ctx.frame(&mut screen, &mut CoverStats);
+            let shot = screen.snapshot();
+            for (y, row) in shot.pixels.chunks_exact(shot.width as usize).enumerate() {
+                let position = ((y as f32 + 0.5) / scale - 83.) / 34.;
+                let expected = 255. * (1. - 0.75 * position.clamp(0., 1.));
+                let actual = (row[row.len() / 2] & 255) as f32;
+                assert!(
+                    (expected - actual).abs() < 5.,
+                    "{scale}× row {y}: {actual} vs {expected}"
+                );
+            }
+        }
         Ok(())
     }
 

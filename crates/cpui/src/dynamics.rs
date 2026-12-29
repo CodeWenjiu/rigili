@@ -6,6 +6,7 @@ use crate::{
     account::profile_avatar,
     covers::Covers,
     feed::{Card, format_count},
+    tooltip::Hint,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -165,7 +166,7 @@ fn photo(ui: &mut Ui<'_>, covers: &mut Covers, url: &str, width: f32, count: usi
 
 fn archive(ui: &mut Ui<'_>, covers: &mut Covers, card: &Card) -> Response {
     let t = ui.theme();
-    let (_, response) = ui
+    let (title, response) = ui
         .row()
         .w_fill()
         .items_center()
@@ -177,11 +178,12 @@ fn archive(ui: &mut Ui<'_>, covers: &mut Covers, card: &Card) -> Response {
         .children_with_response(|ui| {
             photo(ui, covers, &card.cover, 160., 1);
             ui.column().w_fill().min_w(0).gap(4).children(|ui| {
-                ui.text(&card.title)
+                let title = ui
+                    .text(&card.title)
                     .w_fill()
                     .line_height(22.5)
                     .line_clamp(2)
-                    .tooltip(&card.title);
+                    .response();
                 if let Some(stats) = &card.overlay {
                     ui.row()
                         .items_center()
@@ -195,8 +197,10 @@ fn archive(ui: &mut Ui<'_>, covers: &mut Covers, card: &Card) -> Response {
                             ui.text(&stats.trailing).text_size(12);
                         });
                 }
-            });
+                title
+            })
         });
+    title.hint_for(ui, &response, &card.title);
     if response.hovered() {
         ui.set_cursor(CursorIcon::Pointer);
     }

@@ -1,9 +1,11 @@
-rigili_macro::mod_prv!(atlas, common, raster, vk, worker);
+rigili_macro::mod_prv!(atlas, common, interaction, raster, vk, worker);
 
 use std::{
+    cell::LazyCell,
+    collections::HashSet,
     hash::{DefaultHasher, Hash, Hasher},
-    sync::mpsc::TryRecvError,
-    time::Instant,
+    sync::{Arc, mpsc::TryRecvError},
+    time::{Duration, Instant},
 };
 
 use cpui::{Color, Font, Frame, Rect};
@@ -12,167 +14,312 @@ use rigili_player::{PlaybackPhase, PlayerStatus};
 use wayland_client::{Connection, protocol::wl_surface::WlSurface};
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
-use crate::{preferences::Style, timed::Timed};
-use common::{Lanes, MAX_LANES, outline_color_rgb, scroll_x};
-use worker::{DanmakuWorkerHandle, NativeItem, Startup};
+use crate::preferences::Style;
+use crate::timed::{Batch, FIXED_SECONDS, Timed};
+use common::{DanmakuClock, outline_color_rgb, scroll_x};
+use interaction::Hit;
+use worker::{DanmakuWorkerHandle, Startup};
 
-struct Placement<'a> {
-    item: &'a Danmaku,
+#[derive(Clone)]
+struct Item {
     uid: u64,
-    lane: usize,
+    id: u64,
+    likes: u32,
+    pinned_at: Option<f64>,
+    text: Arc<str>,
+    font_size: f32,
+    color: u32,
     top: f32,
-    scroll: bool,
-    reverse: bool,
+    width: f32,
+    start: f64,
+    duration: f64,
+    mode: DanmakuMode,
 }
 
+impl Item {
+    fn scrolling(&self) -> bool {
+        matches!(self.mode, DanmakuMode::Scroll | DanmakuMode::Reverse)
+    }
+
+    fn x(&self, width: f32, text_width: f32, now: f64) -> f32 {
+        if !self.scrolling() {
+            return (width - text_width) * 0.5;
+        }
+        let time = self.pinned_at.unwrap_or(now);
+        let x = scroll_x(width, text_width, self.start, time, self.duration);
+        if self.mode == DanmakuMode::Reverse {
+            width - x - text_width
+        } else {
+            x
+        }
+    }
+
+    fn conflicts(&self, next: &Danmaku, width: f32, next_width: impl FnOnce() -> f32) -> bool {
+        if self.pinned_at.is_some() {
+            return true;
+        }
+        let elapsed = next.time - self.start;
+        if elapsed >= self.duration {
+            return false;
+        }
+        if !self.scrolling() || self.mode != next.mode {
+            return true;
+        }
+        // 入口还没让开时，连下一条的字宽都不必测量。
+        let gap = |w: f32| self.duration * f64::from((w + 10.) / (width + w));
+        elapsed < gap(self.width) || elapsed < gap(next_width())
+    }
+}
+
+fn draw_items(items: &[Item], opacity: f32, mut draw: impl FnMut(&Item, f32)) {
+    let mut focused = None;
+    for item in items {
+        if item.pinned_at.is_some() {
+            focused = Some(item);
+        } else {
+            draw(item, opacity);
+        }
+    }
+    if let Some(item) = focused {
+        draw(item, 1.);
+    }
+}
+
+fn uid(item: &Danmaku) -> u64 {
+    let mut key = DefaultHasher::new();
+    (
+        item.id,
+        item.time.to_bits(),
+        item.mode as u8,
+        item.color,
+        &item.text,
+    )
+        .hash(&mut key);
+    key.finish()
+}
+
+#[derive(Clone, Copy, PartialEq)]
 struct Layout {
     font: f32,
     line: f32,
     rows: usize,
+    width: f32,
     height: f32,
     duration: f64,
 }
 
 impl Layout {
-    fn new(height: f32, style: &Style) -> Self {
+    fn new(area: Rect, style: &Style) -> Self {
         let scale = style.font_scale.clamp(0.5, 2.);
         let line = 26. * scale;
         Self {
             font: 18. * scale,
             line,
-            rows: ((height * style.area_ratio.clamp(0.1, 1.) / line) as usize).clamp(1, MAX_LANES),
-            height,
+            rows: ((area.h * style.area_ratio.clamp(0.1, 1.) / line) as usize).max(1),
+            width: area.w,
+            height: area.h,
             duration: style.scroll_seconds.max(0.01),
         }
     }
 
-    fn overlay_height(&self, mut tops: impl Iterator<Item = f32>) -> f32 {
-        let last_lane = (self.rows - 1) as f32 * self.line;
-        if tops.any(|top| top > last_lane) {
+    fn overlay_height(&self, bottom: bool) -> f32 {
+        if bottom {
             return self.height;
         }
-        // One extra line covers the glyph outline without resizing for each new message.
-        self.height.min((last_lane + 2. * self.line).ceil())
+        self.height.min(((self.rows + 1) as f32 * self.line).ceil())
     }
 
-    fn place<'a>(&self, item: &'a Danmaku, seconds: f64) -> Option<Placement<'a>> {
-        let scroll = match item.mode {
-            DanmakuMode::Scroll | DanmakuMode::Reverse => true,
-            DanmakuMode::Top | DanmakuMode::Bottom if seconds - item.time < 4. => false,
+    fn place(
+        &self,
+        active: &[Item],
+        item: &Danmaku,
+        uid: u64,
+        measure: impl FnOnce() -> f32,
+    ) -> Option<Item> {
+        let width = LazyCell::new(measure);
+        let duration = match item.mode {
+            DanmakuMode::Scroll | DanmakuMode::Reverse => self.duration,
+            DanmakuMode::Top | DanmakuMode::Bottom => FIXED_SECONDS,
             _ => return None,
         };
-        // Live messages can share both id (zero) and timestamp. Only identical strips may share a cache entry.
-        let mut key = DefaultHasher::new();
-        (
-            item.id,
-            item.time.to_bits(),
-            item.mode as u8,
-            item.color,
-            &item.text,
-        )
-            .hash(&mut key);
-        let uid = key.finish();
-        let lane_key = if item.id == 0 { uid } else { item.id };
-        let lane = (lane_key % self.rows as u64) as usize;
-        let offset = lane as f32 * self.line;
-        let top = if item.mode == DanmakuMode::Bottom {
-            (self.height - self.line * 2. - offset).max(0.)
-        } else {
-            offset
-        };
-        Some(Placement {
-            item,
+        let inset = (self.line - self.font * raster::LINE_HEIGHT) * 0.5;
+        let top = (0..self.rows)
+            .map(|row| {
+                let offset = row as f32 * self.line;
+                let lane = if item.mode == DanmakuMode::Bottom {
+                    (self.height - self.line * 2. - offset).max(0.)
+                } else {
+                    offset
+                };
+                lane + inset
+            })
+            .find(|&top| {
+                !active.iter().any(|old| {
+                    (old.top - top).abs() < self.line - 0.01
+                        && old.conflicts(item, self.width, || *width)
+                })
+            })?;
+        Some(Item {
             uid,
-            lane,
+            id: item.id,
+            likes: item.likes,
+            pinned_at: None,
+            text: Arc::from(item.text.as_str()),
+            font_size: self.font,
+            color: item.color,
             top,
-            scroll,
-            reverse: item.mode == DanmakuMode::Reverse,
+            width: *width,
+            start: item.time,
+            duration,
+            mode: item.mode,
         })
-    }
-
-    fn update(&self, items: &mut Vec<NativeItem>, timed: &Timed, seconds: f64) -> bool {
-        let mut len = 0;
-        let mut changed = false;
-        for p in timed
-            .visible(seconds)
-            .filter_map(|item| self.place(item, seconds))
-        {
-            let index = len;
-            len += 1;
-            if let Some(old) = items.get_mut(index)
-                && old.uid == p.uid
-            {
-                if old.top != p.top
-                    || old.font_size != self.font
-                    || old.scroll_seconds != self.duration
-                    || old.lane != p.lane
-                {
-                    old.top = p.top;
-                    old.font_size = self.font;
-                    old.scroll_seconds = self.duration;
-                    old.lane = p.lane;
-                    changed = true;
-                }
-                continue;
-            }
-            let item = NativeItem {
-                uid: p.uid,
-                text: p.item.text.clone(),
-                font_size: self.font,
-                color: p.item.color,
-                is_up: false,
-                top: p.top,
-                start: p.item.time,
-                scroll_seconds: self.duration,
-                scroll: p.scroll,
-                reverse: p.reverse,
-                lane: p.lane,
-            };
-            if index == items.len() {
-                items.push(item);
-            } else {
-                items[index] = item;
-            }
-            changed = true;
-        }
-        changed |= len != items.len();
-        items.truncate(len);
-        changed
     }
 }
 
-pub(crate) fn paint(frame: &mut Frame<'_>, area: Rect, timed: &Timed, seconds: f64, style: &Style) {
-    let layout = Layout::new(area.h, style);
-    let mut lanes = Lanes::default();
-    let font = Font::ui(layout.font);
-    let opacity = style.opacity.clamp(0., 1.);
-    for p in timed
-        .visible(seconds)
-        .filter_map(|item| layout.place(item, seconds))
-    {
-        let width = frame.measure(font, &p.item.text);
-        let x = if p.scroll {
-            scroll_x(area.w, width, p.item.time, seconds, layout.duration)
-        } else {
-            (area.w - width) * 0.5
-        };
-        let Some(x) = lanes.place(p.lane, area.w, width, x, p.reverse) else {
-            continue;
-        };
-        let x = area.x + x;
-        let y = area.y + p.top + layout.font * 1.2;
-        let outline = Color::hex(outline_color_rgb(p.item.color)).alpha(opacity);
-        let color = Color::hex(p.item.color & 0xffffff).alpha(opacity);
-        frame.text(font, (x + 1., y + 1.), &p.item.text, outline, area);
-        frame.text(font, (x, y), &p.item.text, color, area);
+#[derive(Default)]
+pub(crate) struct Scene {
+    source: Option<(u64, u64)>,
+    sample: Option<Instant>,
+    clock: DanmakuClock,
+    seconds: f64,
+    layout: Option<Layout>,
+    batch: Option<Batch>,
+    active: Vec<Item>,
+    pin: Option<Hit>,
+    like_bounds: Option<Rect>,
+    pointer: Option<(f32, f32)>,
+    seen: HashSet<u64>,
+    current: HashSet<u64>,
+    revision: u64,
+}
+
+impl Scene {
+    pub(crate) fn advance(&mut self, status: &PlayerStatus, now: Instant) -> f64 {
+        let source = (status.stream_id, status.seek_id);
+        let playing =
+            status.phase == PlaybackPhase::Playing && !status.paused && status.clock_speed > 0.;
+        let speed = status.clock_speed.max(0.01);
+        let mut time = status.time_pos;
+        if playing && let Some(at) = status.sampled_at {
+            time += now.saturating_duration_since(at).as_secs_f64() * speed;
+        }
+        if self.source != Some(source) {
+            self.source = Some(source);
+            self.layout = None;
+            self.clock.anchor(time, speed, playing, now);
+        } else if self.sample != status.sampled_at
+            || self.clock.playing() != playing
+            || self.clock.speed() != speed
+        {
+            self.clock.follow(time, speed, playing, now);
+        }
+        self.sample = status.sampled_at;
+        let seconds = self.clock.time_at(now);
+        if seconds < self.seconds {
+            self.layout = None;
+        }
+        self.seconds = seconds;
+        self.seconds
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        area: Rect,
+        style: &Style,
+        timed: &Timed,
+        fonts: &cpui::FontSystem,
+    ) -> bool {
+        let revision = self.revision;
+        let layout = Layout::new(area, style);
+        let (batch, messages) = timed.visible(self.seconds);
+        self.expire();
+        if self.batch != Some(batch) || self.layout != Some(layout) {
+            self.batch = Some(batch);
+            self.arrange(layout, messages, |font, text| fonts.measure(font, text));
+        }
+        self.revision != revision
+    }
+
+    fn expire(&mut self) {
+        let len = self.active.len();
+        self.active
+            .retain(|item| item.pinned_at.is_some() || self.seconds < item.start + item.duration);
+        if len != self.active.len() {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    fn arrange<'a>(
+        &mut self,
+        layout: Layout,
+        messages: impl Iterator<Item = &'a Danmaku>,
+        measure: impl Fn(Font, &str) -> f32,
+    ) {
+        let mut changed = self.layout != Some(layout);
+        if changed {
+            self.layout = Some(layout);
+            self.active.clear();
+            self.pin = None;
+            self.seen.clear();
+        }
+        self.current.clear();
+        for message in messages {
+            let id = uid(message);
+            if !self.current.insert(id) || self.seen.contains(&id) {
+                continue;
+            }
+            if let Some(item) = layout.place(&self.active, message, id, || {
+                measure(Font::ui(layout.font), &message.text)
+            }) {
+                self.active.push(item);
+                changed = true;
+            }
+        }
+        std::mem::swap(&mut self.current, &mut self.seen);
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn visible(&self) -> bool {
+        !self.active.is_empty()
+    }
+
+    pub(crate) fn animating(&self) -> bool {
+        self.clock.playing()
+            && self
+                .active
+                .iter()
+                .any(|item| item.pinned_at.is_none() && item.scrolling())
+    }
+
+    pub(crate) fn paint(&self, frame: &mut Frame<'_>, area: Rect, style: &Style) {
+        let opacity = style.opacity.clamp(0., 1.);
+        draw_items(&self.active, opacity, |item, opacity| {
+            let x = area.x + item.x(area.w, item.width, self.seconds);
+            let font = Font::ui(item.font_size);
+            let metrics = frame.metrics(font);
+            let y = area.y
+                + item.top
+                + (item.font_size * raster::LINE_HEIGHT + metrics.ascent - metrics.descent) * 0.5;
+            let outline =
+                Color::hex(outline_color_rgb(item.color)).alpha(1. - (1. - opacity).sqrt());
+            let color = Color::hex(item.color & 0xffffff).alpha(opacity);
+            let r = raster::stroke_radius(item.font_size) * std::f32::consts::FRAC_1_SQRT_2;
+            for (dx, dy) in [(-r, -r), (r, -r), (-r, r), (r, r)] {
+                frame.text(font, (x + dx, y + dy), &item.text, outline, area);
+            }
+            frame.text(font, (x, y), &item.text, color, area);
+        });
     }
 }
 
 pub(crate) struct Renderer {
     worker: DanmakuWorkerHandle,
     startup: Option<Startup>,
-    stream: Option<u64>,
-    sample: Option<f64>,
+    source: Option<(u64, u64)>,
+    revision: Option<u64>,
+    last_bottom: Option<Instant>,
 }
 
 impl Renderer {
@@ -185,8 +332,9 @@ impl Renderer {
         Ok(Self {
             worker,
             startup: Some(startup),
-            stream: None,
-            sample: None,
+            source: None,
+            revision: None,
+            last_bottom: None,
         })
     }
 
@@ -206,68 +354,74 @@ impl Renderer {
     }
 
     pub(crate) fn clear(&mut self) {
-        if self.stream.take().is_some() {
-            self.sample = None;
+        if self.source.take().is_some() {
+            self.revision = None;
+            self.last_bottom = None;
             self.worker.clear();
         }
     }
 
-    pub(crate) fn sync(
-        &mut self,
-        status: &PlayerStatus,
-        timed: &Timed,
-        style: &Style,
-        area: Rect,
-        scale: f32,
-    ) {
-        if self.stream != Some(status.stream_id) {
+    pub(crate) fn sync(&mut self, scene: &Scene, style: &Style, scale: f32) {
+        let Some(layout) = scene.layout else {
             self.clear();
-            self.stream = Some(status.stream_id);
+            return;
+        };
+        if self.source.map(|s| s.0) != scene.source.map(|s| s.0) {
+            self.clear();
         }
+        let jumped = self.source != scene.source;
+        self.source = scene.source;
+        let items_changed = self.revision.replace(scene.revision) != Some(scene.revision) || jumped;
         let signal = &self.worker.signal;
         let mut state = signal.state.lock().unwrap_or_else(|e| e.into_inner());
-        let seconds = status.time_pos;
-        let layout = Layout::new(area.h, style);
-        let items_changed = layout.update(&mut state.items, timed, seconds);
+        let playing_changed = state.clock.playing() != scene.clock.playing();
+        state.clock = scene.clock;
         if items_changed {
+            let old_pin = state
+                .items
+                .iter()
+                .find(|i| i.pinned_at.is_some())
+                .map(|i| i.uid);
+            state.immediate |= old_pin != scene.pin.map(|hit| hit.uid);
+            state.items.clone_from(&scene.active);
             state.items_revision = state.items_revision.wrapping_add(1);
         }
         if state.items.is_empty() && !items_changed {
             return;
         }
-        let playing = status.phase == PlaybackPhase::Playing && !status.paused;
-        let speed = status.clock_speed.max(0.01);
-        let now = Instant::now();
-        let new_sample = self.sample.replace(seconds) != Some(seconds);
-        let clock_changed = if !state.visible
-            || new_sample && (!playing || (seconds - state.clock.time_at(now)).abs() > 0.5)
+        if state
+            .items
+            .iter()
+            .any(|item| item.mode == DanmakuMode::Bottom)
         {
-            state.clock.anchor(seconds, speed, playing, now);
-            true
-        } else if new_sample || state.clock.playing() != playing || state.clock.speed() != speed {
-            state.clock.follow(seconds, speed, playing, now)
-        } else {
-            false
-        };
-        let height = layout.overlay_height(state.items.iter().map(|item| item.top));
+            self.last_bottom = Some(Instant::now());
+        }
+        // Resizing the Vulkan surface drains the queue and recreates its buffers.
+        let bottom = self
+            .last_bottom
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(5));
+        let height = layout.overlay_height(bottom);
         let size = (
-            (area.w * scale).round().max(1.) as u32,
+            (layout.width * scale).round().max(1.) as u32,
             (height * scale).round().max(1.) as u32,
         );
         let opacity = style.opacity.clamp(0., 1.);
-        let resized = state.logical_size != (area.w, height)
+        let resized = state.logical_size != (layout.width, height)
             || state.surface_size != size
             || state.scale != scale;
-        if !items_changed && !resized && !clock_changed && state.opacity == opacity {
+        if !items_changed && !resized && !playing_changed && state.opacity == opacity {
             return;
         }
-        state.logical_size = (area.w, height);
+        state.logical_size = (layout.width, height);
         state.surface_size = size;
         state.scale = scale;
         state.opacity = opacity;
         state.visible = true;
         state.dirty = true;
-        state.immediate = true;
+        if jumped || resized {
+            state.presented.clear();
+        }
+        state.immediate |= jumped || resized || playing_changed;
         drop(state);
         signal.wake.notify_one();
     }
@@ -277,56 +431,180 @@ impl Renderer {
 mod tests {
     use super::*;
 
+    fn message(time: f64, mode: DanmakuMode, text: &str) -> Danmaku {
+        Danmaku {
+            id: 0,
+            time,
+            mode,
+            font_size: 25,
+            color: 0xffffff,
+            likes: 0,
+            mid_hash: None,
+            text: text.into(),
+        }
+    }
+
     #[test]
     fn overlay_covers_the_last_lane_and_expands_for_bottom_messages() {
         let mut style = Style {
             area_ratio: 0.5,
             ..Style::default()
         };
-        let layout = Layout::new(520., &style);
-        let height = |tops: &[f32]| layout.overlay_height(tops.iter().copied());
-        assert_eq!(height(&[0.]), 286.);
-        assert_eq!(height(&[26., 234.]), 286.);
-        assert_eq!(height(&[26., 468.]), 520.);
+        let pane = Rect::new(0., 0., 800., 520.);
+        let layout = Layout::new(pane, &style);
+        assert_eq!(layout.overlay_height(false), 286.);
+        assert_eq!(layout.overlay_height(true), 520.);
         style.area_ratio = 1.;
+        assert_eq!(Layout::new(pane, &style).overlay_height(false), 520.);
         assert_eq!(
-            Layout::new(520., &style).overlay_height([0.].into_iter()),
-            520.
-        );
-        assert_eq!(
-            Layout::new(10., &style).overlay_height([0.].into_iter()),
+            Layout::new(Rect::new(0., 0., 32., 10.), &style).overlay_height(false),
             10.
         );
     }
 
     #[test]
     fn simultaneous_live_messages_have_stable_distinct_strips() {
-        let layout = Layout {
-            font: 18.,
-            line: 26.,
-            rows: 8,
-            height: 400.,
-            duration: 8.,
+        let layout = Layout::new(Rect::new(0., 0., 800., 400.), &Style::default());
+        let messages = [
+            message(5., DanmakuMode::Reverse, "第一条"),
+            message(5., DanmakuMode::Reverse, "第二条"),
+            message(5., DanmakuMode::Bottom, "底部"),
+        ];
+        let mut scene = Scene::default();
+        scene.arrange(layout, messages.iter(), |_, _| 100.);
+        assert_eq!(scene.active.len(), 3);
+        let first = &scene.active[0];
+        assert_eq!(first.x(800., 100., 7.), 125.);
+        assert!(first.top >= raster::stroke_radius(first.font_size));
+        assert_eq!(scene.active[1].top, first.top + 26.);
+        assert_eq!(scene.active[2].top, first.top + 348.);
+        let second_top = scene.active[1].top;
+        assert!(!scene.active[2].scrolling());
+        let revision = scene.revision;
+        scene.arrange(layout, messages.iter(), |_, _| panic!("already measured"));
+        assert_eq!(scene.revision, revision);
+        scene.arrange(layout, messages[1..].iter(), |_, _| {
+            panic!("already measured")
+        });
+        assert_eq!(scene.active.len(), 3);
+        assert_eq!(scene.active[1].top, second_top);
+        scene.seconds = 9.;
+        scene.expire();
+        assert_eq!(scene.active.len(), 2);
+        scene.seconds = 13.;
+        scene.expire();
+        assert!(!scene.visible());
+    }
+
+    #[test]
+    fn saturated_lanes_do_not_shape_every_incoming_message() {
+        let layout = Layout::new(Rect::new(0., 0., 800., 26.), &Style::default());
+        let mut scene = Scene::default();
+        let first = message(0., DanmakuMode::Scroll, "first");
+        scene.arrange(layout, [&first].into_iter(), |_, _| 100.);
+        let burst: Vec<_> = (0..500)
+            .map(|n| message(0.1, DanmakuMode::Scroll, &n.to_string()))
+            .collect();
+        scene.arrange(layout, burst.iter(), |_, _| panic!("entrance is occupied"));
+        assert_eq!(scene.active.len(), 1);
+        assert_eq!(scene.active[0].text.as_ref(), "first");
+    }
+
+    #[test]
+    fn a_rejected_strip_cannot_reappear_halfway_across_the_screen() {
+        let layout = Layout::new(Rect::new(0., 0., 800., 26.), &Style::default());
+        let messages = [
+            message(0., DanmakuMode::Scroll, "short"),
+            message(1., DanmakuMode::Scroll, "long"),
+            message(2., DanmakuMode::Reverse, "reverse"),
+            message(3., DanmakuMode::Scroll, "next"),
+        ];
+        let mut scene = Scene::default();
+        scene.arrange(layout, messages.iter(), |_, text| {
+            if text == "long" { 400. } else { 60. }
+        });
+        assert_eq!(scene.active.len(), 2);
+        assert_eq!(scene.active[1].text.as_ref(), "next");
+        scene.seconds = 8.;
+        scene.expire();
+        scene.arrange(layout, messages[1..].iter(), |_, _| {
+            panic!("already considered")
+        });
+        assert_eq!(scene.active.len(), 1);
+        assert_eq!(scene.active[0].text.as_ref(), "next");
+    }
+
+    #[test]
+    fn irregular_sampling_and_late_delivery_keep_scrolling_continuous() {
+        let start = Instant::now();
+        let mut status = PlayerStatus {
+            phase: PlaybackPhase::Playing,
+            sampled_at: Some(start),
+            time_pos: 10.,
+            ..PlayerStatus::default()
         };
-        let mut item = Danmaku {
-            id: 0,
-            time: 5.,
-            mode: DanmakuMode::Reverse,
-            font_size: 25,
-            color: 0xffffff,
-            likes: 0,
-            mid_hash: None,
-            text: "第一条".into(),
+        let mut scene = Scene::default();
+        let mut previous = 10.;
+        for frame in 1..=120 {
+            let at = start + Duration::from_millis(frame * 16);
+            if frame % 5 == 0 {
+                let sampled = at - Duration::from_millis(28);
+                status.sampled_at = Some(sampled);
+                status.time_pos = 10. + (sampled - start).as_secs_f64();
+                if frame == 25 {
+                    status.time_pos += 0.7;
+                }
+            }
+            let now = scene.advance(&status, at);
+            assert!(
+                (0.014..0.018).contains(&(now - previous)),
+                "frame {frame}: {previous} -> {now}"
+            );
+            previous = now;
+        }
+        assert!((previous - 11.92).abs() < 0.012);
+    }
+
+    #[test]
+    fn pause_buffering_and_short_seeks_are_distinct_from_clock_drift() {
+        let start = Instant::now();
+        let mut status = PlayerStatus {
+            phase: PlaybackPhase::Playing,
+            sampled_at: Some(start),
+            time_pos: 5.,
+            ..PlayerStatus::default()
         };
-        let first = layout.place(&item, 5.).expect("reverse message");
-        assert!(first.reverse && first.scroll && first.lane < layout.rows);
-        let uid = first.uid;
-        assert_eq!(layout.place(&item, 6.).map(|p| p.uid), Some(uid));
-        item.text = "第二条".into();
-        assert_ne!(layout.place(&item, 6.).map(|p| p.uid), Some(uid));
-        item.mode = DanmakuMode::Bottom;
-        let bottom = layout.place(&item, 8.99).expect("fixed message");
-        assert!(!bottom.scroll && bottom.top > 0.);
-        assert!(layout.place(&item, 9.).is_none());
+        let mut scene = Scene::default();
+        let at = start + Duration::from_millis(80);
+        assert_eq!(scene.advance(&status, at), 5.08);
+        status.phase = PlaybackPhase::Buffering;
+        assert_eq!(scene.advance(&status, at), 5.08);
+        status.paused = true;
+        status.phase = PlaybackPhase::Playing;
+        let later = at + Duration::from_secs(2);
+        assert_eq!(scene.advance(&status, later), 5.08);
+        status.seek_id += 1;
+        status.time_pos = 4.9;
+        assert_eq!(scene.advance(&status, later), 4.9);
+        status.paused = false;
+        status.sampled_at = Some(later);
+        status.clock_speed = 0.;
+        assert_eq!(scene.advance(&status, later), 4.9);
+        let later = later + Duration::from_millis(290);
+        assert_eq!(scene.advance(&status, later), 4.9);
+        status.sampled_at = Some(later);
+        status.clock_speed = 2.;
+        assert_eq!(scene.advance(&status, later), 4.9);
+        assert_eq!(
+            scene.advance(&status, later + Duration::from_millis(50)),
+            5.
+        );
+        status.stream_id += 1;
+        status.time_pos = 1.;
+        status.sampled_at = Some(later + Duration::from_millis(50));
+        assert_eq!(
+            scene.advance(&status, later + Duration::from_millis(50)),
+            1.
+        );
     }
 }

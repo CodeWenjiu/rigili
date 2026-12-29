@@ -8,7 +8,7 @@ use rigili_bilibili::{
     ApiError, Client, MessageCursor, MessageFeed, MessageFeedItem, MessageSessions, MessageUserInfo,
 };
 
-use crate::{Action, Covers, Job, Target, account::profile_avatar};
+use crate::{Action, Covers, Job, Target, account::profile_avatar, tooltip::Hint};
 
 #[derive(Default)]
 pub(crate) struct Messages {
@@ -133,6 +133,10 @@ impl Messages {
     pub(crate) fn confirming_discard(&self, ui: &Ui<'_>) -> bool {
         self.account
             .is_some_and(|account| ui.is_dialog_open(discard_key(account)))
+    }
+
+    pub(crate) fn composing(&self) -> bool {
+        self.composer.is_some()
     }
 
     pub(crate) fn reload(&mut self) {
@@ -498,7 +502,7 @@ impl Row {
                     });
                 });
                 if response.hovered() {
-                    ui.tooltip(&response, &self.preview);
+                    response.hint(ui, &self.preview);
                     if self.mid.is_some() {
                         ui.set_cursor(CursorIcon::Pointer);
                     }
@@ -641,6 +645,10 @@ impl Composer {
                 });
         });
         let discard = discard_key(account);
+        if crate::back::dialog(ui, discard) {
+            return false;
+        }
+        cancel |= !sending && crate::back::pressed(ui);
         if cancel && !self.draft.trim().is_empty() {
             ui.open_dialog(discard);
             cancel = false;
@@ -1090,7 +1098,7 @@ mod tests {
     }
 
     #[test]
-    fn minimum_panel_keeps_multiline_draft_through_refresh_and_escape() -> anyhow::Result<()> {
+    fn minimum_panel_keeps_multiline_draft_through_refresh_and_back() -> anyhow::Result<()> {
         let mut view = View::offline(true)?;
         let sessions = serde_json::from_value(json!({"session_list": [{"talker_id": 2}]}))?;
         view.messages.tabs[0].append(session_page(sessions, vec![]));
@@ -1145,9 +1153,14 @@ mod tests {
         panel_control(&ctx, "继续编辑", false);
         ctx.input.push_shortcut(Shortcut::new(cpui::Key::Escape));
         ctx.frame(&mut target, &mut view);
+        assert!(view.confirming);
+        check_draft(&view);
+        ctx.input.push_shortcut(Shortcut::new('b'));
+        ctx.frame(&mut target, &mut view);
         assert!(!view.confirming);
         check_draft(&view);
-        click(&mut ctx, &mut target, &mut view, "取消");
+        ctx.input.push_shortcut(Shortcut::new('b'));
+        ctx.frame(&mut target, &mut view);
         assert!(view.confirming);
         click(&mut ctx, &mut target, &mut view, "丢弃草稿");
         assert!(!view.confirming && view.messages.composer.is_none());

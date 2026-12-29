@@ -7,6 +7,7 @@ use crate::{
     Action, Covers, Job, Target,
     account::profile_avatar,
     feed::{self, Card, CardRow, Feed},
+    tooltip::Hint,
 };
 
 #[derive(Default)]
@@ -195,13 +196,16 @@ impl Feature {
             .items_center()
             .gap(12)
             .children(|ui| {
-                let (_, response) = ui
+                let (description, response) = ui
                     .row()
                     .w_fill()
                     .min_w(0)
                     .items_center()
                     .gap(12)
                     .children_with_response(|ui| user(ui, covers, &self.owner, true));
+                if let Some((label, text)) = description {
+                    label.hint_for(ui, &response, text);
+                }
                 pointer(ui, &response);
                 if response.clicked() || response.middle_clicked() {
                     return Some(Action::Open(Target::Space(self.mid)));
@@ -216,28 +220,25 @@ impl Feature {
                     ..t
                 };
                 ui.with_theme(theme, |ui| {
-                    let button = match self.follow {
-                        Follow::Failed => ui.button("重试关注状态").ghost(),
-                        Follow::Ready(true) | Follow::Saving(true) => ui
-                            .button("已关注")
-                            .icon(IconName::Check)
-                            .w(84)
-                            .tooltip("取消关注"),
-                        _ => ui
-                            .button("关注")
-                            .icon(IconName::Plus)
-                            .w(84)
-                            .primary()
-                            .tooltip("关注 TA"),
+                    let followed =
+                        matches!(self.follow, Follow::Ready(true) | Follow::Saving(true));
+                    let button = if self.follow == Follow::Failed {
+                        ui.button("重试关注状态").ghost()
+                    } else if followed {
+                        ui.button("已关注").icon(IconName::Check).w(84)
+                    } else {
+                        ui.button("关注").icon(IconName::Plus).w(84).primary()
                     };
                     let busy = matches!(self.follow, Follow::Loading | Follow::Saving(_));
-                    button.loading(busy).disabled(busy).clicked().then_some(
-                        if self.follow == Follow::Guest {
-                            Action::Account
-                        } else {
-                            Action::SearchFollow(self.mid)
-                        },
-                    )
+                    let button = button.loading(busy).disabled(busy).response();
+                    if followed {
+                        button.hint(ui, "取消关注");
+                    }
+                    button.clicked().then_some(if self.follow == Follow::Guest {
+                        Action::Account
+                    } else {
+                        Action::SearchFollow(self.mid)
+                    })
                 })
             })
     }
@@ -263,9 +264,14 @@ impl Feature {
     }
 }
 
-fn user(ui: &mut Ui<'_>, covers: &mut Covers, card: &Card, featured: bool) {
+fn user<'a>(
+    ui: &mut Ui<'_>,
+    covers: &mut Covers,
+    card: &'a Card,
+    featured: bool,
+) -> Option<(Response, &'a str)> {
     let Some(CardRow::User { level, description }) = card.row.as_deref() else {
-        return;
+        return None;
     };
     let t = ui.theme();
     profile_avatar(ui, covers, &card.title, &card.cover, 64.);
@@ -294,7 +300,7 @@ fn user(ui: &mut Ui<'_>, covers: &mut Covers, card: &Card, featured: bool) {
                 }
             });
             if featured {
-                ui.row().w_fill().items_center().gap(16).children(|ui| {
+                let label = ui.row().w_fill().items_center().gap(16).children(|ui| {
                     ui.text(&card.subtitle)
                         .text_size(12)
                         .line_height(18)
@@ -305,8 +311,9 @@ fn user(ui: &mut Ui<'_>, covers: &mut Covers, card: &Card, featured: bool) {
                         .text_size(12)
                         .muted()
                         .truncate()
-                        .tooltip(description);
+                        .response()
                 });
+                Some((label, description.as_str()))
             } else {
                 for line in [&card.subtitle, description] {
                     ui.text(line)
@@ -316,8 +323,9 @@ fn user(ui: &mut Ui<'_>, covers: &mut Covers, card: &Card, featured: bool) {
                         .muted()
                         .truncate();
                 }
+                None
             }
-        });
+        })
 }
 
 fn pointer(ui: &mut Ui<'_>, response: &Response) {

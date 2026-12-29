@@ -6,6 +6,7 @@ use tokio::sync::Semaphore;
 use crate::{ApiError, http::USER_AGENT};
 
 const MAX_BYTES: usize = 512 * 1024;
+const MAX_PICTURE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 2;
 
 /// Cookie-free, size-limited downloads from the public cover CDN.
@@ -48,6 +49,15 @@ impl PublicImageClient {
 
     /// Accepts an HTTPS image URL, for example the result of [`crate::thumbnail`].
     pub async fn fetch(&self, url: &str) -> Result<Vec<u8>, ApiError> {
+        self.fetch_limited(url, MAX_BYTES).await
+    }
+
+    /// Downloads an original comment image of up to 8 MiB from the public CDN.
+    pub async fn fetch_picture(&self, url: &str) -> Result<Vec<u8>, ApiError> {
+        self.fetch_limited(url, MAX_PICTURE_BYTES).await
+    }
+
+    async fn fetch_limited(&self, url: &str, limit: usize) -> Result<Vec<u8>, ApiError> {
         let url = Url::parse(url)
             .ok()
             .filter(allowed)
@@ -66,12 +76,12 @@ impl PublicImageClient {
             return Err(ApiError::Status(response.status()));
         }
         let length = response.content_length().unwrap_or(0);
-        if length > MAX_BYTES as u64 {
+        if length > limit as u64 {
             return Err(too_large());
         }
         let mut bytes = Vec::with_capacity(length as usize);
         while let Some(chunk) = response.chunk().await? {
-            append_chunk(&mut bytes, &chunk)?;
+            append_chunk(&mut bytes, &chunk, limit)?;
         }
         Ok(bytes)
     }
@@ -92,8 +102,8 @@ fn too_large() -> ApiError {
     ApiError::InvalidResponse("图片超过大小限制".into())
 }
 
-fn append_chunk(bytes: &mut Vec<u8>, chunk: &[u8]) -> Result<(), ApiError> {
-    if chunk.len() > MAX_BYTES - bytes.len() {
+fn append_chunk(bytes: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<(), ApiError> {
+    if bytes.len().saturating_add(chunk.len()) > limit {
         return Err(too_large());
     }
     bytes.extend_from_slice(chunk);
@@ -108,6 +118,7 @@ mod tests {
     fn restricts_initial_and_redirect_targets() -> Result<(), Box<dyn std::error::Error>> {
         for url in ["//i1.hdslb.com/a", "http://i2.hdslb.com/b", "bfs/archive/c"] {
             assert!(allowed(&Url::parse(&crate::thumbnail(url, 320))?));
+            assert!(allowed(&Url::parse(&crate::original_image(url))?));
         }
         for url in [
             "http://i0.hdslb.com/a",
@@ -123,12 +134,15 @@ mod tests {
     }
 
     #[test]
-    fn enforces_limit_across_chunks_without_content_length() -> Result<(), ApiError> {
-        let mut bytes = Vec::with_capacity(MAX_BYTES);
-        bytes.resize(MAX_BYTES - 1, 0);
-        append_chunk(&mut bytes, &[1])?;
-        assert!(append_chunk(&mut bytes, &[2]).is_err());
-        assert_eq!(bytes.len(), MAX_BYTES);
+    fn enforces_both_limits_across_chunks_without_content_length() -> Result<(), ApiError> {
+        for limit in [MAX_BYTES, MAX_PICTURE_BYTES] {
+            let mut bytes = Vec::with_capacity(limit);
+            bytes.resize(limit - 1, 0);
+            assert!(append_chunk(&mut bytes, &[1, 2], limit).is_err());
+            append_chunk(&mut bytes, &[1], limit)?;
+            assert!(append_chunk(&mut bytes, &[2], limit).is_err());
+            assert_eq!(bytes.len(), limit);
+        }
         Ok(())
     }
 }

@@ -9,12 +9,13 @@ use cpui::{
 use rigili_bilibili::Client;
 use rigili_player::{AudioState, PlaybackPhase, Player, PlayerStatus};
 
+use crate::tooltip::{self, Hint};
 use crate::{
     Action, Job, Target,
     comments::Comments,
     details::Details,
     info::{Group, Selection},
-    preferences::Preferences,
+    preferences::{Preferences, Style},
     queue::{Queue, Sound},
     source::{self, Source},
     timed::Timed,
@@ -35,6 +36,44 @@ pub(crate) enum Panel {
 
 const SIDEBAR_WIDTH: f32 = 340.;
 const TITLE_HEIGHT: f32 = 34.;
+pub(crate) const SIDEBAR_FOCUS_WIDTH: f32 = 2.;
+
+pub(crate) fn sidebar_card<'u, 'a>(
+    ui: &'u mut Ui<'a>,
+    outline: Option<Color>,
+) -> Container<'u, 'a> {
+    ui.column()
+        .w_fill()
+        .p(8)
+        .rounded(6)
+        .when_some(outline, |card, color| {
+            card.border(SIDEBAR_FOCUS_WIDTH, color)
+        })
+}
+
+pub(crate) fn sidebar_expand(ui: &mut Ui<'_>, subject: &str, expanded: bool) -> bool {
+    let style = cpui::Theme {
+        control_height_sm: 20.,
+        accent: Color::hex(0x00aeec),
+        accent_hover: Color::hex(0x40c5f1),
+        ..ui.theme()
+    };
+    let (label, icon) = if expanded {
+        ("收起", IconName::ChevronUp)
+    } else {
+        ("展开", IconName::ChevronDown)
+    };
+    ui.with_theme(style, |ui| {
+        ui.button(label)
+            .link()
+            .small()
+            .icon_end(icon)
+            .aria_label(format_args!("{label}{subject}"))
+            .response()
+            .hint(ui, format_args!("展开或收起{subject}  E"))
+            .clicked()
+    })
+}
 
 #[derive(Clone, Copy)]
 struct PlayerLayout {
@@ -139,12 +178,7 @@ fn narrow_window(width: f32, fullscreen: bool) -> bool {
 }
 
 fn icon(ui: &mut Ui<'_>, label: &str, name: IconName) -> bool {
-    ui.button(label)
-        .icon(name)
-        .icon_only()
-        .ghost()
-        .tooltip(label)
-        .clicked()
+    tooltip::icon(ui, label, name).clicked()
 }
 
 #[derive(Default)]
@@ -223,7 +257,7 @@ impl PanelHeader {
                                 ui.set_cursor(cpui::CursorIcon::Pointer);
                             }
                             if next == Panel::Details && (self.has_parts || self.has_related) {
-                                ui.context_menu(&response).children(|ui| {
+                                crate::back::context_menu(ui, &response, |ui| {
                                     if self.has_parts && ui.menu_item("选集").clicked() {
                                         action = Some(HeaderAction::Jump(Selection::Group(
                                             Group::Parts,
@@ -261,13 +295,11 @@ impl PanelHeader {
                         ..style
                     };
                     if ui.with_theme(clock, |ui| {
-                        ui.button(later.label())
-                            .icon(IconName::Clock)
-                            .icon_only()
-                            .ghost()
-                            .tooltip(later.label())
-                            .disabled(later.busy())
-                            .clicked()
+                        tooltip::button(ui, later.label(), IconName::Clock, |b| {
+                            b.disabled(later.busy()).response()
+                        })
+                        .hint(ui, later.label())
+                        .clicked()
                     }) {
                         action = Some(HeaderAction::Later);
                     }
@@ -275,13 +307,11 @@ impl PanelHeader {
                 if self.can_refresh
                     && matches!(panel, Panel::Details | Panel::Comments)
                     && ui.with_theme(style, |ui| {
-                        ui.button("重新加载")
-                            .icon(IconName::Refresh)
-                            .icon_only()
-                            .ghost()
-                            .tooltip("重新加载")
-                            .disabled(self.refreshing)
-                            .clicked()
+                        tooltip::button(ui, "重新加载", IconName::Refresh, |b| {
+                            b.disabled(self.refreshing).response()
+                        })
+                        .hint(ui, "重新加载")
+                        .clicked()
                     })
                 {
                     action = Some(HeaderAction::Refresh);
@@ -299,23 +329,44 @@ struct Controls {
     interacting: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlState {
+    Visible,
+    Idle,
+    Outside,
+}
+
 impl Controls {
-    fn visible(
+    fn update(
         &mut self,
         now: Instant,
         pointer: Option<(f32, f32)>,
         layout: PlayerLayout,
-        held: bool,
-    ) -> bool {
+        input: &cpui::Input,
+    ) -> ControlState {
         let pointer = pointer
             .filter(|&(x, y)| x >= 0. && x < layout.video_width && y >= 0. && y < layout.height);
         if pointer.is_none() {
             self.until = None;
-        } else if self.pointer != pointer || held {
+        } else if self.pointer != pointer
+            || input.down
+            || input.pressed
+            || input.secondary
+            || input.middle_down
+            || input.middle_pressed
+            || input.scroll != 0.
+            || input.scroll_x != 0.
+        {
             self.until = Some(now + Duration::from_secs(3));
         }
         self.pointer = pointer;
-        std::mem::take(&mut self.interacting) || self.until.is_some_and(|end| now < end)
+        if std::mem::take(&mut self.interacting) || self.until.is_some_and(|end| now < end) {
+            ControlState::Visible
+        } else if pointer.is_some() {
+            ControlState::Idle
+        } else {
+            ControlState::Outside
+        }
     }
 }
 
@@ -560,6 +611,7 @@ impl Playback {
             tokio::task::spawn_blocking(move || drop(bg));
         }
         self.reset();
+        self.video = Video::default();
         if let Some(player) = self.engine.take() {
             tokio::task::spawn_blocking(move || drop(player));
         }
@@ -658,13 +710,8 @@ impl Playback {
                 } else {
                     ("最大化", IconName::WindowMaximize)
                 };
-                if ui
-                    .button(label)
-                    .icon(name)
-                    .icon_only()
-                    .ghost()
-                    .maximize_button()
-                    .tooltip(label)
+                if tooltip::button(ui, label, name, |b| b.maximize_button().response())
+                    .hint(ui, label)
                     .clicked()
                 {
                     ui.set_window_maximized(!maximized);
@@ -697,11 +744,9 @@ impl Playback {
             if ui.shortcut_pressed(Shortcut::new('r')) {
                 return Some(Action::Reload);
             }
-            if ui.key_pressed(Key::Escape) && self.fullscreen {
-                self.fullscreen = false;
-                ui.set_fullscreen(false);
-            }
-            if ui.shortcut_pressed(Shortcut::new('f')) {
+            if ui.shortcut_pressed(Shortcut::new('f'))
+                || (self.fullscreen && crate::back::page(ui) && !self.sidebar_handles_back(ui))
+            {
                 self.toggle_fullscreen(ui);
             }
         } else {
@@ -791,19 +836,31 @@ impl Playback {
         let layout = PlayerLayout::new((width, height), self.fullscreen, expanded);
         let visible = layout.sidebar_visible();
         let video_width = layout.video_width;
+        if interactive && !live && ui.shortcut_pressed(Shortcut::new('/')) {
+            if visible && panel == Panel::Comments && self.comments.navigating() {
+                self.comments.focus_composer();
+            } else {
+                self.timed.focus_composer(ui, client);
+            }
+        }
+        let bottom_input = !live && (!visible || panel != Panel::Timed);
+        let inline = bottom_input && video_width >= 840.;
+        let composing = bottom_input && self.timed.composing();
         let seekable = !live && status.duration.is_finite() && status.duration > 0.;
         if !seekable {
             self.scrub = None;
         }
         let now = Instant::now();
-        let pointer = ui.pointer().map(|(x, y)| (x, y - (height - layout.height)));
-        let show_controls = self.controls.visible(now, pointer, layout, ui.input().down)
-            || self.scrub.is_some()
-            || status.error.is_some();
+        let pointer = ui
+            .pointer()
+            .filter(|_| interactive && ui.window_focused())
+            .map(|(x, y)| (x, y - (height - layout.height)));
+        self.controls.interacting |= composing || self.scrub.is_some() || status.error.is_some();
+        let controls = self.controls.update(now, pointer, layout, ui.input());
         let mut fullscreen = false;
         layout.body(ui).children(|ui| {
             layout.video(ui).children(|ui| {
-                fullscreen = self.video.ui(
+                let video = self.video.ui(
                     ui,
                     player,
                     &status,
@@ -811,7 +868,14 @@ impl Playback {
                     &mut self.preferences.controls.style,
                     interactive,
                 );
-                let show_controls = show_controls && !self.video.dragging_caption();
+                fullscreen = video.fullscreen;
+                if let Some((id, likes)) = video.like {
+                    self.timed.toggle_like(ui, client, id, likes);
+                }
+                let dragging = self.video.dragging_caption();
+                self.video
+                    .update_cursor(ui, controls == ControlState::Idle && !dragging);
+                let show_controls = controls == ControlState::Visible && !dragging;
                 video_indicators(ui, &status, self.video.has_frame(), show_controls);
                 if !show_controls {
                     if seekable {
@@ -846,9 +910,18 @@ impl Playback {
                             player.seek(seconds);
                         }
                     }
-                    let compact = video_width < 640.;
-                    let mut tracks = |ui: &mut Ui<'_>, controls: &mut Controls| {
-                        if controls.track(ui, "画质", &mut self.quality, &source.videos) {
+                    let compact = video_width < 700.;
+                    let mut tracks = |ui: &mut Ui<'_>,
+                                      controls: &mut Controls,
+                                      timed: &mut Timed,
+                                      style: &mut Style| {
+                        if controls.track(
+                            ui,
+                            "画质",
+                            source.quality_short_label(self.quality),
+                            &mut self.quality,
+                            &source.videos,
+                        ) {
                             self.preferences.controls.quality = source.quality_id(self.quality);
                             player.switch_video(
                                 &source.videos[self.quality].1,
@@ -857,7 +930,13 @@ impl Playback {
                                 status.paused,
                             );
                         }
-                        if controls.track(ui, "音质", &mut self.audio, &source.audios) {
+                        if controls.track(
+                            ui,
+                            "音质",
+                            source.audio_short_label(self.audio),
+                            &mut self.audio,
+                            &source.audios,
+                        ) {
                             self.preferences.controls.audio = source.audio_kind(self.audio);
                             player.replace_audio(&source.audios[self.audio].1);
                         }
@@ -865,6 +944,7 @@ impl Playback {
                             self.preferences.controls.speed = speed;
                             player.set_speed(speed);
                         }
+                        controls.interacting |= timed.subtitle_button(ui, style);
                     };
                     ui.row().w_fill().items_center().gap(4).children(|ui| {
                         play_button(ui, player, &status);
@@ -880,23 +960,25 @@ impl Playback {
                             .text_size(if compact { 12 } else { 14 })
                             .muted();
                         }
-                        if video_width >= 840. && !(visible && panel == Panel::Timed) && !live {
-                            ui.row()
-                                .w_fill()
-                                .min_w(0)
-                                .px(12)
-                                .gap(6)
-                                .items_center()
-                                .children(|ui| {
-                                    self.controls.interacting |=
-                                        self.timed.bar(ui, client, source, status.time_pos);
-                                });
-                        } else {
-                            ui.spacer();
+                        let bar = self.timed.bar(
+                            ui,
+                            &mut self.preferences.controls.style,
+                            inline.then_some((client, source, status.time_pos)),
+                        );
+                        self.controls.interacting |= bar.interacting;
+                        if bar.show_list {
+                            expanded = true;
+                            panel = Panel::Timed;
+                            ui.request_repaint();
                         }
                         self.controls.interacting |= volume_button(ui, player, &status);
                         if !compact {
-                            tracks(ui, &mut self.controls);
+                            tracks(
+                                ui,
+                                &mut self.controls,
+                                &mut self.timed,
+                                &mut self.preferences.controls.style,
+                            );
                         }
                         if !live && source.parts.len() > 1 && icon(ui, "选集", IconName::List) {
                             expanded = true;
@@ -905,14 +987,6 @@ impl Playback {
                                 browser.jump(Selection::Group(Group::Parts, None));
                             }
                         }
-                        self.controls.interacting |= panel_buttons(
-                            ui,
-                            &mut self.timed,
-                            &mut panel,
-                            &mut expanded,
-                            live,
-                            visible,
-                        );
                         let (label, name) = if self.fullscreen {
                             ("退出全屏  F", IconName::Shrink)
                         } else {
@@ -926,7 +1000,17 @@ impl Playback {
                             .gap(4)
                             .items_center()
                             .justify_center()
-                            .children(|ui| tracks(ui, &mut self.controls));
+                            .children(|ui| {
+                                tracks(
+                                    ui,
+                                    &mut self.controls,
+                                    &mut self.timed,
+                                    &mut self.preferences.controls.style,
+                                )
+                            });
+                    }
+                    if composing && !inline {
+                        self.timed.composer_row(ui, client, source, status.time_pos);
                     }
                 });
             });
@@ -987,11 +1071,19 @@ impl Playback {
                         None => {}
                     }
                     match panel {
-                        Panel::Style => self.preferences.controls.style.ui(
-                            ui,
-                            &mut self.timed.danmaku,
-                            &mut self.timed.subtitles,
-                        ),
+                        Panel::Style => ui
+                            .scroll()
+                            .w_fill()
+                            .h_fill()
+                            .scrollbar_gutter()
+                            .p(12)
+                            .gap(8)
+                            .children(|ui| {
+                                ui.switch(&mut self.timed.danmaku, "直播弹幕")
+                                    .response()
+                                    .hint(ui, "切换弹幕  D");
+                                self.preferences.controls.style.danmaku_sliders(ui);
+                            }),
                         Panel::Comments => {
                             if let Some(target) = self.comments.ui(
                                 ui,
@@ -1073,6 +1165,19 @@ impl Playback {
         self.retry_after = Some(Instant::now() + Duration::from_secs(1));
     }
 
+    fn sidebar_handles_back(&self, ui: &Ui<'_>) -> bool {
+        let size = ui.window_size();
+        let expanded = self.sidebar.visible(narrow_window(size.0, self.fullscreen));
+        self.engine.is_some()
+            && !matches!(self.queue.current(), Some(Target::Live(_)))
+            && PlayerLayout::new(size, self.fullscreen, expanded).sidebar_visible()
+            && match self.panel {
+                Panel::Comments => self.comments.handles_back(),
+                Panel::Details if self.details.picking() => true,
+                panel => self.queue.navigating(panel),
+            }
+    }
+
     fn toggle_fullscreen(&mut self, ui: &mut Ui<'_>) {
         self.fullscreen = !self.fullscreen;
         self.controls.pointer = None;
@@ -1120,16 +1225,11 @@ impl Playback {
         if key('d') {
             self.timed.danmaku = !self.timed.danmaku;
         }
-        if key('t') {
+        if key('t') && self.timed.has_subtitles() {
             self.timed.subtitles = !self.timed.subtitles;
         }
         if *expanded && self.panel == Panel::Details && key('e') {
             self.details.expanded_description = !self.details.expanded_description;
-        }
-        if key('/') && !matches!(self.queue.current(), Some(Target::Live(_))) {
-            *expanded = true;
-            self.panel = Panel::Comments;
-            self.comments.focus_composer();
         }
         if *expanded
             && self.panel == Panel::Comments
@@ -1148,7 +1248,7 @@ impl Playback {
 
     pub(crate) fn paint(&self, frame: &mut Frame<'_>, rect: Rect) {
         self.video
-            .paint(frame, rect, &self.timed, &self.preferences.controls.style);
+            .paint(frame, rect, &self.preferences.controls.style);
     }
 }
 
@@ -1356,13 +1456,7 @@ fn volume_button(ui: &mut Ui<'_>, player: &Player, status: &PlayerStatus) -> boo
     } else {
         ("静音  M", IconName::VolumeHigh)
     };
-    let button = ui
-        .button(label)
-        .icon(name)
-        .icon_only()
-        .ghost()
-        .tooltip(label)
-        .response();
+    let button = tooltip::button(ui, label, name, |b| b.response());
     if button.clicked() {
         player.set_muted(!status.muted);
     }
@@ -1385,66 +1479,6 @@ fn volume_button(ui: &mut Ui<'_>, player: &Player, status: &PlayerStatus) -> boo
         .is_some()
 }
 
-fn panel_buttons(
-    ui: &mut Ui<'_>,
-    timed: &mut Timed,
-    panel: &mut Panel,
-    expanded: &mut bool,
-    live: bool,
-    visible: bool,
-) -> bool {
-    let settings = ui
-        .button("弹幕与字幕")
-        .icon(IconName::Settings)
-        .icon_only()
-        .ghost()
-        .tooltip("弹幕与字幕")
-        .response();
-    let open = ui.popover(&settings).side(Side::Top).w(188).children(|ui| {
-        ui.switch(&mut timed.danmaku, "弹幕  D");
-        if !live {
-            ui.switch(&mut timed.subtitles, "字幕  T");
-        }
-        for (next, text) in [
-            (
-                Panel::Timed,
-                if live {
-                    "直播弹幕"
-                } else {
-                    "弹幕与字幕"
-                },
-            ),
-            (
-                Panel::Style,
-                if live {
-                    "弹幕样式"
-                } else {
-                    "弹幕样式与字幕位置"
-                },
-            ),
-        ] {
-            if ui.button(text).ghost().w_fill().clicked() {
-                *expanded = true;
-                *panel = next;
-                ui.close_popover();
-            }
-        }
-    });
-    if !visible && !live && icon(ui, "评论  C", IconName::MessageCircle) {
-        *panel = Panel::Comments;
-        *expanded = true;
-    }
-    let (label, name) = if visible {
-        ("收起侧栏  P", IconName::PanelRightCollapsed)
-    } else {
-        ("展开侧栏  P", IconName::PanelRight)
-    };
-    if icon(ui, label, name) {
-        *expanded = !visible;
-    }
-    open.is_some()
-}
-
 fn toggle(player: &Player, status: &PlayerStatus) {
     if status.phase == PlaybackPhase::Ended {
         player.restart();
@@ -1458,6 +1492,7 @@ impl Controls {
         &mut self,
         ui: &mut Ui<'_>,
         label: &str,
+        short_label: Option<&str>,
         selected: &mut usize,
         tracks: &[(String, String)],
     ) -> bool {
@@ -1467,28 +1502,28 @@ impl Controls {
         let Some((current, _)) = tracks.get(*selected) else {
             return false;
         };
-        let trigger = ui
-            .button(current)
-            .ghost()
-            .w(96)
-            .aria_label(label)
-            .tooltip(label)
-            .response();
+        let visible = short_label.unwrap_or(current);
+        let trigger = ui.button(visible).ghost().aria_label(label).response();
+        if visible != current {
+            trigger.hint(ui, format_args!("{label} · {current}"));
+        }
         let mut changed = false;
-        let menu = ui.popover(&trigger).side(Side::Top).w(186).children(|ui| {
-            for (index, (name, _)) in tracks.iter().enumerate() {
-                if ui
-                    .button(name)
-                    .w_fill()
-                    .ghost()
-                    .when(index == *selected, |b| b.icon(IconName::Check))
-                    .clicked()
-                {
-                    changed = *selected != index;
-                    *selected = index;
-                    ui.close_popover();
+        let menu = crate::back::popup(ui, |ui| {
+            ui.popover(&trigger).side(Side::Top).children(|ui| {
+                for (index, (name, _)) in tracks.iter().enumerate() {
+                    if ui
+                        .button(name)
+                        .w_fill()
+                        .ghost()
+                        .when(index == *selected, |b| b.icon(IconName::Check))
+                        .clicked()
+                    {
+                        changed = *selected != index;
+                        *selected = index;
+                        ui.close_popover();
+                    }
                 }
-            }
+            })
         });
         self.interacting |= menu.is_some();
         changed
@@ -1498,25 +1533,25 @@ impl Controls {
         let trigger = ui
             .button(format_args!("{current}×"))
             .ghost()
-            .w(60)
             .aria_label("倍速")
-            .tooltip("倍速")
             .response();
         let mut speed = None;
-        let menu = ui.popover(&trigger).side(Side::Top).w(108).children(|ui| {
-            for value in SPEEDS {
-                if ui
-                    .button(format_args!("{value}×"))
-                    .w_fill()
-                    .small()
-                    .ghost()
-                    .when(value == current, |b| b.icon(IconName::Check))
-                    .clicked()
-                {
-                    speed = Some(value);
-                    ui.close_popover();
+        let menu = crate::back::popup(ui, |ui| {
+            ui.popover(&trigger).side(Side::Top).w(108).children(|ui| {
+                for value in SPEEDS {
+                    if ui
+                        .button(format_args!("{value}×"))
+                        .w_fill()
+                        .small()
+                        .ghost()
+                        .when(value == current, |b| b.icon(IconName::Check))
+                        .clicked()
+                    {
+                        speed = Some(value);
+                        ui.close_popover();
+                    }
                 }
-            }
+            })
         });
         self.interacting |= menu.is_some();
         speed
@@ -1530,6 +1565,40 @@ fn clock(seconds: f64) -> String {
     } else {
         format!("{:02}:{:02}", t / 60, t % 60)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn assert_sidebar_card_focus(
+    screen: &cpui::Offscreen,
+    scale: f32,
+) -> std::ops::Range<f64> {
+    let shot = screen.snapshot();
+    let width = shot.width as usize;
+    let rows = shot.pixels.chunks_exact(width);
+    let edges: Vec<_> = rows
+        .clone()
+        .enumerate()
+        .filter_map(|(y, row)| {
+            row[width / 4..width * 3 / 4]
+                .iter()
+                .all(|p| p & 0xffffff == 0xfb7299)
+                .then_some(y)
+        })
+        .collect();
+    let thickness = (2. * scale).floor() as usize;
+    assert_eq!(edges.len(), 2 * thickness, "{scale}× focus thickness");
+    let top = edges[0];
+    let bottom = edges[edges.len() - 1] + 1;
+    assert_eq!(edges[thickness - 1] + 1, top + thickness);
+    assert_eq!(edges[thickness], bottom - thickness);
+    let corner = (6. * scale).ceil() as usize;
+    let left = (16. * scale) as usize + 1;
+    assert!(bottom > top + 2 * corner);
+    for row in rows.take(bottom - corner - 1).skip(top + corner + 1) {
+        assert_eq!(row[left] & 0xffffff, 0xfb7299, "{scale}× left");
+        assert_eq!(row[width - 1 - left] & 0xffffff, 0xfb7299, "{scale}× right");
+    }
+    top as f64 / f64::from(scale)..bottom as f64 / f64::from(scale)
 }
 
 #[cfg(test)]
@@ -1708,22 +1777,56 @@ mod tests {
 
     #[test]
     fn controls_follow_video_activity_and_stay_visible_during_interaction() {
+        use ControlState::{Idle, Outside, Visible};
         let now = Instant::now();
-        let later = now + Duration::from_secs(4);
+        let later = now + Duration::from_secs(3);
         for fullscreen in [false, true] {
             let layout = PlayerLayout::new((1120., 760.), fullscreen, true);
             let mut controls = Controls::default();
+            let mut input = cpui::Input::default();
             let inside = Some((200., 350.));
             let outside = Some((900., 350.));
-            assert!(!controls.visible(now, outside, layout, false));
-            assert!(controls.visible(now, inside, layout, false));
-            assert!(!controls.visible(later, inside, layout, false));
-            assert!(controls.visible(later, inside, layout, true));
-            assert!(!controls.visible(later, outside, layout, false));
-            assert!(controls.visible(later, inside, layout, false));
+            assert_eq!(controls.update(now, outside, layout, &input), Outside);
+            assert_eq!(controls.update(now, inside, layout, &input), Visible);
+            assert_eq!(controls.update(later, inside, layout, &input), Idle);
+            input.down = true;
+            assert_eq!(controls.update(later, inside, layout, &input), Visible);
+            input.down = false;
+            assert_eq!(controls.update(later, outside, layout, &input), Outside);
+            assert_eq!(controls.update(later, inside, layout, &input), Visible);
             controls.interacting = true;
-            assert!(controls.visible(later, None, layout, false));
-            assert!(!controls.visible(later, None, layout, false));
+            assert_eq!(controls.update(later, None, layout, &input), Visible);
+            assert_eq!(controls.update(later, None, layout, &input), Outside);
+        }
+    }
+
+    #[test]
+    fn idle_cursor_wakes_on_motion_and_scroll_and_never_hides_outside_video() {
+        use ControlState::{Idle, Outside, Visible};
+        let layout = PlayerLayout::new((1120., 760.), false, true);
+        let mut controls = Controls::default();
+        let mut input = cpui::Input::default();
+        let start = Instant::now();
+        let delay = Duration::from_secs(3);
+        let origin = Some((200., 350.));
+        let moved = Some((201., 350.));
+        assert_eq!(controls.update(start, origin, layout, &input), Visible);
+        assert_eq!(controls.update(start + delay, origin, layout, &input), Idle);
+        assert_eq!(
+            controls.update(start + delay, moved, layout, &input),
+            Visible
+        );
+        let later = start + delay * 2;
+        assert_eq!(controls.update(later, moved, layout, &input), Idle);
+        input.scroll = -1.;
+        assert_eq!(controls.update(later, moved, layout, &input), Visible);
+        input.scroll = 0.;
+        for outside in [None, Some((42., -1.)), Some((layout.video_width, 12.))] {
+            assert_eq!(controls.update(later, outside, layout, &input), Outside);
+            assert_eq!(
+                controls.update(later + delay, outside, layout, &input),
+                Outside
+            );
         }
     }
 
@@ -1823,7 +1926,7 @@ mod tests {
         assert!(bounds("UP")?.x1 < bounds("LV6")?.x0);
         let thumb = bounds("查看评论图片")?;
         assert!(
-            (thumb.x0 - 1130.).abs() <= 1. && (thumb.y0 - 285.).abs() <= 2.,
+            (thumb.x0 - 1138.).abs() <= 1. && (thumb.y0 - 285.).abs() <= 2.,
             "{thumb:?}"
         );
         assert!((thumb.x1 - thumb.x0 - 240.).abs() <= 1.);
@@ -2126,6 +2229,9 @@ mod tests {
         assert!(app.playback.seconds().is_some_and(|time| time > start));
         ctx.input.push_shortcut(Shortcut::new(Key::Escape));
         ctx.frame(&mut wide, &mut app);
+        assert!(app.player_help);
+        ctx.input.push_shortcut(Shortcut::new('b'));
+        ctx.frame(&mut wide, &mut app);
         assert!(!app.player_help);
         assert_eq!(app.playback.queue.id(), first);
         let before = app.playback.seconds().unwrap_or_default();
@@ -2153,6 +2259,356 @@ mod tests {
                 .is_some_and(|time| time >= after - 0.1)
         );
         app.playback.close();
+        Ok(())
+    }
+
+    fn offline_player() -> anyhow::Result<crate::Desktop> {
+        let mut app = crate::Desktop::with_state(
+            Client::with_data_dir(None)?,
+            crate::Navigation::default(),
+            Playback::default(),
+        )?;
+        app.client.set_cookies([("DedeUserID".into(), "42".into())]);
+        app.windows = crate::Windows::local_file();
+        app.playback.open(Target::Episode(1), false);
+        app.playback.engine = Some(Player::new_software());
+        app.playback.source = Some(Source {
+            cid: 1,
+            videos: vec![("1080P60".into(), String::new()), Default::default()],
+            audios: vec![("杜比全景声".into(), String::new()), Default::default()],
+            parts: vec![
+                ("上".into(), Target::Episode(1)),
+                ("下".into(), Target::Episode(2)),
+            ],
+            subtitles: Some(rigili_bilibili::SubtitleInfo {
+                subtitles: vec![rigili_bilibili::SubtitleTrack {
+                    lan_doc: "中文（简体）".into(),
+                    subtitle_url: "//i0.hdslb.com/sub".into(),
+                    ..Default::default()
+                }],
+            }),
+            ..Default::default()
+        });
+        Ok(app)
+    }
+
+    #[test]
+    fn slash_writes_danmaku_unless_navigating_visible_comments() -> anyhow::Result<()> {
+        let mut app = offline_player()?;
+        app.playback.comments = Comments::fixture(&mut app.covers)?;
+        app.playback.timed.danmaku = false;
+        let source = app
+            .playback
+            .source
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing source"))?;
+        source.aid = 7;
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(1418., 720., 1.)?;
+        ctx.frame(&mut screen, &mut app);
+        let mut press = |key, expected: Option<&str>| {
+            ctx.input.push_shortcut(key);
+            ctx.frame(&mut screen, &mut app);
+            ctx.frame(&mut screen, &mut app);
+            let tree = ctx.accessibility();
+            let focused = tree.nodes.iter().find(|(id, _)| *id == tree.focus);
+            assert_eq!(focused.and_then(|(_, node)| node.placeholder()), expected);
+        };
+        let slash = Shortcut::new('/');
+        let esc = Shortcut::new(Key::Escape);
+        let danmaku = Some("发一条弹幕，回车发送");
+        let comment = Some("发一条友善的评论");
+        press(slash, danmaku);
+        press(esc, None);
+        press(Shortcut::new('c'), None);
+        press(slash, danmaku);
+        press(esc, None);
+        press(Shortcut::new('i'), None);
+        press(slash, comment);
+        press(esc, None);
+        press(Shortcut::new('p'), None);
+        press(slash, danmaku);
+        assert!(app.playback.panel == Panel::Comments);
+        assert!(!app.playback.sidebar.visible(false));
+        Ok(())
+    }
+
+    #[test]
+    fn slash_reaches_the_danmaku_editor_without_a_visible_control_bar() -> anyhow::Result<()> {
+        for (width, panel) in [
+            (720., Panel::Details),
+            (1120., Panel::Playlist),
+            (1180., Panel::Timed),
+            (1418., Panel::Details),
+        ] {
+            let mut app = offline_player()?;
+            app.playback
+                .sidebar
+                .set_visible(narrow_window(width, false), true);
+            app.playback.panel = panel;
+            let mut ctx = cpui::Context::new(crate::theme());
+            let mut screen = cpui::Offscreen::new(width, 540., 1.)?;
+            ctx.frame(&mut screen, &mut app);
+            for text in ["/", "测试", "/"] {
+                if text == "/" {
+                    ctx.input.push_shortcut(Shortcut::new('/'));
+                }
+                ctx.input.text = text.into();
+                ctx.frame(&mut screen, &mut app);
+                ctx.frame(&mut screen, &mut app);
+            }
+            let tree = ctx.accessibility();
+            let input = tree
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == tree.focus)
+                .map(|(_, node)| node)
+                .ok_or_else(|| anyhow::anyhow!("missing focus"))?;
+            assert_eq!(input.value(), Some("测试/"));
+            let bounds = input
+                .bounds()
+                .ok_or_else(|| anyhow::anyhow!("missing input"))?;
+            assert!(
+                bounds.x1 > bounds.x0
+                    && bounds.y1 > bounds.y0
+                    && bounds.y0 >= 0.
+                    && bounds.y1 <= 540.
+            );
+            assert_eq!(
+                panel == Panel::Timed,
+                bounds.x0 >= f64::from(width - SIDEBAR_WIDTH)
+            );
+            assert!(app.playback.panel == panel);
+            ctx.input.push_shortcut(Shortcut::new(Key::Escape));
+            ctx.frame(&mut screen, &mut app);
+            ctx.frame(&mut screen, &mut app);
+            assert!(!app.playback.timed.composing());
+            if panel != Panel::Timed {
+                assert!(
+                    !ctx.accessibility()
+                        .nodes
+                        .iter()
+                        .any(|(_, node)| node.value() == Some("测试/"))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn back_closes_the_top_layer_before_leaving_fullscreen() -> anyhow::Result<()> {
+        let mut app = offline_player()?;
+        let mut ctx = cpui::Context::new(cpui::Theme {
+            motion: 0.,
+            ..crate::theme()
+        });
+        let mut screen = cpui::Offscreen::new(1180., 680., 1.)?;
+        ctx.input.pointer = Some((150., 200.));
+        ctx.frame(&mut screen, &mut app);
+        let press = |ctx: &mut cpui::Context,
+                     screen: &mut cpui::Offscreen,
+                     app: &mut crate::Desktop,
+                     key| {
+            ctx.input.push_shortcut(key);
+            ctx.frame(screen, app);
+            ctx.frame(screen, app);
+        };
+        let back = Shortcut::new('b');
+        let esc = Shortcut::new(Key::Escape);
+        press(&mut ctx, &mut screen, &mut app, Shortcut::new('f'));
+        assert!(app.playback.fullscreen);
+        press(&mut ctx, &mut screen, &mut app, Shortcut::new('/').shift());
+        press(&mut ctx, &mut screen, &mut app, esc);
+        assert!(app.player_help);
+        press(&mut ctx, &mut screen, &mut app, back);
+        assert!(!app.player_help && app.playback.fullscreen);
+        crate::tests::click_label(&mut ctx, &mut screen, &mut app, "弹幕设置")?;
+        let popup = |ctx: &cpui::Context| {
+            ctx.accessibility()
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("弹幕列表"))
+        };
+        assert!(popup(&ctx));
+        press(&mut ctx, &mut screen, &mut app, esc);
+        assert!(popup(&ctx));
+        press(&mut ctx, &mut screen, &mut app, back);
+        assert!(!popup(&ctx) && app.playback.fullscreen);
+        press(&mut ctx, &mut screen, &mut app, Shortcut::new('v'));
+        press(&mut ctx, &mut screen, &mut app, Shortcut::new('i'));
+        press(&mut ctx, &mut screen, &mut app, esc);
+        assert!(app.playback.queue.navigating(Panel::Playlist));
+        press(&mut ctx, &mut screen, &mut app, back);
+        assert!(!app.playback.queue.navigating(Panel::Playlist));
+        assert!(app.playback.fullscreen);
+        press(&mut ctx, &mut screen, &mut app, esc);
+        assert!(app.playback.fullscreen);
+        press(&mut ctx, &mut screen, &mut app, back);
+        assert!(!app.playback.fullscreen);
+        Ok(())
+    }
+
+    #[test]
+    fn danmaku_popup_keeps_the_video_and_sidebar_in_place() -> anyhow::Result<()> {
+        let mut app = offline_player()?;
+        for (width, sidebar, scale) in [
+            (720., true, 1.75),
+            (720., false, 1.),
+            (1180., true, 1.),
+            (1418., true, 1.75),
+        ] {
+            app.playback
+                .sidebar
+                .set_visible(narrow_window(width, false), sidebar);
+            let video_width = if sidebar {
+                width - SIDEBAR_WIDTH
+            } else {
+                width
+            };
+            let mut theme = crate::theme();
+            theme.motion = 0.;
+            let mut ctx = cpui::Context::new(theme);
+            let mut screen =
+                cpui::Offscreen::with_fonts(width, 440., scale, &crate::options(true).fonts)?;
+            ctx.input.pointer = Some((150., 200.));
+            for _ in 0..3 {
+                ctx.frame(&mut screen, &mut app);
+            }
+            let nodes = ctx.accessibility().nodes;
+            let mut buttons = Vec::new();
+            for label in [
+                "关闭弹幕",
+                "弹幕设置",
+                "画质",
+                "音质",
+                "倍速",
+                "字幕",
+                "选集",
+                "全屏  F",
+            ] {
+                let rect = nodes
+                    .iter()
+                    .find(|(_, n)| n.label() == Some(label))
+                    .and_then(|(_, n)| n.bounds())
+                    .ok_or_else(|| anyhow::anyhow!("missing {label}"))?;
+                assert!(
+                    rect.x0 >= 0. && rect.x1 <= f64::from(video_width),
+                    "{label} {rect:?}"
+                );
+                buttons.push((label, rect));
+            }
+            for (i, (a, r)) in buttons.iter().enumerate() {
+                for (b, s) in &buttons[..i] {
+                    assert!(
+                        r.x0 >= s.x1 || r.x1 <= s.x0 || r.y0 >= s.y1 || r.y1 <= s.y0,
+                        "{a} {r:?} and {b} {s:?}"
+                    );
+                }
+            }
+            crate::tests::click_label(&mut ctx, &mut screen, &mut app, "关闭弹幕")?;
+            assert!(!app.playback.timed.danmaku);
+            crate::tests::click_label(&mut ctx, &mut screen, &mut app, "弹幕设置")?;
+            ctx.frame(&mut screen, &mut app);
+            let list = ctx
+                .accessibility()
+                .nodes
+                .into_iter()
+                .find(|(_, n)| n.label() == Some("弹幕列表"))
+                .and_then(|(_, n)| n.bounds())
+                .ok_or_else(|| anyhow::anyhow!("missing 弹幕列表"))?;
+            assert!(list.x1 < f64::from(video_width), "{list:?}");
+            assert_eq!(app.playback.preferences.controls.style, Style::default());
+            for label in ["25%", "特大", "快", "1/2"] {
+                crate::tests::click_label(&mut ctx, &mut screen, &mut app, label)?;
+            }
+            assert_eq!(
+                app.playback.preferences.controls.style,
+                Style {
+                    opacity: 0.25,
+                    font_scale: 1.5,
+                    scroll_seconds: 5.,
+                    area_ratio: 0.5,
+                    ..Style::default()
+                }
+            );
+            assert!(app.playback.controls.interacting);
+            assert!(!app.playback.timed.danmaku && !app.playback.timed.subtitles);
+            assert!(app.playback.panel == Panel::Details);
+            assert_eq!(
+                app.playback.sidebar.visible(narrow_window(width, false)),
+                sidebar
+            );
+            crate::tests::click_label(&mut ctx, &mut screen, &mut app, "精细调节")?;
+            ctx.frame(&mut screen, &mut app);
+            crate::tests::click_label(&mut ctx, &mut screen, &mut app, "恢复默认样式")?;
+            assert_eq!(app.playback.preferences.controls.style, Style::default());
+            crate::tests::click_label(&mut ctx, &mut screen, &mut app, "常用选项")?;
+            crate::tests::click_label(&mut ctx, &mut screen, &mut app, "弹幕列表")?;
+            assert!(app.playback.panel == Panel::Timed);
+            crate::tests::click_label(&mut ctx, &mut screen, &mut app, "开启弹幕")?;
+            assert!(app.playback.timed.danmaku);
+            app.playback.panel = Panel::Details;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quality_and_speed_fit_and_menu_keeps_full_names() -> anyhow::Result<()> {
+        struct Bar {
+            controls: Controls,
+            quality: usize,
+            tracks: [(String, String); 2],
+            widths: [f32; 2],
+        }
+        impl cpui::App for Bar {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let short = ["1080P60", "1080P+"][self.quality];
+                let font = cpui::Font::ui(ui.theme().font_size);
+                self.widths = [short, "1.25×"].map(|s| ui.font_system().measure(font, s));
+                ui.row().w_fill().gap(4).children(|ui| {
+                    ui.spacer();
+                    self.controls
+                        .track(ui, "画质", Some(short), &mut self.quality, &self.tracks);
+                    self.controls.speed(ui, 1.25);
+                });
+            }
+        }
+        for (width, scale) in [(300., 1.), (640., 1.75)] {
+            let mut app = Bar {
+                controls: Controls::default(),
+                quality: 0,
+                tracks: [
+                    ("高清 1080P60".into(), String::new()),
+                    ("高清 1080P 高码率".into(), String::new()),
+                ],
+                widths: [0.; 2],
+            };
+            let mut theme = crate::theme();
+            theme.motion = 0.;
+            let mut ctx = cpui::Context::new(theme);
+            let mut screen =
+                cpui::Offscreen::with_fonts(width, 240., scale, &crate::options(true).fonts)?;
+            for _ in 0..3 {
+                ctx.frame(&mut screen, &mut app);
+            }
+            let nodes = ctx.accessibility().nodes;
+            let bounds = |label: &str| {
+                nodes
+                    .iter()
+                    .find(|(_, n)| n.label() == Some(label))
+                    .and_then(|(_, n)| n.bounds())
+                    .ok_or_else(|| anyhow::anyhow!("missing {label}"))
+            };
+            let quality = bounds("画质")?;
+            let speed = bounds("倍速")?;
+            assert!(quality.x0 >= 0. && quality.x1 < speed.x0 && speed.x1 <= f64::from(width));
+            for (button, text) in [quality, speed].into_iter().zip(app.widths) {
+                assert!(button.x1 - button.x0 >= f64::from(text + 2. * theme.spacing));
+            }
+            crate::tests::click_label(&mut ctx, &mut screen, &mut app, "画质")?;
+            crate::tests::click_label(&mut ctx, &mut screen, &mut app, "高清 1080P 高码率")?;
+            assert_eq!(app.quality, 1);
+        }
         Ok(())
     }
 

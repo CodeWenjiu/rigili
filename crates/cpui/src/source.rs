@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use rigili_bilibili::{
     Client, Dash, DashAudio, EpisodeId, PgcEpisode, PgcPlayUrl, PgcSeason, PlayerInfo,
-    RecommendVideo, VideoDetail, normalize_url,
+    RecommendVideo, SubtitleInfo, VideoDetail, normalize_url,
 };
 
 use crate::Target;
@@ -26,6 +26,7 @@ pub(crate) struct Source {
     pub(crate) skip_history: bool,
     pub(crate) start: Option<f64>,
     pub(crate) duration: f64,
+    pub(crate) subtitles: Option<SubtitleInfo>,
     pub(crate) videos: Vec<(String, String)>,
     pub(crate) audios: Vec<(String, String)>,
     pub(crate) video_tracks: Vec<Track<u32>>,
@@ -61,7 +62,8 @@ pub(crate) async fn resolve_with_last_cid(
                 client.player_info(&source.bvid, source.cid, None)
             );
             let play = play.map_err(|_| "无法获取视频播放地址")?;
-            source.start = resume(*start, info.ok(), None, duration);
+            source.start = resume(*start, info.as_ref().ok(), None, duration);
+            source.subtitles = info.ok().map(|info| info.subtitle);
             source.with_dash(play.dash, &play.accept_quality, &play.accept_description)
         }
         Target::Season(id) | Target::Episode(id) if *id != 0 => {
@@ -377,7 +379,7 @@ fn episode_source(
             .as_ref()
             .filter(|progress| progress.last_ep_id == ep.ep_id)
             .map(|progress| progress.last_time_seconds);
-        resume(start, info, progress, duration)
+        resume(start, info.as_ref(), progress, duration)
     };
     let ambiguous = season
         .episodes
@@ -395,6 +397,7 @@ fn episode_source(
         aid: if ep.aid != 0 { ep.aid } else { detail.view.aid },
         cid: ep.cid,
         bvid: ep.bvid.clone(),
+        subtitles: info.map(|info| info.subtitle),
         duration,
         start,
         parts,
@@ -406,7 +409,7 @@ fn episode_source(
 
 fn resume(
     start: Option<f64>,
-    info: Option<PlayerInfo>,
+    info: Option<&PlayerInfo>,
     progress: Option<f64>,
     duration: f64,
 ) -> Option<f64> {
@@ -495,8 +498,35 @@ impl Source {
         self.video_tracks.get(index).map(|track| track.id)
     }
 
+    pub(crate) fn quality_short_label(&self, index: usize) -> Option<&'static str> {
+        Some(match self.quality_id(index)? {
+            127 => "8K",
+            126 => "杜比视界",
+            125 => "HDR",
+            120 => "4K",
+            116 => "1080P60",
+            112 => "1080P+",
+            80 => "1080P",
+            74 => "720P60",
+            64 => "720P",
+            32 => "480P",
+            16 => "360P",
+            6 => "240P",
+            _ => return None,
+        })
+    }
+
     pub(crate) fn audio_kind(&self, index: usize) -> Option<&'static str> {
         self.audio_tracks.get(index).map(|track| track.id)
+    }
+
+    pub(crate) fn audio_short_label(&self, index: usize) -> Option<&'static str> {
+        Some(match self.audio_kind(index)? {
+            REGULAR => "普通",
+            DOLBY => "杜比全景声",
+            FLAC => "Hi-Res",
+            _ => return None,
+        })
     }
 
     pub(crate) fn next_video_cdn(&mut self, index: usize) -> bool {
@@ -707,6 +737,38 @@ mod tests {
     }
 
     #[test]
+    fn track_buttons_distinguish_quality_variants_and_keep_full_menu_names() -> FixtureResult {
+        let mut dash = audio_fixture()?;
+        dash.video.extend([
+            video(116, 7, 1000, "//v.invalid/60"),
+            video(112, 7, 500, "//v.invalid/plus"),
+        ]);
+        let source = Source::default().with_dash(
+            Some(dash),
+            &[112, 116, 80],
+            &[
+                "高清 1080P 高码率".into(),
+                "高清 1080P60".into(),
+                "高清 1080P".into(),
+            ],
+        )?;
+        for (id, short, full) in [
+            (80, "1080P", "高清 1080P"),
+            (112, "1080P+", "高清 1080P 高码率"),
+            (116, "1080P60", "高清 1080P60"),
+        ] {
+            let (index, _) = source.preferred_tracks(Some(id), None);
+            assert_eq!(source.quality_short_label(index), Some(short));
+            assert_eq!(source.videos[index].0, full);
+        }
+        for (kind, short) in [(REGULAR, "普通"), (DOLBY, "杜比全景声"), (FLAC, "Hi-Res")] {
+            let (_, index) = source.preferred_tracks(None, Some(kind));
+            assert_eq!(source.audio_short_label(index), Some(short));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn falls_back_by_audio_tier_and_respects_flac_visibility() -> FixtureResult {
         let mut dash = audio_fixture()?;
         let choose = |dash: &Dash, preferred| -> Result<_, String> {
@@ -896,10 +958,16 @@ mod tests {
                 ..Default::default()
             })
         };
-        assert_eq!(resume(Some(0.), info(12000.), None, 100.), Some(0.));
-        assert_eq!(resume(None, info(12500.), Some(6.), 100.), Some(12.5));
-        assert_eq!(resume(None, info(2000.), None, 100.), None);
-        assert_eq!(resume(None, info(90000.), None, 100.), None);
+        assert_eq!(
+            resume(Some(0.), info(12000.).as_ref(), None, 100.),
+            Some(0.)
+        );
+        assert_eq!(
+            resume(None, info(12500.).as_ref(), Some(6.), 100.),
+            Some(12.5)
+        );
+        assert_eq!(resume(None, info(2000.).as_ref(), None, 100.), None);
+        assert_eq!(resume(None, info(90000.).as_ref(), None, 100.), None);
         assert_eq!(resume(None, None, Some(12.5), 100.), Some(12.5));
     }
 

@@ -111,69 +111,97 @@ impl Default for Style {
 }
 
 impl Style {
-    pub(crate) fn ui(&mut self, ui: &mut Ui<'_>, danmaku: &mut bool, subtitles: &mut bool) {
-        ui.scroll()
+    pub(crate) fn danmaku_presets(&mut self, ui: &mut Ui<'_>) {
+        let percentage = |value: f32| format!("{:.0}%", value * 100.);
+        presets(
+            ui,
+            "不透明度",
+            &mut self.opacity,
+            &[(1., "100%"), (0.75, "75%"), (0.5, "50%"), (0.25, "25%")],
+            percentage,
+        );
+        presets(
+            ui,
+            "字号",
+            &mut self.font_scale,
+            &[(0.8, "小"), (1., "标准"), (1.25, "大"), (1.5, "特大")],
+            percentage,
+        );
+        presets(
+            ui,
+            "滚动速度",
+            &mut self.scroll_seconds,
+            &[(12., "慢"), (8., "标准"), (5., "快")],
+            |value| format!("{value:.1} 秒"),
+        );
+        presets(
+            ui,
+            "显示区域",
+            &mut self.area_ratio,
+            &[(0.25, "1/4"), (0.5, "1/2"), (0.75, "3/4"), (1., "满屏")],
+            percentage,
+        );
+    }
+
+    pub(crate) fn danmaku_sliders(&mut self, ui: &mut Ui<'_>) {
+        percent(ui, "不透明度", &mut self.opacity, 5., 100.);
+        percent(ui, "字号", &mut self.font_scale, 50., 200.);
+        ui.text(format_args!(
+            "滚动速度 · 横穿屏幕 {:.1} 秒",
+            self.scroll_seconds
+        ))
+        .text_sm();
+        ui.slider(&mut self.scroll_seconds, 2.0..=30.0)
             .w_fill()
-            .h_fill()
-            .scrollbar_gutter()
-            .p(12)
-            .gap(8)
-            .children(|ui| {
-                ui.switch(danmaku, "弹幕").tooltip("切换弹幕  D");
-                percent(ui, "不透明度", &mut self.opacity, 5., 100.);
-                presets(
-                    ui,
-                    &mut self.opacity,
-                    &[(1., "100%"), (0.75, "75%"), (0.5, "50%"), (0.25, "25%")],
-                );
-                percent(ui, "字号", &mut self.font_scale, 50., 200.);
-                presets(
-                    ui,
-                    &mut self.font_scale,
-                    &[(0.8, "小"), (1., "标准"), (1.25, "大"), (1.5, "特大")],
-                );
-                ui.text(format!("滚动速度 · 横穿屏幕 {:.1} 秒", self.scroll_seconds))
-                    .w_fill()
-                    .text_sm();
-                ui.slider(&mut self.scroll_seconds, 2.0..=30.0)
-                    .w_fill()
-                    .aria_label("滚动时长");
-                presets(
-                    ui,
-                    &mut self.scroll_seconds,
-                    &[(12., "慢"), (8., "标准"), (5., "快")],
-                );
-                percent(ui, "显示区域", &mut self.area_ratio, 10., 100.);
-                presets(
-                    ui,
-                    &mut self.area_ratio,
-                    &[(0.25, "1/4"), (0.5, "1/2"), (0.75, "3/4"), (1., "满屏")],
-                );
-                ui.separator();
-                ui.switch(subtitles, "字幕")
-                    .tooltip("切换字幕  T；可在画面中直接拖动字幕调整位置");
-                percent(ui, "水平位置", &mut self.x, 0., 100.);
-                percent(ui, "垂直位置", &mut self.y, 0., 100.);
-                if ui.button("恢复默认样式").outline().clicked() {
-                    *self = Self::default();
-                }
-            });
+            .aria_label("滚动时长");
+        percent(ui, "显示区域", &mut self.area_ratio, 10., 100.);
+        if ui.button("恢复默认样式").small().ghost().clicked() {
+            *self = Self {
+                x: self.x,
+                y: self.y,
+                ..Self::default()
+            };
+            ui.request_repaint();
+        }
+    }
+
+    pub(crate) fn subtitle_position(&mut self, ui: &mut Ui<'_>) {
+        percent(ui, "水平位置", &mut self.x, 0., 100.);
+        percent(ui, "垂直位置", &mut self.y, 0., 100.);
+        if ui.button("恢复默认位置").small().ghost().clicked() {
+            let default = Self::default();
+            (self.x, self.y) = (default.x, default.y);
+            ui.request_repaint();
+        }
     }
 }
 
-fn presets<T: Copy + PartialEq>(ui: &mut Ui<'_>, value: &mut T, options: &[(T, &str)]) {
-    ui.row().w_fill().flex_wrap().gap(4).children(|ui| {
-        for &(preset, label) in options {
-            let button = ui.button(label).small();
-            let button = if *value == preset {
-                button.primary()
-            } else {
-                button.outline()
-            };
-            if button.clicked() {
-                *value = preset;
-                ui.request_repaint();
+fn presets<T: Copy + PartialEq>(
+    ui: &mut Ui<'_>,
+    title: &str,
+    value: &mut T,
+    options: &[(T, &str)],
+    custom: impl FnOnce(T) -> String,
+) {
+    ui.column().w_fill().gap(4).children(|ui| {
+        ui.row().w_fill().items_center().children(|ui| {
+            ui.text(title).text_sm().muted();
+            if !options.iter().any(|(v, _)| v == value) {
+                ui.spacer();
+                ui.text(custom(*value)).text_sm().muted();
             }
+        });
+        if ui
+            .radio_group(value)
+            .horizontal()
+            .aria_label(title)
+            .children(|group| {
+                for &(v, label) in options {
+                    group.item(v, label);
+                }
+            })
+        {
+            ui.request_repaint();
         }
     });
 }
@@ -422,49 +450,33 @@ impl Preferences {
 mod tests {
     use super::*;
     #[test]
-    fn narrow_style_panel_applies_presets_without_toggling_overlays() -> anyhow::Result<()> {
-        struct Panel(Style, bool, bool);
+    fn resetting_danmaku_preserves_subtitle_position() -> anyhow::Result<()> {
+        struct Panel(Style);
         impl cpui::App for Panel {
             fn ui(&mut self, ui: &mut Ui<'_>) {
-                self.0.ui(ui, &mut self.1, &mut self.2);
+                ui.column()
+                    .w_fill()
+                    .gap(6)
+                    .children(|ui| self.0.danmaku_sliders(ui));
             }
         }
-        let mut panel = Panel(Style::default(), false, true);
-        let mut ctx = cpui::Context::new(cpui::Theme::light());
-        let mut screen = cpui::Offscreen::new(210., 1000., 1.)?;
-        for label in ["25%", "特大", "快", "1/2", "恢复默认样式"] {
-            ctx.frame(&mut screen, &mut panel);
-            let bounds = ctx
-                .accessibility()
-                .nodes
-                .into_iter()
-                .find(|(_, n)| n.label() == Some(label))
-                .and_then(|(_, n)| n.bounds())
-                .ok_or_else(|| anyhow::anyhow!("missing {label}"))?;
-            assert!(bounds.x0 >= 0. && bounds.x1 <= 210.);
-            ctx.input.pointer = Some((
-                ((bounds.x0 + bounds.x1) / 2.) as f32,
-                ((bounds.y0 + bounds.y1) / 2.) as f32,
-            ));
-            (ctx.input.pressed, ctx.input.down) = (true, true);
-            ctx.frame(&mut screen, &mut panel);
-            (ctx.input.released, ctx.input.down) = (true, false);
-            ctx.frame(&mut screen, &mut panel);
-            if label == "1/2" {
-                assert_eq!(
-                    panel.0,
-                    Style {
-                        opacity: 0.25,
-                        font_scale: 1.5,
-                        scroll_seconds: 5.,
-                        area_ratio: 0.5,
-                        ..Style::default()
-                    }
-                );
+        let mut panel = Panel(Style {
+            opacity: 0.25,
+            x: 0.3,
+            y: 0.9,
+            ..Style::default()
+        });
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(210., 420., 1.)?;
+        crate::tests::click_label(&mut ctx, &mut screen, &mut panel, "恢复默认样式")?;
+        assert_eq!(
+            panel.0,
+            Style {
+                x: 0.3,
+                y: 0.9,
+                ..Style::default()
             }
-        }
-        assert_eq!(panel.0, Style::default());
-        assert!(!panel.1 && panel.2);
+        );
         Ok(())
     }
 

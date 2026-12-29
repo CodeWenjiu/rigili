@@ -1,25 +1,28 @@
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use cpui::{Bitmap, ClipboardImage, IconName, Key, Rect, Shortcut, Ui};
+#[cfg(test)]
+use cpui::Bitmap;
+use cpui::{ClipboardImage, IconName, Key, Rect, Shortcut, Ui};
 use rigili_bilibili::api::comment::{CommentReply, CommentSort};
-use rigili_bilibili::{
-    Client, Comment, CommentPage, CommentPicture, PublicImageClient, scaled_png,
-};
-use tokio::sync::{OnceCell, Semaphore};
+use rigili_bilibili::{Client, Comment, CommentPage, CommentPicture, original_image};
+use tokio::sync::Semaphore;
 
-use crate::{Covers, Job, Target, covers::decode_picture};
+use crate::tooltip::{self, Hint};
+use crate::{
+    Covers, Job, Target,
+    covers::Picture,
+    player::{sidebar_card, sidebar_expand},
+};
 
 const MAX_CHARS: usize = 1000;
 const PREVIEWS: usize = 2;
 const COLLAPSED_LINES: u32 = 6;
 const LINE_HEIGHT: f32 = 22.0;
 const PICTURE_LIMIT: usize = 9;
-const THUMB_EDGE: u32 = 480;
 const PREVIEW_EDGE: u32 = 512;
 const THUMB_LIMIT: usize = 32;
-const IMAGE_TIMEOUT: Duration = Duration::from_secs(12);
 static IMAGE_WORKER: Semaphore = Semaphore::const_new(1);
 
 #[derive(Default)]
@@ -37,7 +40,6 @@ pub(crate) struct Comments {
     reveal_body: Option<u64>,
     like: Option<Like>,
     post: Option<Job<bool>>,
-    pictures: Pictures,
     viewer: Option<Viewer>,
 }
 
@@ -293,22 +295,11 @@ impl Feed {
     }
 }
 
-#[derive(Default)]
-struct Pictures {
-    client: Arc<OnceCell<PublicImageClient>>,
-}
-
-enum PictureState {
-    Loading(Job<Option<Bitmap>>),
-    Ready(Bitmap),
-    Failed,
-}
-
 struct Viewer {
+    source: Option<Arc<str>>,
     id: u64,
     index: usize,
     groups: PictureGroups,
-    image: PictureState,
     view: PictureView,
     copy: Option<Job<Option<ClipboardImage>>>,
 }
@@ -324,15 +315,11 @@ struct PictureGroups {
 impl PictureGroups {
     fn controls(&self, ui: &mut Ui<'_>) -> Option<(usize, u64)> {
         let mut target = None;
-        if ui
-            .button("上一条带图评论")
-            .icon(IconName::ChevronUp)
-            .icon_only()
-            .small()
-            .ghost()
-            .tooltip("上一条带图评论  K")
-            .disabled(self.previous.is_none())
-            .clicked()
+        if tooltip::small_button(ui, "上一条带图评论", IconName::ChevronUp, |b| {
+            b.disabled(self.previous.is_none()).response()
+        })
+        .hint(ui, "上一条带图评论  K")
+        .clicked()
             || ui.shortcut_pressed(Shortcut::new('k'))
         {
             target = self.previous;
@@ -340,15 +327,11 @@ impl PictureGroups {
         ui.text(format_args!("评论 {} / {}", self.number, self.total))
             .text_sm()
             .muted();
-        if ui
-            .button("下一条带图评论")
-            .icon(IconName::ChevronDown)
-            .icon_only()
-            .small()
-            .ghost()
-            .tooltip("下一条带图评论  J")
-            .disabled(self.next.is_none())
-            .clicked()
+        if tooltip::small_button(ui, "下一条带图评论", IconName::ChevronDown, |b| {
+            b.disabled(self.next.is_none()).response()
+        })
+        .hint(ui, "下一条带图评论  J")
+        .clicked()
             || ui.shortcut_pressed(Shortcut::new('j'))
         {
             target = self.next;
@@ -397,12 +380,13 @@ impl PictureView {
         }
     }
 
-    fn show(&mut self, ui: &mut Ui<'_>, bitmap: &Bitmap, bounds: (f32, f32)) {
-        let (w, h) = bitmap.size();
+    fn show(&mut self, ui: &mut Ui<'_>, picture: &Picture, bounds: (f32, f32)) {
+        let (w, h) = picture.original.size();
         let fit = fit_scale((w, h), bounds);
         let scale = self.scale(fit);
         let size = ((w as f32 * scale).max(1.0), (h as f32 * scale).max(1.0));
         let movable = self.clamp_pan(size, bounds);
+        let bitmap = picture.for_display(size, ui.scale_factor() * ui.subtree_scale());
         let (_, stage) = ui
             .column()
             .size(bounds.0, bounds.1)
@@ -522,25 +506,13 @@ fn clipboard_available(ui: &mut Ui<'_>) -> bool {
     true
 }
 
-fn picture_source(picture: &CommentPicture) -> Option<&str> {
-    if picture.img_src.len() > 2048 {
+fn picture_source(picture: &CommentPicture) -> Option<String> {
+    let src = picture.img_src.trim();
+    if src.len() > 2048 || src.is_empty() || src.starts_with(['?', '#', '@']) {
         return None;
     }
-    picture
-        .img_src
-        .trim()
-        .split(['?', '#', '@'])
-        .next()
-        .filter(|s| !s.is_empty())
-}
-
-fn picture_width(picture: &CommentPicture, edge: u32) -> u32 {
-    let (w, h) = (picture.img_width, picture.img_height);
-    if w == 0 || h == 0 {
-        return edge;
-    }
-    let width = u64::from(w) * u64::from(edge) / u64::from(w.max(h));
-    (width as u32).clamp(1, w)
+    let url = original_image(src);
+    (url.len() <= 2048).then_some(url)
 }
 
 fn fit_scale((w, h): (u32, u32), (width, height): (f32, f32)) -> f32 {
@@ -564,123 +536,65 @@ async fn image_work<T: Send + 'static>(
     .ok()?
 }
 
-impl PictureState {
-    fn poll(&mut self) {
-        if let Self::Loading(job) = self
-            && let Some(result) = job.poll()
+fn visible_pictures(tiles: Vec<(Rect, &CommentPicture)>, view: Rect) -> Vec<String> {
+    let mut visible = Vec::new();
+    for (rect, picture) in tiles {
+        let clipped = view.intersect(rect);
+        if clipped.w > 0.0
+            && clipped.h > 0.0
+            && let Some(src) = picture_source(picture)
+            && !visible.contains(&src)
         {
-            *self = match result {
-                Some(bitmap) => Self::Ready(bitmap),
-                None => Self::Failed,
-            };
-        }
-    }
-}
-
-fn visible_pictures(
-    tiles: Vec<(Rect, &CommentPicture)>,
-    viewport: Option<Rect>,
-) -> HashMap<&str, (&CommentPicture, f32)> {
-    let mut visible = HashMap::new();
-    if let Some(view) = viewport {
-        for (rect, picture) in tiles {
-            let clipped = view.intersect(rect);
-            if clipped.w > 0.0
-                && clipped.h > 0.0
-                && let Some(src) = picture_source(picture)
-            {
-                let side = rect.w.max(rect.h);
-                let (_, edge) = visible.entry(src).or_insert((picture, side));
-                *edge = edge.max(side);
-                if visible.len() == THUMB_LIMIT {
-                    break;
-                }
+            visible.push(src);
+            if visible.len() == THUMB_LIMIT {
+                break;
             }
         }
     }
     visible
 }
 
-impl Pictures {
-    fn load(&self, ui: &Ui<'_>, target: String, edge: u32) -> PictureState {
-        let shared = Arc::clone(&self.client);
-        PictureState::Loading(Job::new(ui, async move {
-            tokio::time::timeout(IMAGE_TIMEOUT, async move {
-                let client = shared
-                    .get_or_try_init(|| async {
-                        image_work(|| PublicImageClient::new().ok()).await.ok_or(())
-                    })
-                    .await
-                    .ok()?;
-                let bytes = client.fetch(&target).await.ok()?;
-                image_work(move || decode_picture(&bytes, edge)).await
-            })
-            .await
-            .ok()?
-        }))
+fn picture_tile(
+    ui: &mut Ui<'_>,
+    covers: &mut Covers,
+    picture: &CommentPicture,
+    single: bool,
+) -> cpui::Response {
+    let bounds = tile_bounds(ui.available_width(), picture, single);
+    let source = picture_source(picture);
+    let image = source.as_deref().and_then(|s| covers.picture(s));
+    let theme = ui.theme();
+    let (_, tile) = ui
+        .column()
+        .size(bounds.0, bounds.1)
+        .center()
+        .rounded(4)
+        .overflow_hidden()
+        .bg(theme.muted)
+        .hover(|s| s.border(1, theme.accent))
+        .children_with_response(|ui| match image {
+            Some(Ok(bitmap)) => {
+                let (width, height) = fit_picture(bitmap.size(), bounds);
+                ui.image(bitmap).size(width, height).alt("查看评论图片");
+            }
+            Some(Err(())) => {
+                ui.text("加载失败").text_sm().muted();
+            }
+            _ if source.is_none() => {
+                ui.text("无效图片").text_sm().muted();
+            }
+            _ => {
+                ui.text("加载中…").text_sm().muted();
+            }
+        });
+    if tile.hovered() {
+        ui.set_cursor(cpui::CursorIcon::Pointer);
     }
-
-    fn sync(
-        ui: &mut Ui<'_>,
-        covers: &mut Covers,
-        tiles: Vec<(Rect, &CommentPicture)>,
-        viewport: Option<Rect>,
-    ) {
-        if viewport.is_some() && tiles.iter().any(|(rect, _)| rect.w == 0.0 || rect.h == 0.0) {
-            ui.request_repaint();
-        }
-        let visible = visible_pictures(tiles, viewport);
-        covers.retain_pictures(|src| visible.contains_key(src));
-        let scale = ui.scale_factor() * ui.subtree_scale();
-        for (src, (picture, side)) in visible {
-            let edge = ((side * scale).ceil() as u32)
-                .clamp(32, THUMB_EDGE)
-                .next_multiple_of(16);
-            covers.request_picture(ui, src, picture_width(picture, edge), edge);
-        }
-    }
-
-    fn tile(
-        ui: &mut Ui<'_>,
-        covers: &Covers,
-        picture: &CommentPicture,
-        single: bool,
-    ) -> cpui::Response {
-        let bounds = tile_bounds(ui.available_width(), picture, single);
-        let source = picture_source(picture);
-        let image = source.and_then(|s| covers.picture(s));
-        let theme = ui.theme();
-        let (_, tile) = ui
-            .column()
-            .size(bounds.0, bounds.1)
-            .center()
-            .rounded(4)
-            .overflow_hidden()
-            .bg(theme.muted)
-            .hover(|s| s.border(1, theme.accent))
-            .children_with_response(|ui| match image {
-                Some(Ok(bitmap)) => {
-                    let (width, height) = fit_picture(bitmap.size(), bounds);
-                    ui.image(bitmap).size(width, height).alt("查看评论图片");
-                }
-                Some(Err(())) => {
-                    ui.text("加载失败").text_sm().muted();
-                }
-                _ if source.is_none() => {
-                    ui.text("无效图片").text_sm().muted();
-                }
-                _ => {
-                    ui.text("加载中…").text_sm().muted();
-                }
-            });
-        if tile.hovered() {
-            ui.set_cursor(cpui::CursorIcon::Pointer);
-        }
-        tile
-    }
+    tile
 }
 
 struct CardContext<'a> {
+    interactive: bool,
     covers: &'a mut Covers,
     author: Option<u64>,
     signed_in: bool,
@@ -738,41 +652,48 @@ fn message_body(
     covers: &mut Covers,
     comment: &Comment,
     expanded: bool,
-) -> cpui::Response {
+) -> (cpui::Response, bool) {
     let parts = message_parts(&comment.content);
-    if parts.is_empty() {
-        return ui
-            .text(&comment.content.message)
-            .text_size(14)
-            .w_fill()
-            .line_height(LINE_HEIGHT)
-            .selectable()
-            .when(!expanded, |text| text.line_clamp(COLLAPSED_LINES))
-            .response();
-    }
     let scale = ui.theme().text_scale;
     let limit = LINE_HEIGHT * scale * COLLAPSED_LINES as f32;
-    let (_, body) = ui
+    let (content, body) = ui
         .column()
         .w_fill()
         .min_w(0)
-        .overflow_hidden()
-        .when(!expanded, |c| c.max_h(limit))
+        .when(!expanded, |c| c.max_h(limit).overflow_hidden())
         .children_with_response(|ui| {
-            ui.flow().w_fill().gap(0).items_center().children(|ui| {
-                for (text, url) in parts {
-                    if let Some(image) = url.and_then(|url| covers.emote(ui, url)) {
-                        ui.image(&image).size(20. * scale, 20. * scale).alt(text);
-                    } else {
-                        ui.text(text)
-                            .text_size(14)
-                            .line_height(LINE_HEIGHT)
-                            .selectable();
+            if parts.is_empty() {
+                return ui
+                    .text(&comment.content.message)
+                    .text_size(14)
+                    .w_fill()
+                    .line_height(LINE_HEIGHT)
+                    .selectable()
+                    .when(!expanded, |text| text.line_clamp(COLLAPSED_LINES + 1))
+                    .response();
+            }
+            ui.flow()
+                .w_fill()
+                .gap(0)
+                .items_center()
+                .children_with_response(|ui| {
+                    for (text, url) in parts {
+                        if let Some(image) = url.and_then(|url| covers.emote(ui, url)) {
+                            ui.image(&image).size(20. * scale, 20. * scale).alt(text);
+                        } else {
+                            ui.text(text)
+                                .text_size(14)
+                                .line_height(LINE_HEIGHT)
+                                .selectable();
+                        }
                     }
-                }
-            });
+                })
+                .1
         });
-    body
+    if content.rect().w <= 0. {
+        ui.request_repaint();
+    }
+    (body, content.rect().h > limit + 0.5)
 }
 
 fn comment_badge(ui: &mut Ui<'_>, label: &str, background: cpui::Color, color: cpui::Color) {
@@ -800,10 +721,6 @@ fn profile_link(
     }
     if response.hovered() {
         ui.set_cursor(cpui::CursorIcon::Pointer);
-        ui.tooltip(
-            &response,
-            format_args!("查看 {} 的个人空间", c.member.uname),
-        );
     }
     if response.clicked() {
         *action = Some(Action::Space(c.member.mid));
@@ -846,6 +763,10 @@ impl Comments {
         self.navigating || self.viewer.is_some()
     }
 
+    pub(crate) fn handles_back(&self) -> bool {
+        self.navigating() || self.thread.is_some()
+    }
+
     pub(crate) fn preview_open(&self, ui: &Ui<'_>) -> bool {
         self.viewer.is_some() && ui.is_dialog_open(("comment-picture", self.aid))
     }
@@ -880,13 +801,8 @@ impl Comments {
         }
         self.poll(ui);
         let signed_in = account.is_some_and(|id| id != 0);
-        if interactive {
-            if ui.input().pressed || ui.key_pressed(Key::Tab) {
-                self.navigating = false;
-            }
-            if ui.shortcut_pressed(Shortcut::new('/')) {
-                self.focus_composer();
-            }
+        if interactive && (ui.input().pressed || ui.key_pressed(Key::Tab)) {
+            self.navigating = false;
         }
         if self.focus_draft && (!signed_in || self.post.is_some()) {
             self.focus_draft = false;
@@ -913,15 +829,15 @@ impl Comments {
                 self.list(
                     ui,
                     client,
-                    interactive,
                     &mut CardContext {
+                        interactive,
                         covers,
                         author,
                         signed_in,
                     },
                 )
             });
-            self.preview(ui);
+            self.preview(ui, covers);
             target
         })
     }
@@ -1138,7 +1054,7 @@ impl Comments {
             'i' => Some(Action::Navigate),
             'b' if self.thread.is_some() && self.post.is_none() => Some(Action::Back),
             _ if !self.navigating() => None,
-            'h' if self.thread.is_none() => Some(Action::Navigate),
+            'b' | 'h' if self.thread.is_none() => Some(Action::Navigate),
             'h' if self.post.is_none() => Some(Action::Back),
             'j' if (feed.more || feed.failed)
                 && feed.selected == feed.row_count().checked_sub(1) =>
@@ -1147,7 +1063,6 @@ impl Comments {
             }
             'j' => Some(Action::Step(1)),
             'k' => Some(Action::Step(-1)),
-            'e' => Some(Action::Toggle(feed.selected_id()?)),
             'o' => {
                 let id = feed.selected_id()?;
                 (!self.comment(id)?.content.pictures.is_empty()).then_some(Action::Picture(id, 0))
@@ -1169,7 +1084,6 @@ impl Comments {
         &mut self,
         ui: &mut Ui<'_>,
         client: &Arc<Client>,
-        interactive: bool,
         context: &mut CardContext<'_>,
     ) -> Option<Target> {
         let roots = &self.roots;
@@ -1192,35 +1106,47 @@ impl Comments {
                     if let Some(id) = feed.row_id(i) {
                         if let Some(comment) = feed.items.get(&id).or_else(|| roots.items.get(&id))
                         {
-                            ui.column()
-                                .w_fill()
-                                .pl(16)
-                                .pr(22)
-                                .pt(if i == 0 { 16 } else { 1 })
-                                .children(|ui| {
-                                    self.card(ui, comment, context, &mut action, &mut tiles);
-                                });
+                            ui.column().w_fill().px(16).pt(8).gap(8).children(|ui| {
+                                self.card(ui, comment, context, &mut action, &mut tiles);
+                                ui.separator();
+                            });
                         }
                     } else if feed.tail(ui) {
                         action = Some(Action::More);
                     }
                 })
         });
-        let viewport = if self.viewer.is_none() && !matches!(action, Some(Action::Picture(..))) {
-            ui.scroll_viewport(&list)
-        } else {
-            None
-        };
-        Pictures::sync(ui, context.covers, tiles, viewport);
+        if let Some(viewport) = ui.scroll_viewport(&list) {
+            if tiles.iter().any(|(rect, _)| rect.w == 0.0 || rect.h == 0.0) {
+                ui.request_repaint();
+            }
+            let visible = visible_pictures(tiles, viewport);
+            let preview = self
+                .viewer
+                .as_ref()
+                .and_then(|viewer| viewer.source.as_deref());
+            context
+                .covers
+                .retain_pictures(|src| preview == Some(src) || visible.iter().any(|s| s == src));
+            for src in preview
+                .into_iter()
+                .chain(visible.iter().map(String::as_str))
+            {
+                context.covers.request_picture(ui, src);
+            }
+        }
         self.reveal_body = None;
         if let Some((row, offset)) = self.restore.take() {
             ui.set_top_row(&list, row, offset);
         }
         let action = action.or_else(|| {
-            if !interactive {
+            if !context.interactive {
                 return None;
             }
-            ['i', 'b', 'h', 'j', 'k', 'l', 'e', 'u', 'o']
+            if crate::back::page(ui) {
+                return self.shortcut('b', context.signed_in);
+            }
+            ['i', 'h', 'j', 'k', 'l', 'u', 'o']
                 .into_iter()
                 .find(|&key| ui.shortcut_pressed(Shortcut::new(key)))
                 .and_then(|key| self.shortcut(key, context.signed_in))
@@ -1238,7 +1164,7 @@ impl Comments {
             Some(Action::Step(delta)) => step = Some(delta),
             Some(Action::Back) => self.back(),
             Some(Action::Picture(id, index)) => {
-                self.show_picture(ui, id, index, PREVIEW_EDGE);
+                self.show_picture(id, index);
                 ui.open_dialog(("comment-picture", aid));
             }
             Some(Action::More) => self.active_mut().fetch(ui, client, aid, sort),
@@ -1285,13 +1211,13 @@ impl Comments {
         preview: bool,
         action: &mut Option<Action>,
         tiles: &mut Vec<(Rect, &'a CommentPicture)>,
-    ) -> Option<&'static str> {
+    ) -> Option<bool> {
         let id = c.rpid;
         let mut toggle = None;
         if !c.content.message.is_empty() {
             let expanded = !preview && self.expanded.contains(&id);
-            let body = message_body(ui, covers, c, expanded);
-            ui.context_menu(&body).children(|ui| {
+            let (body, overflows) = message_body(ui, covers, c, expanded);
+            crate::back::context_menu(ui, &body, |ui| {
                 if ui.menu_item("复制评论").clicked() && clipboard_available(ui) {
                     ui.copy_text(&c.content.message);
                 }
@@ -1299,9 +1225,8 @@ impl Comments {
             if self.reveal_body == Some(id) {
                 ui.scroll_into_view(&body);
             }
-            let limit = LINE_HEIGHT * ui.theme().text_scale * COLLAPSED_LINES as f32;
-            if !preview && body.rect().h >= limit - 0.5 {
-                toggle = Some(if expanded { "收起" } else { "展开全文" });
+            if !preview && overflows {
+                toggle = Some(expanded);
             }
         }
         let pictures = &c.content.pictures;
@@ -1315,7 +1240,7 @@ impl Comments {
                 .children(|ui| {
                     for (index, picture) in pictures.iter().take(PICTURE_LIMIT).enumerate() {
                         let tile = ui.key(("picture", index), |ui| {
-                            Pictures::tile(ui, covers, picture, pictures.len() == 1)
+                            picture_tile(ui, covers, picture, pictures.len() == 1)
                         });
                         tiles.push((tile.rect(), picture));
                         if tile.clicked() {
@@ -1346,10 +1271,13 @@ impl Comments {
             &[]
         };
         let hidden = feed.root == 0 && c.rcount > previews.len() as u64;
-        let mut card = ui.column().w_fill().gap(8);
-        if self.navigating && feed.selected_id() == Some(id) {
-            card = card.rounded(6).border(1, theme.accent);
-        }
+        let selected = self.navigating && feed.selected_id() == Some(id);
+        let toggle_pressed = selected
+            && context.interactive
+            && !self.focus_draft
+            && self.viewer.is_none()
+            && ui.shortcut_pressed(Shortcut::new('e'));
+        let card = sidebar_card(ui, selected.then_some(theme.accent)).gap(8);
         card.children(|ui| {
             let narrow = ui.available_width() < 240.0 * theme.text_scale;
             let now = SystemTime::now()
@@ -1438,10 +1366,6 @@ impl Comments {
                                 if signed_in && self.like.is_none() {
                                     if like.hovered() {
                                         ui.set_cursor(cpui::CursorIcon::Pointer);
-                                        ui.tooltip(
-                                            &like,
-                                            if c.liked() { "取消点赞" } else { "点赞" },
-                                        );
                                     }
                                     if like.clicked() {
                                         *action = Some(Action::Like(id, !c.liked()));
@@ -1458,8 +1382,8 @@ impl Comments {
                                 {
                                     *action = Some(Action::Reply(id));
                                 }
-                                if let Some(label) = toggle
-                                    && ui.button(label).small().link().clicked()
+                                if let Some(expanded) = toggle
+                                    && (sidebar_expand(ui, "评论", expanded) || toggle_pressed)
                                 {
                                     *action = Some(Action::Toggle(id));
                                 }
@@ -1501,9 +1425,6 @@ impl Comments {
                         }
                     });
             }
-            ui.column().w_fill().pt(8).children(|ui| {
-                ui.separator();
-            });
         });
     }
 
@@ -1533,32 +1454,30 @@ impl Comments {
         groups
     }
 
-    fn show_picture(&mut self, ui: &Ui<'_>, id: u64, index: usize, edge: u32) {
-        let target = self
+    fn show_picture(&mut self, id: u64, index: usize) {
+        let source = self
             .comment(id)
             .and_then(|comment| comment.content.pictures.get(index))
-            .and_then(|picture| {
-                picture_source(picture).map(|src| scaled_png(src, picture_width(picture, edge)))
-            });
-        let image = match target {
-            Some(target) => self.pictures.load(ui, target, edge),
-            None => PictureState::Failed,
-        };
+            .and_then(picture_source)
+            .map(Arc::from);
         self.viewer = Some(Viewer {
+            source,
             id,
             index,
             groups: self.picture_groups(id),
-            image,
             view: PictureView::default(),
             copy: None,
         });
     }
 
-    fn preview(&mut self, ui: &mut Ui<'_>) {
+    fn preview(&mut self, ui: &mut Ui<'_>, covers: &mut Covers) {
         let Some(mut viewer) = self.viewer.take() else {
             return;
         };
         let key = ("comment-picture", self.aid);
+        if crate::back::dialog(ui, key) {
+            return;
+        }
         let count = self
             .comment(viewer.id)
             .map_or(0, |c| c.content.pictures.len().min(PICTURE_LIMIT));
@@ -1574,7 +1493,10 @@ impl Comments {
                 if !ui.is_dialog_open(key) {
                     return;
                 }
-                viewer.image.poll();
+                let image = match &viewer.source {
+                    Some(src) => covers.preview_picture(ui, src),
+                    None => Some(Err(())),
+                };
                 let width = ui.available_width().clamp(1.0, PREVIEW_EDGE as f32);
                 let groups = viewer.groups.total > 1 && viewer.groups.number != 0;
                 let navigation = groups || count > 1;
@@ -1585,25 +1507,36 @@ impl Comments {
                 };
                 let height = (ui.window_size().1 - controls).clamp(80.0, PREVIEW_EDGE as f32);
                 let bounds = (width, height);
-                ui.column()
-                    .w_fill()
-                    .center()
-                    .children(|ui| match &viewer.image {
-                        PictureState::Ready(bitmap) => {
-                            ui.key((viewer.id, viewer.index), |ui| {
-                                viewer.view.show(ui, bitmap, bounds);
-                            });
-                        }
-                        PictureState::Loading(_) => {
+                ui.column().w_fill().center().children(|ui| match &image {
+                    Some(Ok(picture)) => {
+                        ui.key((viewer.id, viewer.index), |ui| {
+                            viewer.view.show(ui, picture, bounds);
+                        });
+                    }
+                    None => {
+                        if let Some(src) = &viewer.source
+                            && let Some(Ok(tile)) = covers.picture(src)
+                        {
+                            let (width, height) = fit_picture(tile.size(), bounds);
+                            ui.column()
+                                .size(bounds.0, bounds.1)
+                                .center()
+                                .children(|ui| {
+                                    ui.image(tile).size(width, height).alt("评论图片预览");
+                                });
+                        } else {
                             ui.text("正在加载预览…").muted();
                         }
-                        PictureState::Failed => {
-                            ui.text("图片加载失败，地址不可用或图片超过限制").text_sm();
-                            if ui.button("用较小尺寸重试").small().clicked() {
-                                next = Some(viewer.index);
-                            }
+                    }
+                    Some(Err(())) => {
+                        ui.text("图片加载失败，地址不可用或图片超过限制").text_sm();
+                        if let Some(src) = &viewer.source
+                            && ui.button("用较小尺寸重试").small().clicked()
+                        {
+                            covers.retry_picture(ui, src);
                         }
-                    });
+                    }
+                });
                 if navigation {
                     ui.row()
                         .w_fill()
@@ -1615,12 +1548,22 @@ impl Comments {
                                 group = viewer.groups.controls(ui);
                             }
                             if count > 1 {
-                                if ui.button("上一张").small().tooltip("上一张  H").clicked()
+                                if ui
+                                    .button("上一张")
+                                    .small()
+                                    .response()
+                                    .hint(ui, "上一张  H")
+                                    .clicked()
                                     || ui.shortcut_pressed(Shortcut::new('h'))
                                 {
                                     next = Some((viewer.index + count - 1) % count);
                                 }
-                                if ui.button("下一张").small().tooltip("下一张  L").clicked()
+                                if ui
+                                    .button("下一张")
+                                    .small()
+                                    .response()
+                                    .hint(ui, "下一张  L")
+                                    .clicked()
                                     || ui.shortcut_pressed(Shortcut::new('l'))
                                 {
                                     next = Some((viewer.index + 1) % count);
@@ -1629,8 +1572,8 @@ impl Comments {
                         });
                 }
                 ui.row().w_fill().flex_wrap().gap(4).children(|ui| {
-                    if let PictureState::Ready(bitmap) = &viewer.image {
-                        let fit = fit_scale(bitmap.size(), bounds);
+                    if let Some(Ok(picture)) = &image {
+                        let fit = fit_scale(picture.original.size(), bounds);
                         let view = &mut viewer.view;
                         let scale = view.scale(fit);
                         if ui
@@ -1644,9 +1587,10 @@ impl Comments {
                         }
                         if ui
                             .button(format_args!("适应窗口 {:.0}%", scale * 100.0))
-                            .tooltip("点击重置 · Ctrl+滚轮缩放 · 放大后拖动或滚动平移")
                             .small()
                             .ghost()
+                            .response()
+                            .hint(ui, "点击重置 · Ctrl+滚轮缩放 · 放大后拖动或滚动平移")
                             .clicked()
                         {
                             *view = PictureView::default();
@@ -1665,16 +1609,17 @@ impl Comments {
                     let copying = viewer.copy.is_some();
                     let copy = ui
                         .button("复制图片")
-                        .tooltip("复制图片  Ctrl+C")
                         .small()
                         .loading(copying)
-                        .disabled(copying || !matches!(viewer.image, PictureState::Ready(_)))
+                        .disabled(copying || !matches!(image, Some(Ok(_))))
+                        .response()
+                        .hint(ui, "复制图片  Ctrl+C")
                         .clicked();
                     if !copying
                         && (copy || ui.shortcut_pressed(Shortcut::command('c')))
-                        && let PictureState::Ready(bitmap) = &viewer.image
+                        && let Some(Ok(picture)) = &image
                     {
-                        let bitmap = bitmap.clone();
+                        let bitmap = picture.original.clone();
                         viewer.copy = Some(Job::new(
                             ui,
                             image_work(move || ClipboardImage::from_bitmap(&bitmap)),
@@ -1693,17 +1638,12 @@ impl Comments {
         if let Some((row, id)) = group {
             self.active_mut().selected = Some(row);
             self.restore = Some((row, 0.0));
-            self.show_picture(ui, id, 0, PREVIEW_EDGE);
+            self.show_picture(id, 0);
             ui.request_repaint();
             return;
         }
         if let Some(index) = next {
-            let edge = if index == viewer.index {
-                320
-            } else {
-                PREVIEW_EDGE
-            };
-            self.show_picture(ui, viewer.id, index, edge);
+            self.show_picture(viewer.id, index);
             ui.request_repaint();
             return;
         }
@@ -1807,39 +1747,36 @@ impl Comments {
                     .flex_wrap()
                     .gap(4)
                     .children(|ui| {
-                        let trigger = ui
-                            .button("表情")
-                            .icon(IconName::Smile)
-                            .icon_only()
-                            .tooltip("表情")
-                            .small()
-                            .ghost()
-                            .disabled(sending)
-                            .response();
-                        ui.popover(&trigger).w(240).children(|ui| {
-                            ui.row().w_fill().flex_wrap().gap(4).children(|ui| {
-                                for text in [
-                                    "[微笑]",
-                                    "[星星眼]",
-                                    "[doge]",
-                                    "[笑哭]",
-                                    "[喜欢]",
-                                    "[打call]",
-                                    "[吃瓜]",
-                                    "[抱拳]",
-                                    "[脱单doge]",
-                                ] {
-                                    if ui.button(text).small().ghost().clicked() {
-                                        let end = feed.draft.len();
-                                        let range = ui
-                                            .text_selection(&input)
-                                            .map_or(end..end, |s| s.range());
-                                        ui.replace_text(&input, range, text);
-                                        ui.close_popover();
-                                        ui.focus(&input);
+                        let trigger = tooltip::small_button(ui, "表情", IconName::Smile, |b| {
+                            b.disabled(sending).response()
+                        })
+                        .hint(ui, "表情");
+                        crate::back::popup(ui, |ui| {
+                            ui.popover(&trigger).w(240).children(|ui| {
+                                ui.row().w_fill().flex_wrap().gap(4).children(|ui| {
+                                    for text in [
+                                        "[微笑]",
+                                        "[星星眼]",
+                                        "[doge]",
+                                        "[笑哭]",
+                                        "[喜欢]",
+                                        "[打call]",
+                                        "[吃瓜]",
+                                        "[抱拳]",
+                                        "[脱单doge]",
+                                    ] {
+                                        if ui.button(text).small().ghost().clicked() {
+                                            let end = feed.draft.len();
+                                            let range = ui
+                                                .text_selection(&input)
+                                                .map_or(end..end, |s| s.range());
+                                            ui.replace_text(&input, range, text);
+                                            ui.close_popover();
+                                            ui.focus(&input);
+                                        }
                                     }
-                                }
-                            });
+                                });
+                            })
                         });
                         if count > 0 {
                             let danger = ui.theme().danger;
@@ -1870,7 +1807,8 @@ impl Comments {
                                 .small()
                                 .loading(sending)
                                 .disabled(!valid)
-                                .tooltip("Enter 发布，Shift+Enter 换行")
+                                .response()
+                                .hint(ui, "Enter 发布，Shift+Enter 换行")
                                 .clicked()
                         });
                     });
@@ -1913,7 +1851,7 @@ impl Comments {
             img_width: 1400,
             img_height: 800,
         });
-        let image = Bitmap::from_rgba(420, 240, [200, 220, 242, 255].repeat(420 * 240))
+        let image = Bitmap::from_rgba(490, 280, [200, 220, 242, 255].repeat(490 * 280))
             .ok_or_else(|| anyhow::anyhow!("thumbnail"))?;
         covers.seed_picture(src, image);
         let mut second = Comment {
@@ -2146,6 +2084,7 @@ mod tests {
                 ui,
                 &self.root,
                 &mut CardContext {
+                    interactive: true,
                     covers: &mut self.covers,
                     author: self.author,
                     signed_in: true,
@@ -2154,10 +2093,54 @@ mod tests {
                 &mut tiles,
             );
             self.tiles = tiles.into_iter().map(|(rect, _)| rect).collect();
-            if let Some(Action::Space(mid)) = action {
-                self.opened.push(mid);
+            match action {
+                Some(Action::Space(mid)) => self.opened.push(mid),
+                Some(Action::Like(id, liked)) if id == self.root.rpid => self.root.set_liked(liked),
+                _ => {}
             }
         }
+    }
+
+    #[test]
+    fn like_count_stays_clickable_without_a_tooltip() -> anyhow::Result<()> {
+        use std::time::{Duration, Instant};
+
+        let mut root = comment(1, 0);
+        root.like = 3195;
+        let mut app = CardFixture::new(root)?;
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(340., 240., 1.)?;
+        let mut now = Instant::now();
+        for (count, liked) in [("3195", true), ("3196", false)] {
+            ctx.input.pointer = None;
+            ctx.input.time = Some(now);
+            ctx.frame(&mut screen, &mut app);
+            let bounds = ctx
+                .accessibility()
+                .nodes
+                .into_iter()
+                .find(|(_, n)| n.value() == Some(count))
+                .and_then(|(_, n)| n.bounds())
+                .ok_or_else(|| anyhow::anyhow!("missing like count {count}"))?;
+            ctx.input.pointer = Some((
+                ((bounds.x0 + bounds.x1) / 2.) as f32,
+                ((bounds.y0 + bounds.y1) / 2.) as f32,
+            ));
+            for _ in 0..3 {
+                now += Duration::from_millis(250);
+                ctx.input.time = Some(now);
+                ctx.frame(&mut screen, &mut app);
+            }
+            assert!(
+                !ctx.accessibility()
+                    .nodes
+                    .iter()
+                    .any(|(_, n)| n.role() == cpui::accesskit::Role::Tooltip)
+            );
+            crate::tests::click_label(&mut ctx, &mut screen, &mut app, count)?;
+            assert_eq!(app.root.liked(), liked);
+        }
+        Ok(())
     }
 
     #[test]
@@ -2274,6 +2257,218 @@ mod tests {
         Ok(())
     }
 
+    struct CommentList(Comments, Arc<Client>, Covers);
+
+    impl cpui::App for CommentList {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.list(
+                ui,
+                &self.1,
+                &mut CardContext {
+                    interactive: true,
+                    covers: &mut self.2,
+                    author: None,
+                    signed_in: true,
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn comment_expansion_requires_visible_overflow_for_both_mouse_and_keyboard()
+    -> anyhow::Result<()> {
+        let client = Arc::new(Client::with_data_dir(None)?);
+        let url = "//example.invalid/emoji.png";
+        for (lines, emote, width, scale) in [
+            (1, true, 340., 1.75),
+            (6, false, 340., 1.),
+            (7, false, 340., 1.),
+            (7, true, 218., 1.75),
+        ] {
+            let mut root = comment(1, 0);
+            root.member.uname = "评论用户".into();
+            root.reply_control.time_desc = "2 天前".into();
+            let mut reply = comment(2, 1);
+            reply.member.uname = "回复用户".into();
+            reply.content.message = "一条回复".into();
+            root.replies = Some(vec![reply]);
+            let mut message = vec!["一行评论"; lines].join("\n");
+            let mut covers = Covers::new()?;
+            if emote {
+                message.push_str("[笑]");
+                root.content = serde_json::from_value(serde_json::json!({
+                    "emote": { "[笑]": { "url": url } }
+                }))?;
+                let bitmap = Bitmap::from_rgba(64, 64, vec![255; 64 * 64 * 4])
+                    .ok_or_else(|| anyhow::anyhow!("emote"))?;
+                covers.seed_emote(url, bitmap);
+            }
+            root.content.message = message;
+            let mut comments = Comments::default();
+            comments.roots.append(page(1, vec![root]));
+            let mut app = CommentList(comments, client.clone(), covers);
+            let mut ctx = cpui::Context::new(crate::theme());
+            let mut screen =
+                cpui::Offscreen::with_fonts(width, 500., scale, &crate::options(true).fonts)?;
+            let has = |ctx: &cpui::Context, label: &str| {
+                ctx.accessibility()
+                    .nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some(label))
+            };
+            let top = |ctx: &cpui::Context, text: &str| {
+                ctx.accessibility()
+                    .nodes
+                    .into_iter()
+                    .find(|(_, node)| node.value() == Some(text))
+                    .and_then(|(_, node)| node.bounds())
+                    .map(|rect| rect.y0)
+                    .unwrap_or_else(|| panic!("missing {text}"))
+            };
+            ctx.input.push_shortcut(Shortcut::new('i'));
+            for _ in 0..4 {
+                ctx.frame(&mut screen, &mut app);
+            }
+            assert_eq!(app.0.roots.selected_id(), Some(1));
+            assert_eq!(
+                has(&ctx, "展开评论"),
+                lines > 6,
+                "{lines} lines, emote={emote}"
+            );
+            if lines > 6 {
+                let focus = crate::player::assert_sidebar_card_focus(&screen, scale);
+                let expand = ctx
+                    .accessibility()
+                    .nodes
+                    .into_iter()
+                    .find(|(_, n)| n.label() == Some("展开评论"))
+                    .and_then(|(_, n)| n.bounds())
+                    .ok_or_else(|| anyhow::anyhow!("missing expansion control"))?;
+                assert!(expand.x1 < f64::from(width) - 16. && expand.y1 < focus.end);
+            }
+            let metadata = top(&ctx, "2 天前");
+            let reply = top(&ctx, "一条回复");
+            ctx.input.push_shortcut(Shortcut::new('e'));
+            ctx.frame(&mut screen, &mut app);
+            assert_eq!(app.0.expanded.contains(&1), lines > 6);
+            ctx.frame(&mut screen, &mut app);
+            assert_eq!(has(&ctx, "收起评论"), lines > 6);
+            if lines > 6 {
+                let expanded = top(&ctx, "2 天前");
+                assert!(
+                    expanded - metadata >= f64::from(LINE_HEIGHT) - 1.,
+                    "{metadata} -> {expanded}"
+                );
+                assert!(top(&ctx, "一条回复") > reply);
+                let shot = screen.snapshot();
+                let start = (metadata * f64::from(scale)).ceil() as usize;
+                let end = (expanded * f64::from(scale)).floor() as usize;
+                assert!(
+                    shot.pixels
+                        .chunks_exact(shot.width as usize)
+                        .take(end)
+                        .skip(start)
+                        .flatten()
+                        .any(|pixel| {
+                            let [_, r, g, b] = pixel.to_be_bytes();
+                            r.min(g).min(b) > 160
+                        })
+                );
+                crate::tests::click_label(&mut ctx, &mut screen, &mut app, "收起评论")?;
+                assert!(app.0.expanded.is_empty());
+                ctx.frame(&mut screen, &mut app);
+                assert_eq!(top(&ctx, "一条回复"), reply);
+                crate::tests::click_label(&mut ctx, &mut screen, &mut app, "展开评论")?;
+                assert!(app.0.expanded.contains(&1));
+                ctx.frame(&mut screen, &mut app);
+                assert_eq!(top(&ctx, "2 天前"), expanded);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn focus_keeps_picture_and_replies_inside_the_comment() -> anyhow::Result<()> {
+        let mut covers = Covers::new()?;
+        let mut comments = Comments::fixture(&mut covers)?;
+        let first = comments
+            .roots
+            .items
+            .get_mut(&1)
+            .ok_or_else(|| anyhow::anyhow!("missing root"))?;
+        first.rcount = 20;
+        let mut reply = comment(4, 1);
+        reply.member.uname = "看视频的朋友".into();
+        reply.member.level_info.current_level = 5;
+        reply.content.message = "请问桌面上的时钟和天气是用什么工具做的？".into();
+        let mut answer = reply.clone();
+        answer.rpid = 5;
+        answer.member.uname = first.member.uname.clone();
+        answer.content.message = "时钟和天气都是系统自带的组件。".into();
+        first.replies = Some(vec![reply, answer]);
+        let mut app = CommentList(comments, Arc::new(Client::with_data_dir(None)?), covers);
+        let mut ctx = cpui::Context::new(crate::theme());
+        let scale = 1.75;
+        let mut screen =
+            cpui::Offscreen::with_fonts(340., 585., scale, &crate::options(true).fonts)?;
+        let bounds = |ctx: &cpui::Context, label: &str| {
+            ctx.accessibility()
+                .nodes
+                .into_iter()
+                .find(|(_, n)| n.label() == Some(label) || n.value() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .ok_or_else(|| anyhow::anyhow!("missing {label}"))
+        };
+        for _ in 0..3 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        let picture = bounds(&ctx, "查看评论图片")?;
+        ctx.input.push_shortcut(Shortcut::new('i'));
+        for _ in 0..3 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        assert_eq!(picture, bounds(&ctx, "查看评论图片")?);
+        let avatar = bounds(&ctx, "视频作者")?;
+        let expand = bounds(&ctx, "展开回复")?;
+        let frame = crate::player::assert_sidebar_card_focus(&screen, scale);
+        assert!(
+            avatar.x0 >= 24. && avatar.y0 >= frame.start + 7.5,
+            "{avatar:?}"
+        );
+        assert!(picture.x1 <= 316.);
+        assert!(expand.y1 + 7.5 <= frame.end, "{expand:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn keyboard_focus_keeps_both_edges_when_scrolling_between_comments() -> anyhow::Result<()> {
+        let mut first = comment(1, 0);
+        first.content.message = "第一条评论".into();
+        let mut second = comment(2, 0);
+        second.content.message = "带有两条回复的评论".into();
+        second.replies = Some(vec![comment(3, 2), comment(4, 2)]);
+        let client = Arc::new(Client::with_data_dir(None)?);
+        for scale in [1.75, 1., 1.25, 1.5, 2.] {
+            let mut comments = Comments::default();
+            comments
+                .roots
+                .append(page(2, vec![first.clone(), second.clone()]));
+            let mut app = CommentList(comments, client.clone(), Covers::new()?);
+            let mut ctx = cpui::Context::new(crate::theme());
+            let mut screen = cpui::Offscreen::new(340., 250., scale)?;
+            ctx.frame(&mut screen, &mut app);
+            for (key, id) in [('i', 1), ('j', 2), ('k', 1)] {
+                ctx.input.push_shortcut(Shortcut::new(key));
+                for _ in 0..3 {
+                    ctx.frame(&mut screen, &mut app);
+                }
+                assert_eq!(app.0.roots.selected_id(), Some(id));
+                crate::player::assert_sidebar_card_focus(&screen, scale);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn narrow_card_keeps_preview_images_inside_the_row() -> anyhow::Result<()> {
         let mut root = comment(1, 0);
@@ -2289,11 +2484,11 @@ mod tests {
             ctx.frame(&mut screen, &mut app);
         }
         assert_eq!(app.tiles.len(), 4);
-        assert_eq!(app.tiles[0].w, 196.0);
+        assert_eq!(app.tiles[0].w, 180.0);
         for (index, rect) in app.tiles.into_iter().enumerate() {
-            let left = if index == 0 { 0.0 } else { 10.0 };
+            let left = if index == 0 { 8.0 } else { 18.0 };
             assert!(
-                rect.w > 0.0 && rect.x >= left && rect.x + rect.w <= 196.0,
+                rect.w > 0.0 && rect.x >= left && rect.x + rect.w <= 188.0,
                 "{rect:?}"
             );
         }
@@ -2335,7 +2530,7 @@ mod tests {
 
     #[test]
     fn preview_pinch_keeps_the_pointer_anchor_then_allows_dragging() -> anyhow::Result<()> {
-        struct Preview(PictureView, Bitmap);
+        struct Preview(PictureView, Picture);
         impl cpui::App for Preview {
             fn ui(&mut self, ui: &mut Ui<'_>) {
                 self.0.show(ui, &self.1, (160., 120.));
@@ -2343,7 +2538,7 @@ mod tests {
         }
         let bitmap = Bitmap::from_rgba(320, 240, vec![255; 320 * 240 * 4])
             .ok_or_else(|| anyhow::anyhow!("invalid image"))?;
-        let mut app = Preview(PictureView::default(), bitmap);
+        let mut app = Preview(PictureView::default(), Picture::new(bitmap));
         let mut ctx = cpui::Context::new(crate::theme());
         let mut screen = cpui::Offscreen::new(160., 120., 1.25)?;
         ctx.frame(&mut screen, &mut app);
@@ -2381,6 +2576,7 @@ mod tests {
     {
         struct Gallery {
             comments: Comments,
+            covers: Covers,
             opening: bool,
             top: (usize, f32),
         }
@@ -2393,12 +2589,12 @@ mod tests {
                 if std::mem::take(&mut self.opening) {
                     ui.open_dialog(("comment-picture", self.comments.aid));
                 }
-                self.comments.preview(ui);
+                self.comments.preview(ui, &mut self.covers);
             }
         }
         let mut comments = Comments::default();
-        let mut image = picture(512, 512);
-        image.img_src.clear();
+        let image = picture(512, 512);
+        let src = picture_source(&image).ok_or_else(|| anyhow::anyhow!("invalid source"))?;
         let mut first = comment(10, 0);
         first.content.pictures = vec![image.clone(), image.clone()];
         let mut last = comment(20, 0);
@@ -2406,16 +2602,12 @@ mod tests {
         comments.roots.append(page(2, vec![first, last]));
         let bitmap = Bitmap::from_rgba(512, 512, vec![255; 512 * 512 * 4])
             .ok_or_else(|| anyhow::anyhow!("invalid image"))?;
-        comments.viewer = Some(Viewer {
-            id: 10,
-            index: 0,
-            groups: comments.picture_groups(10),
-            image: PictureState::Ready(bitmap),
-            view: PictureView::default(),
-            copy: None,
-        });
+        let mut covers = Covers::new()?;
+        covers.seed_picture(&src, bitmap);
+        comments.show_picture(10, 0);
         let mut app = Gallery {
             comments,
+            covers,
             opening: true,
             top: (0, 0.),
         };
@@ -2477,6 +2669,9 @@ mod tests {
         check_control(&ctx, "下一条带图评论", true);
         ctx.input.push_shortcut(Shortcut::new(Key::Escape));
         ctx.frame(&mut screen, &mut app);
+        assert!(app.comments.viewer.is_some());
+        ctx.input.push_shortcut(Shortcut::new('b'));
+        ctx.frame(&mut screen, &mut app);
         assert!(app.comments.viewer.is_none());
         Ok(())
     }
@@ -2514,14 +2709,9 @@ mod tests {
     fn picture_scaling_preserves_ratio_and_bounds_extreme_metadata() {
         let mut p = picture(1000, 4000);
         assert_eq!(
-            picture_source(&p),
-            Some("//i0.hdslb.com/bfs/new_dyn/example.jpg")
+            picture_source(&p).as_deref(),
+            Some("https://i0.hdslb.com/bfs/new_dyn/example.jpg")
         );
-        assert_eq!(picture_width(&p, THUMB_EDGE), 120);
-        assert_eq!(picture_width(&p, PREVIEW_EDGE), 128);
-        assert_eq!(picture_width(&picture(20, 10), THUMB_EDGE), 20);
-        assert_eq!(picture_width(&picture(1, u32::MAX), PREVIEW_EDGE), 1);
-        assert_eq!(picture_width(&picture(0, 0), THUMB_EDGE), THUMB_EDGE);
         assert_eq!(fit_picture((120, 480), (88.0, 76.0)), (19.0, 76.0));
         assert_eq!(fit_picture((480, 120), (88.0, 76.0)), (88.0, 22.0));
         p.img_src = "a".repeat(2049);
@@ -2535,14 +2725,11 @@ mod tests {
         let above = Rect::new(8.0, 0.0, 88.0, 10.0);
         let below = Rect::new(8.0, 210.0, 88.0, 76.0);
         let partial = Rect::new(8.0, 209.0, 88.0, 76.0);
-        assert!(visible_pictures(vec![(partial, &p)], None).is_empty());
-        assert!(visible_pictures(vec![(above, &p), (below, &p)], Some(view)).is_empty());
-        let duplicates = visible_pictures(vec![(partial, &p), (view, &p)], Some(view));
-        assert_eq!(duplicates.len(), 1);
-        assert_eq!(
-            duplicates.values().next().map(|(_, side)| *side),
-            Some(360.)
-        );
+        assert!(visible_pictures(vec![(above, &p), (below, &p)], view).is_empty());
+        let mut other = p.clone();
+        other.img_src = "https://i0.hdslb.com/bfs/new_dyn/example.jpg@128w.webp".into();
+        let duplicates = visible_pictures(vec![(partial, &p), (view, &other)], view);
+        assert_eq!(duplicates, ["https://i0.hdslb.com/bfs/new_dyn/example.jpg"]);
         let pictures: Vec<_> = (0..=THUMB_LIMIT)
             .map(|i| CommentPicture {
                 img_src: format!("bfs/new_dyn/{i}.png"),
@@ -2550,18 +2737,16 @@ mod tests {
             })
             .collect();
         let tiles = pictures.iter().map(|p| (view, p)).collect();
-        assert_eq!(visible_pictures(tiles, Some(view)).len(), THUMB_LIMIT);
+        assert_eq!(visible_pictures(tiles, view).len(), THUMB_LIMIT);
     }
 
     #[test]
-    fn png_limits_and_clipboard_round_trip() -> anyhow::Result<()> {
+    fn original_picture_clipboard_round_trip() -> anyhow::Result<()> {
         let bitmap = Bitmap::from_rgba(2, 1, vec![0, 0, 255, 255, 32, 64, 128, 128])
             .ok_or_else(|| anyhow::anyhow!("invalid fixture"))?;
         let image = ClipboardImage::from_bitmap(&bitmap)
             .ok_or_else(|| anyhow::anyhow!("PNG encoding failed"))?;
-        assert!(decode_picture(image.png(), 1).is_none());
-        assert!(decode_picture(b"not PNG", THUMB_EDGE).is_none());
-        let decoded = decode_picture(image.png(), THUMB_EDGE)
+        let (decoded, _) = crate::covers::decode_picture(image.png())
             .ok_or_else(|| anyhow::anyhow!("PNG decoding failed"))?;
         assert_eq!(decoded.rgba(), bitmap.rgba());
         Ok(())
@@ -2642,10 +2827,6 @@ mod tests {
         assert_eq!(comments.active().selected_id(), Some(22));
         comments.active_mut().step(0, 1);
         assert!(comments.shortcut('l', true).is_none());
-        assert!(matches!(
-            comments.shortcut('e', true),
-            Some(Action::Toggle(23))
-        ));
         assert!(comments.shortcut('u', false).is_none());
         assert!(matches!(
             comments.shortcut('u', true),
@@ -2658,6 +2839,10 @@ mod tests {
         assert!(matches!(comments.shortcut('b', true), Some(Action::Back)));
         comments.back();
         assert_eq!(comments.active().selected_id(), Some(20));
+        assert!(matches!(
+            comments.shortcut('b', true),
+            Some(Action::Navigate)
+        ));
         assert!(matches!(
             comments.shortcut('h', true),
             Some(Action::Navigate)

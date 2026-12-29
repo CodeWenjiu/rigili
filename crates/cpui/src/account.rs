@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use cpui::{Bitmap, Key, Ui};
+use cpui::{Bitmap, Ui};
 use qrcodegen::{QrCode, QrCodeEcc};
 use rigili_bilibili::{ApiError, Client, Nav, NavStat, QrPoll, api::login::cookies_from_login_url};
 
@@ -61,6 +61,13 @@ enum Poll {
 }
 
 impl Account {
+    pub(crate) fn logging_in(&self) -> bool {
+        matches!(
+            self.page,
+            Page::Generating(_) | Page::Polling { .. } | Page::Verifying(_) | Page::Retry(_)
+        )
+    }
+
     pub(crate) fn panel_height(&self) -> f32 {
         match self.page {
             Page::SignedIn { .. } | Page::Polling { .. } | Page::Generating(_) => 480.,
@@ -384,7 +391,7 @@ fn login_actions(ui: &mut Ui<'_>) -> (bool, bool) {
 }
 
 fn cancel_login(ui: &mut Ui<'_>) -> bool {
-    ui.button("取消登录").clicked() || ui.take_key(Key::Escape)
+    ui.button("取消登录").clicked() || crate::back::pressed(ui)
 }
 
 pub(crate) const LOGOUT: &str = "account-logout";
@@ -392,6 +399,9 @@ pub(crate) const LOGOUT: &str = "account-logout";
 fn logout_confirmed(ui: &mut Ui<'_>) -> bool {
     if ui.button("退出登录…").clicked() {
         ui.open_dialog(LOGOUT);
+    }
+    if crate::back::dialog(ui, LOGOUT) {
+        return false;
     }
     ui.alert_dialog(LOGOUT, "在本机退出登录？")
         .description("将删除本机保存的登录信息，不影响其他设备。")
@@ -535,7 +545,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_cancels_retry_without_starting_a_login() -> anyhow::Result<()> {
+    fn back_cancels_retry_without_starting_a_login() -> anyhow::Result<()> {
         struct View(Account, Arc<Client>, Covers);
         impl cpui::App for View {
             fn ui(&mut self, ui: &mut Ui<'_>) {
@@ -554,9 +564,52 @@ mod tests {
         let mut ctx = cpui::Context::new(cpui::Theme::light());
         let mut target = cpui::Offscreen::new(360., 480., 1.)?;
         ctx.frame(&mut target, &mut view);
-        ctx.input.push_shortcut(cpui::Shortcut::new(Key::Escape));
+        ctx.input
+            .push_shortcut(cpui::Shortcut::new(cpui::Key::Escape));
+        ctx.frame(&mut target, &mut view);
+        assert!(view.0.logging_in());
+        ctx.input.push_shortcut(cpui::Shortcut::new('b'));
         ctx.frame(&mut target, &mut view);
         assert!(matches!(view.0.page, Page::Guest));
+        assert!(!view.0.logging_in());
+        Ok(())
+    }
+
+    #[test]
+    fn logout_confirmation_ignores_escape_and_cancels_on_back() -> anyhow::Result<()> {
+        #[derive(Default)]
+        struct View {
+            open: bool,
+            confirming: bool,
+        }
+        impl cpui::App for View {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if std::mem::take(&mut self.open) {
+                    ui.open_dialog(LOGOUT);
+                }
+                assert!(!logout_confirmed(ui));
+                self.confirming = ui.is_dialog_open(LOGOUT);
+            }
+        }
+        let mut view = View::default();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut target = cpui::Offscreen::new(480., 360., 1.)?;
+        for hardware in [false, true] {
+            view.open = true;
+            ctx.frame(&mut target, &mut view);
+            assert!(view.confirming);
+            ctx.input
+                .push_shortcut(cpui::Shortcut::new(cpui::Key::Escape));
+            ctx.frame(&mut target, &mut view);
+            assert!(view.confirming);
+            if hardware {
+                ctx.input.back = true;
+            } else {
+                ctx.input.push_shortcut(cpui::Shortcut::new('b'));
+            }
+            ctx.frame(&mut target, &mut view);
+            assert!(!view.confirming);
+        }
         Ok(())
     }
 

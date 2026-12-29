@@ -3,11 +3,11 @@ use std::{io::ErrorKind, marker::PhantomData, rc::Rc};
 use cpui::raw_window_handle::{
     HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
 };
-use rigili_player::{Player, PlayerStatus};
+use rigili_player::Player;
 use wayland_backend::client::{Backend, ObjectId, WaylandError};
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop,
-    globals::{GlobalListContents, registry_queue_init},
+    globals::{GlobalList, GlobalListContents, registry_queue_init},
     protocol::{
         wl_compositor::WlCompositor,
         wl_keyboard::{self, WlKeyboard},
@@ -23,7 +23,12 @@ use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
 
-use crate::{danmaku::Renderer, native::WaylandOutput, preferences::Style, timed::Timed};
+use crate::{
+    cursor::Cursor,
+    danmaku::{Renderer, Scene},
+    native::WaylandOutput,
+    preferences::Style,
+};
 
 /// Bound to one CPUI window and player. Disable on the UI thread before closing
 /// the window or exiting the event loop, not in the app's eventual destructor.
@@ -103,9 +108,24 @@ pub(crate) fn wayland_window(ui: &cpui::Ui<'_>) -> Result<(Connection, WlSurface
 }
 
 impl Surface {
-    pub(crate) fn new(ui: &cpui::Ui<'_>, player: &Player) -> Result<Self, String> {
-        let (connection, parent) = wayland_window(ui)?;
-        let child = Child::new(&connection, &parent)?;
+    pub(crate) fn new(
+        ui: &cpui::Ui<'_>,
+        player: &Player,
+        cursor: &mut Option<Cursor>,
+    ) -> Result<Self, String> {
+        let (connection, parent) = wayland_window(ui).inspect_err(|_| {
+            if cursor.is_none() {
+                *cursor = Cursor::x11(ui);
+            }
+        })?;
+        let (globals, queue) = registry_queue_init::<Events>(&connection)
+            .map_err(|error| format!("Wayland registry: {error}"))?;
+        if cursor.is_none() {
+            *cursor = Cursor::wayland(&connection, &globals, &parent, ui.scale_factor());
+        }
+        let child = Child::new(&connection, &parent, &globals, queue);
+        globals.destroy();
+        let child = child?;
         let output = WaylandOutput::new(connection, child.surface.clone())?;
         child.flush()?;
         player.set_hdr_capabilities(output.hdr_capabilities());
@@ -137,14 +157,17 @@ impl Surface {
         }
     }
 
-    pub(crate) fn sync_danmaku(
-        &mut self,
-        area: Option<cpui::Rect>,
-        scale: f32,
-        status: &PlayerStatus,
-        timed: &Timed,
-        style: &Style,
-    ) {
+    pub(crate) fn danmaku_renderer(&self) -> Option<&Renderer> {
+        self.active
+            .as_ref()?
+            .child
+            .overlay
+            .as_ref()?
+            .renderer
+            .as_ref()
+    }
+
+    pub(crate) fn sync_danmaku(&mut self, scene: Option<&Scene>, scale: f32, style: &Style) {
         let Some(active) = &mut self.active else {
             return;
         };
@@ -156,8 +179,8 @@ impl Surface {
         else {
             return;
         };
-        if let Some(area) = area {
-            renderer.sync(status, timed, style, area, scale);
+        if let Some(scene) = scene {
+            renderer.sync(scene, style, scale);
         } else {
             renderer.clear();
         }
@@ -288,9 +311,12 @@ impl Active {
 }
 
 impl Child {
-    fn new(connection: &Connection, parent: &WlSurface) -> Result<Self, String> {
-        let (globals, queue) = registry_queue_init::<Events>(connection)
-            .map_err(|error| format!("Wayland registry: {error}"))?;
+    fn new(
+        connection: &Connection,
+        parent: &WlSurface,
+        globals: &GlobalList,
+        queue: EventQueue<Events>,
+    ) -> Result<Self, String> {
         let qh = queue.handle();
         let compositor: WlCompositor = globals
             .bind(&qh, 1..=6, ())
@@ -303,7 +329,6 @@ impl Child {
             format!("wp_viewporter unavailable: {error}")
         })?;
         let seat = globals.bind::<WlSeat, Events, _>(&qh, 5..=5, ()).ok();
-        globals.destroy();
 
         let surface = compositor.create_surface(&qh, ());
         let subsurface = subcompositor.get_subsurface(&surface, parent, &qh, ());

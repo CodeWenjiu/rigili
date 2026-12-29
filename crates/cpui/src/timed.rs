@@ -1,18 +1,22 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use cpui::{CursorIcon, Ui};
-use rigili_bilibili::{Client, Danmaku, DanmakuMode, LiveDanmaku, SubtitleFile, SubtitleTrack};
+use cpui::{Align, CursorIcon, IconName, Rect, Side, Ui};
+use rigili_bilibili::{
+    ApiError, Client, Danmaku, DanmakuMode, LiveDanmaku, SubtitleFile, SubtitleTrack,
+};
 use tokio::sync::mpsc;
 
-use crate::source::Source;
-use crate::{Job, Load, Target};
+use crate::tooltip::{self, Hint};
+use crate::{Job, Load, Target, preferences::Style, source::Source};
 
 const SEGMENT: f64 = 360.;
 const MAX_SCROLL_SECONDS: f64 = 30.;
-const MAX_ACTIVE: usize = 120;
+pub(crate) const FIXED_SECONDS: f64 = 4.;
 const MAX_LIVE: usize = 600;
 const MAX_CHARS: usize = 100;
+const COMPOSER_WIDTH: f32 = 480.;
 
 #[derive(Clone, Copy, Default, Hash, PartialEq, Eq)]
 enum Playback {
@@ -42,6 +46,13 @@ pub(crate) struct Timed {
     languages: Load<Languages>,
     feed: Feed,
     composer: Composer,
+    reactions: Reactions,
+}
+
+#[derive(Default)]
+pub(crate) struct BarResponse {
+    pub(crate) interacting: bool,
+    pub(crate) show_list: bool,
 }
 
 impl Default for Timed {
@@ -54,11 +65,23 @@ impl Default for Timed {
             languages: Load::Idle,
             feed: Feed::default(),
             composer: Composer::default(),
+            reactions: Reactions::default(),
         }
     }
 }
 
 impl Timed {
+    #[cfg(test)]
+    pub(crate) fn fixture(items: impl Into<Vec<Danmaku>>) -> Self {
+        Self {
+            feed: Feed {
+                items: items.into(),
+                ..Feed::default()
+            },
+            ..Self::default()
+        }
+    }
+
     fn switch(&mut self, playback: Playback) {
         if self.playback != playback {
             *self = Self {
@@ -73,7 +96,7 @@ impl Timed {
 
     pub(crate) fn tick(
         &mut self,
-        ui: &Ui<'_>,
+        ui: &mut Ui<'_>,
         client: &Arc<Client>,
         source: &Source,
         target: &Target,
@@ -92,9 +115,13 @@ impl Timed {
             }
             Playback::Video(aid, cid) => {
                 self.composer.poll();
-                if self.subtitles {
-                    self.request_languages(ui, client, source);
+                if self.reactions.account.is_some() {
+                    self.reactions.sync(client.account_uid().ok());
+                    if let Some(Err(error)) = self.reactions.poll() {
+                        ui.toast(crate::library::failure(error)).danger();
+                    }
                 }
+                self.request_languages(ui, client, source);
                 self.languages.poll();
                 if let Load::Ready(languages) = &mut self.languages {
                     languages.tick(ui, client, self.subtitles);
@@ -108,8 +135,71 @@ impl Timed {
         }
     }
 
+    pub(crate) fn reaction(&self, id: u64, initial_likes: u32) -> (u32, bool, bool) {
+        let (likes, liked) = self
+            .reactions
+            .confirmed
+            .get(&id)
+            .copied()
+            .unwrap_or((initial_likes, false));
+        let pending = self
+            .reactions
+            .pending
+            .as_ref()
+            .is_some_and(|like| like.id == id);
+        (likes, liked, pending)
+    }
+
+    pub(crate) fn toggle_like(
+        &mut self,
+        ui: &mut Ui<'_>,
+        client: &Arc<Client>,
+        id: u64,
+        initial_likes: u32,
+    ) {
+        let Playback::Video(_, cid) = self.playback else {
+            return;
+        };
+        if id == 0 || cid == 0 {
+            return;
+        }
+        self.reactions.sync(client.account_uid().ok());
+        let Some(account) = self.reactions.account else {
+            ui.toast("请先登录再点赞弹幕");
+            return;
+        };
+        if let Some(pending) = &self.reactions.pending {
+            if pending.id != id {
+                ui.toast("正在处理上一条弹幕的点赞，请稍后再试");
+            }
+            return;
+        }
+        let (likes, liked, _) = self.reaction(id, initial_likes);
+        let next_liked = !liked;
+        let client = Arc::clone(client);
+        self.reactions.pending = Some(Like {
+            id,
+            likes,
+            liked: next_liked,
+            job: Job::new(ui, async move {
+                if client.account_uid()? != account {
+                    return Err(ApiError::InvalidResponse("登录状态已改变".into()));
+                }
+                client.danmaku_thumbup(cid, id, next_liked).await
+            }),
+        });
+        ui.request_repaint();
+    }
+
     fn request_languages(&mut self, ui: &Ui<'_>, client: &Arc<Client>, source: &Source) {
-        if !matches!(self.languages, Load::Idle) || source.bvid.is_empty() {
+        if !matches!(self.languages, Load::Idle) {
+            return;
+        }
+        if let Some(info) = &source.subtitles {
+            self.languages = Load::Ready(Languages::new(info.tracks().cloned()));
+            return;
+        }
+        if source.bvid.is_empty() {
             return;
         }
         let client = Arc::clone(client);
@@ -136,38 +226,115 @@ impl Timed {
         (!text.is_empty()).then_some(text)
     }
 
-    pub(crate) fn visible(&self, seconds: f64) -> impl Iterator<Item = &Danmaku> {
+    pub(crate) fn visible(&self, seconds: f64) -> (Batch, impl Iterator<Item = &Danmaku>) {
         let items = &self.feed.items;
         let end = if self.danmaku && seconds.is_finite() {
             items.partition_point(|item| item.time <= seconds)
         } else {
             0
         };
-        items[end.saturating_sub(MAX_ACTIVE)..end]
-            .iter()
-            .filter(move |item| {
-                let duration = match item.mode {
-                    DanmakuMode::Top | DanmakuMode::Bottom => 4.,
-                    _ => self.scroll_seconds,
-                };
-                item.time > seconds - duration
-            })
+        let batch = Batch {
+            generation: self.feed.generation,
+            end: self.feed.live.as_ref().map_or(0, |live| live.first) + end,
+        };
+        let from = seconds - self.scroll_seconds.max(FIXED_SECONDS);
+        let start = items[..end].partition_point(|item| item.time <= from);
+        let messages = items[start..end].iter().filter(move |item| {
+            let duration = match item.mode {
+                DanmakuMode::Top | DanmakuMode::Bottom => FIXED_SECONDS,
+                _ => self.scroll_seconds,
+            };
+            item.time > seconds - duration
+        });
+        (batch, messages)
     }
 
-    pub(crate) fn bar(
+    pub(crate) fn focus_composer(&mut self, ui: &mut Ui<'_>, client: &Client) {
+        if !matches!(self.playback, Playback::Video(..)) || self.composer.post.is_some() {
+            return;
+        }
+        if client.account_uid().is_err() {
+            ui.toast("请先登录再发送弹幕");
+            return;
+        }
+        self.composer.focus_requested = true;
+    }
+
+    pub(crate) fn composing(&self) -> bool {
+        self.composer.focus_requested || self.composer.active || self.composer.post.is_some()
+    }
+
+    pub(crate) fn composer_row(
         &mut self,
         ui: &mut Ui<'_>,
         client: &Arc<Client>,
         source: &Source,
         seconds: f64,
-    ) -> bool {
-        if !matches!(self.playback, Playback::Video(aid, cid) if (aid, cid) == (source.aid, source.cid))
-        {
+    ) {
+        ui.row().w_fill().justify_center().children(|ui| {
+            ui.row()
+                .w_fill()
+                .max_w(COMPOSER_WIDTH)
+                .items_center()
+                .gap(6)
+                .children(|ui| {
+                    self.composer.ui(ui, client, source, seconds, true);
+                });
+        });
+    }
+
+    pub(crate) fn bar(
+        &mut self,
+        ui: &mut Ui<'_>,
+        style: &mut Style,
+        composer: Option<(&Arc<Client>, &Source, f64)>,
+    ) -> BarResponse {
+        if self.playback == Playback::None {
             ui.spacer();
-            return false;
+            return BarResponse::default();
         }
-        ui.switch(&mut self.danmaku, "弹幕").tooltip("切换弹幕  D");
-        self.composer.ui(ui, client, source, seconds, true)
+        let composer = composer
+            .filter(|(_, source, _)| self.playback == Playback::Video(source.aid, source.cid));
+        let align = if composer.is_some() {
+            Align::Start
+        } else {
+            Align::Center
+        };
+        ui.row()
+            .w_fill()
+            .min_w(0)
+            .when(composer.is_some(), |row| row.px(12))
+            .justify_center()
+            .children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .min_w(0)
+                    .max_w(COMPOSER_WIDTH)
+                    .gap(6)
+                    .items_center()
+                    .justify_center()
+                    .children(|ui| {
+                        if OverlayIcon::Danmaku.button(ui, self.danmaku).clicked() {
+                            self.danmaku = !self.danmaku;
+                            ui.request_repaint();
+                        }
+                        let settings = tooltip::icon(ui, "弹幕设置", IconName::Settings);
+                        let popup = crate::back::popup(ui, |ui| {
+                            ui.popover(&settings)
+                                .side(Side::Top)
+                                .align(align)
+                                .w(296)
+                                .children(|ui| danmaku_settings(ui, style))
+                        });
+                        if let Some((client, source, seconds)) = composer {
+                            self.composer.ui(ui, client, source, seconds, true);
+                        }
+                        BarResponse {
+                            interacting: popup.is_some(),
+                            show_list: popup == Some(true),
+                        }
+                    })
+            })
     }
 
     pub(crate) fn ui(
@@ -181,12 +348,7 @@ impl Timed {
         ui.key(("timed", self.playback), |ui| {
             ui.column().w_fill().h_fill().p(12).gap(8).children(|ui| {
                 let live = match self.playback {
-                    Playback::Video(aid, cid) if (aid, cid) == (source.aid, source.cid) => {
-                        self.request_languages(ui, client, source);
-                        self.subtitle_picker(ui);
-                        ui.separator();
-                        false
-                    }
+                    Playback::Video(aid, cid) if (aid, cid) == (source.aid, source.cid) => false,
                     Playback::Live(_) => true,
                     _ => {
                         ui.text("当前播放不支持在线字幕和弹幕").text_sm().muted();
@@ -203,63 +365,126 @@ impl Timed {
         seek
     }
 
-    fn subtitle_picker(&mut self, ui: &mut Ui<'_>) {
-        ui.column().w_fill().gap(6).children(|ui| {
-            ui.switch(&mut self.subtitles, "字幕")
-                .tooltip("切换字幕  T");
-            match &mut self.languages {
-                Load::Pending(_) => {
-                    ui.text("正在获取字幕…").text_sm().muted();
-                }
-                Load::Failed => {
-                    if ui.button("重新获取字幕").small().outline().clicked() {
-                        self.languages = Load::Idle;
-                        ui.request_repaint();
-                    }
-                }
-                Load::Ready(languages) if !languages.tracks.is_empty() => {
-                    let mut selected = self.subtitles.then_some(languages.selected);
-                    let options: Vec<_> = std::iter::once((None, "关闭"))
-                        .chain(
-                            languages
-                                .tracks
-                                .iter()
-                                .enumerate()
-                                .map(|(i, track)| (Some(i), track.label())),
-                        )
-                        .collect();
-                    if ui
-                        .select(&mut selected, &options)
-                        .small()
-                        .w_fill()
-                        .aria_label("字幕语言")
-                        .changed()
-                    {
-                        languages.select(selected, &mut self.subtitles);
-                        ui.request_repaint();
-                    }
-                }
-                _ => {
-                    ui.text("暂无字幕").text_sm().muted();
-                }
-            }
-        });
-        if self.subtitles
-            && let Load::Ready(languages) = &mut self.languages
-        {
-            match &languages.file {
-                Load::Failed => {
-                    if ui.button("字幕加载失败，重试").small().outline().clicked() {
-                        languages.file = Load::Idle;
-                        ui.request_repaint();
-                    }
-                }
-                Load::Pending(_) => {
-                    ui.text("正在加载字幕…").text_sm().muted();
-                }
-                _ => {}
-            }
+    pub(crate) fn has_subtitles(&self) -> bool {
+        self.languages.value().is_some_and(|l| !l.tracks.is_empty())
+    }
+
+    pub(crate) fn subtitle_button(&mut self, ui: &mut Ui<'_>, style: &mut Style) -> bool {
+        if !self.has_subtitles() && !matches!(self.languages, Load::Pending(_) | Load::Failed) {
+            return false;
         }
+        let button = OverlayIcon::Subtitle.button(ui, self.subtitles);
+        crate::back::popup(ui, |ui| {
+            ui.popover(&button)
+                .side(Side::Top)
+                .align(Align::End)
+                .w(240)
+                .children(|ui| match &mut self.languages {
+                    Load::Ready(languages) => languages.ui(ui, &mut self.subtitles, style),
+                    Load::Failed => {
+                        if ui.button("重新获取字幕").small().ghost().clicked() {
+                            self.languages = Load::Idle;
+                            ui.request_repaint();
+                        }
+                    }
+                    _ => {
+                        ui.text("正在获取字幕…").text_sm().muted();
+                    }
+                })
+        })
+        .is_some()
+    }
+}
+
+fn danmaku_settings(ui: &mut Ui<'_>, style: &mut Style) -> bool {
+    let detailed = ui.local("detailed", || false);
+    ui.with_theme(ui.theme().compact(), |ui| {
+        ui.column()
+            .w_fill()
+            .gap(if detailed { 6 } else { 12 })
+            .children(|ui| {
+                if detailed {
+                    style.danmaku_sliders(ui);
+                } else {
+                    style.danmaku_presets(ui);
+                }
+            });
+    });
+    ui.separator();
+    let (toggle, show_list) = ui.row().w_fill().items_center().children(|ui| {
+        let toggle = ui
+            .button(if detailed {
+                "常用选项"
+            } else {
+                "精细调节"
+            })
+            .small()
+            .ghost()
+            .clicked();
+        ui.spacer();
+        (toggle, ui.button("弹幕列表").small().ghost().clicked())
+    });
+    if toggle {
+        ui.local_mut("detailed", || false, |value| *value = !detailed);
+        ui.request_repaint();
+    }
+    if show_list {
+        ui.close_popover();
+    }
+    show_list
+}
+
+enum OverlayIcon {
+    Danmaku,
+    Subtitle,
+}
+
+impl OverlayIcon {
+    fn button(self, ui: &mut Ui<'_>, enabled: bool) -> cpui::Response {
+        let (label, key) = match self {
+            Self::Danmaku if enabled => ("关闭弹幕", "D"),
+            Self::Danmaku => ("开启弹幕", "D"),
+            Self::Subtitle => ("字幕", "T"),
+        };
+        let theme = ui.theme();
+        let color = if enabled {
+            theme.accent
+        } else {
+            theme.muted_foreground
+        };
+        ui.stack().size(32, 32).center().children(|ui| {
+            let response = ui
+                .button("")
+                .ghost()
+                .w(32)
+                .aria_label(label)
+                .response()
+                .hint(ui, format_args!("{label}  {key}"));
+            ui.canvas(20, 20).pointer_events_none().paint(|p| {
+                match self {
+                    Self::Danmaku => {
+                        p.icon(IconName::MessageSquare, Rect::new(0., 0., 20., 20.), color);
+                        if enabled {
+                            p.line((6., 7.), (14., 7.), 1.4, color);
+                            p.line((6., 10.5), (11., 10.5), 1.4, color);
+                        }
+                    }
+                    Self::Subtitle => {
+                        let mut outline = cpui::Path::new();
+                        outline.rounded_rect(Rect::new(2., 4., 16., 12.), 3.);
+                        p.stroke_path(&outline, cpui::StrokeStyle::new(1.5), color);
+                        let text = if enabled { color } else { color.alpha(0.4) };
+                        p.line((5.5, 8.5), (14.5, 8.5), 1.5, text);
+                        p.line((5.5, 12.), (8., 12.), 1.5, text);
+                        p.line((11., 12.), (14.5, 12.), 1.5, text);
+                    }
+                }
+                if !enabled {
+                    p.line((3., 3.), (17., 17.), 1.6, color);
+                }
+            });
+            response
+        })
     }
 }
 
@@ -278,6 +503,68 @@ impl Languages {
             selected: SubtitleTrack::default_index(&tracks).unwrap_or_default(),
             tracks,
             file: Load::Idle,
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui<'_>, enabled: &mut bool, style: &mut Style) {
+        if *enabled && ui.local("position", || false) {
+            if ui
+                .button("返回字幕列表")
+                .icon(IconName::ArrowLeft)
+                .small()
+                .ghost()
+                .clicked()
+            {
+                ui.local_mut("position", || false, |open| *open = false);
+                ui.request_repaint();
+            }
+            style.subtitle_position(ui);
+            return;
+        }
+        let current = enabled.then_some(self.selected);
+        let row_height = ui.theme().row_height;
+        let rows = self.tracks.len() + 1;
+        let visible = rows.min((240. / row_height) as usize);
+        ui.scroll()
+            .w_fill()
+            .h(visible as f32 * row_height)
+            .gap(0)
+            .when(rows > visible, |list| {
+                list.scrollbar(cpui::Scrollbar::Auto).scrollbar_gutter()
+            })
+            .children(|ui| {
+                for selection in std::iter::once(None).chain((0..self.tracks.len()).map(Some)) {
+                    let label = selection.map_or("关闭", |i| self.tracks[i].label());
+                    if ui.menu_item(label).checked(selection == current).clicked() {
+                        self.select(selection, enabled);
+                        ui.close_popover();
+                        ui.request_repaint();
+                    }
+                }
+            });
+        if *enabled {
+            match self.file {
+                Load::Failed => {
+                    if ui.button("字幕加载失败，重试").small().ghost().clicked() {
+                        self.file = Load::Idle;
+                        ui.request_repaint();
+                    }
+                }
+                Load::Pending(_) => {
+                    ui.text("正在加载字幕…").text_sm().muted();
+                }
+                _ => {}
+            }
+            ui.separator();
+            let adjust = ui.row().w_fill().items_center().children(|ui| {
+                ui.text("可直接拖动字幕").text_sm().muted();
+                ui.spacer();
+                ui.button("字幕位置").small().ghost().clicked()
+            });
+            if adjust {
+                ui.local_mut("position", || false, |open| *open = true);
+                ui.request_repaint();
+            }
         }
     }
 
@@ -323,8 +610,15 @@ fn subtitle_url_allowed(url: &str) -> bool {
         .any(|suffix| host.ends_with(suffix))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Batch {
+    generation: u64,
+    end: usize,
+}
+
 #[derive(Default)]
 struct Feed {
+    generation: u64,
     items: Vec<Danmaku>,
     loaded: Vec<u32>,
     failed: Vec<u32>,
@@ -347,6 +641,7 @@ impl Feed {
     fn window(&mut self, current: u32) {
         let keep = |index: &u32| index.abs_diff(current) <= 1;
         if self.loaded.iter().any(|i| !keep(i)) {
+            self.generation = self.generation.wrapping_add(1);
             self.loaded.retain(keep);
             self.items.retain(|item| keep(&segment_at(item.time)));
         }
@@ -357,6 +652,7 @@ impl Feed {
     }
 
     fn insert(&mut self, index: u32, items: Vec<Danmaku>) {
+        self.generation = self.generation.wrapping_add(1);
         let start = self
             .items
             .partition_point(|item| segment_at(item.time) < index);
@@ -449,7 +745,8 @@ impl Feed {
             .gap(6)
             .children(|ui| {
                 ui.switch(enabled, if live { "直播弹幕" } else { "弹幕" })
-                    .tooltip("切换弹幕  D");
+                    .response()
+                    .hint(ui, "切换弹幕  D");
                 ui.text(format_args!("{} 条", self.items.len()))
                     .text_sm()
                     .muted();
@@ -514,18 +811,15 @@ impl Feed {
                 } else {
                     row.hover(|s| s.bg(theme.muted))
                 };
-                let (_, response) = row.children_with_response(|ui| {
+                let (text, response) = row.children_with_response(|ui| {
                     let time = item.time as u64;
                     ui.text(format_args!("{:02}:{:02}", time / 60, time % 60))
                         .text_sm()
                         .tabular_nums(true)
                         .muted();
-                    ui.text(&item.text)
-                        .text_sm()
-                        .truncate()
-                        .w_fill()
-                        .tooltip(&item.text);
+                    ui.text(&item.text).text_sm().truncate().w_fill().response()
                 });
+                text.hint_for(ui, &response, &item.text);
                 if !live && response.hovered() {
                     ui.set_cursor(CursorIcon::Pointer);
                 }
@@ -577,9 +871,51 @@ impl Live {
 }
 
 #[derive(Default)]
+struct Reactions {
+    account: Option<u64>,
+    confirmed: HashMap<u64, (u32, bool)>,
+    pending: Option<Like>,
+}
+
+struct Like {
+    id: u64,
+    likes: u32,
+    liked: bool,
+    job: Job<Result<(), ApiError>>,
+}
+
+impl Reactions {
+    fn sync(&mut self, account: Option<u64>) {
+        let account = account.filter(|id| *id != 0);
+        if self.account != account {
+            *self = Self {
+                account,
+                ..Self::default()
+            };
+        }
+    }
+
+    fn poll(&mut self) -> Option<Result<(), ApiError>> {
+        let result = self.pending.as_mut()?.job.poll()?;
+        let like = self.pending.take()?;
+        if result.is_ok() {
+            let likes = if like.liked {
+                like.likes.saturating_add(1)
+            } else {
+                like.likes.saturating_sub(1)
+            };
+            self.confirmed.insert(like.id, (likes, like.liked));
+        }
+        Some(result)
+    }
+}
+
+#[derive(Default)]
 struct Composer {
     account: Option<u64>,
     draft: String,
+    focus_requested: bool,
+    active: bool,
     post: Option<Job<bool>>,
     sent: Option<bool>,
 }
@@ -614,7 +950,8 @@ impl Composer {
         source: &Source,
         seconds: f64,
         inline: bool,
-    ) -> bool {
+    ) {
+        let focus = std::mem::take(&mut self.focus_requested) && self.post.is_none();
         let account = client.account_uid().ok();
         if self.account != account {
             *self = Self {
@@ -623,8 +960,10 @@ impl Composer {
             };
         }
         if account.is_none() {
-            ui.text("登录后可发送弹幕").text_sm().muted().truncate();
-            return false;
+            if !inline {
+                ui.text("登录后可发送弹幕").text_sm().muted().truncate();
+            }
+            return;
         }
         let sending = self.post.is_some();
         let (focused, submitted) = ui.key(("danmaku-input", account), |ui| {
@@ -637,8 +976,11 @@ impl Composer {
             if input.changed() {
                 self.sent = None;
             }
+            if focus {
+                ui.focus(&input);
+            }
             (
-                input.focused(),
+                input.focused() || focus,
                 input.submitted() && ui.input().preedit.is_empty(),
             )
         });
@@ -667,9 +1009,10 @@ impl Composer {
                     .small()
                     .loading(sending)
                     .disabled(!valid)
-                    .clicked()
+                    .response()
             });
-        if (send || submitted) && valid {
+        self.active = focused || send.pressed();
+        if (send.clicked() || submitted) && valid {
             let client = Arc::clone(client);
             let cid = source.cid;
             let bvid = source.bvid.clone();
@@ -684,7 +1027,6 @@ impl Composer {
             }));
             ui.request_repaint();
         }
-        focused || self.post.is_some()
     }
 }
 
@@ -692,6 +1034,77 @@ impl Composer {
 mod tests {
     use super::*;
     use rigili_bilibili::SubtitleLine;
+
+    fn pending_like(
+        id: u64,
+        likes: u32,
+        liked: bool,
+    ) -> (Like, std::sync::mpsc::Sender<Result<(), ApiError>>) {
+        let (tx, result) = std::sync::mpsc::channel();
+        let job = Job {
+            result,
+            task: tokio::spawn(std::future::pending()),
+        };
+        (
+            Like {
+                id,
+                likes,
+                liked,
+                job,
+            },
+            tx,
+        )
+    }
+
+    #[tokio::test]
+    async fn danmaku_likes_only_change_on_success() {
+        let mut timed = Timed::default();
+        timed.switch(Playback::Video(1, 2));
+        timed.reactions.sync(Some(42));
+        let (like, send) = pending_like(9, 7, true);
+        timed.reactions.pending = Some(like);
+        assert_eq!(timed.reaction(9, 7), (7, false, true));
+        assert_eq!(timed.reaction(8, 2), (2, false, false));
+        assert!(timed.reactions.poll().is_none());
+        assert!(send.send(Ok(())).is_ok());
+        assert!(matches!(timed.reactions.poll(), Some(Ok(()))));
+        assert_eq!(timed.reaction(9, 7), (8, true, false));
+
+        let (unlike, send) = pending_like(9, 8, false);
+        timed.reactions.pending = Some(unlike);
+        assert!(
+            send.send(Err(ApiError::InvalidResponse(String::new())))
+                .is_ok()
+        );
+        assert!(matches!(timed.reactions.poll(), Some(Err(_))));
+        assert_eq!(timed.reaction(9, 7), (8, true, false));
+
+        let (unlike, send) = pending_like(9, 8, false);
+        timed.reactions.pending = Some(unlike);
+        assert!(send.send(Ok(())).is_ok());
+        assert!(matches!(timed.reactions.poll(), Some(Ok(()))));
+        assert_eq!(timed.reaction(9, 7), (7, false, false));
+    }
+
+    #[tokio::test]
+    async fn switching_account_or_video_discards_danmaku_reactions() {
+        let mut timed = Timed::default();
+        timed.switch(Playback::Video(1, 2));
+        timed.reactions.sync(Some(42));
+        for switch_account in [true, false] {
+            timed.reactions.confirmed.insert(9, (8, true));
+            let (like, send) = pending_like(10, 0, true);
+            timed.reactions.pending = Some(like);
+            if switch_account {
+                timed.reactions.sync(Some(43));
+            } else {
+                timed.switch(Playback::Video(1, 3));
+            }
+            assert!(send.send(Ok(())).is_err());
+            assert_eq!(timed.reaction(9, 7), (7, false, false));
+            assert_eq!(timed.reaction(10, 0), (0, false, false));
+        }
+    }
 
     fn item(time: f64) -> Danmaku {
         Danmaku {
@@ -704,6 +1117,94 @@ mod tests {
             mid_hash: None,
             text: "测试".into(),
         }
+    }
+
+    #[test]
+    fn subtitle_popup_selects_tracks_and_keeps_position_separate() -> anyhow::Result<()> {
+        #[derive(Default)]
+        struct Bar {
+            timed: Timed,
+            style: Style,
+            open: bool,
+        }
+        impl cpui::App for Bar {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.column().fill().p(12).children(|ui| {
+                    ui.spacer();
+                    ui.row().w_fill().items_center().children(|ui| {
+                        ui.spacer();
+                        self.open = self.timed.subtitle_button(ui, &mut self.style);
+                    });
+                });
+            }
+        }
+        let mut app = Bar::default();
+        let mut theme = crate::theme();
+        theme.motion = 0.;
+        let mut ctx = cpui::Context::new(theme);
+        let mut screen =
+            cpui::Offscreen::with_fonts(400., 440., 1.75, &crate::options(true).fonts)?;
+        app.timed.switch(Playback::Video(1, 2));
+        app.timed.languages = Load::Ready(Languages::new(std::iter::empty()));
+        ctx.frame(&mut screen, &mut app);
+        assert!(
+            !ctx.accessibility()
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("字幕"))
+        );
+        app.timed.languages = Load::Ready(Languages::new(
+            [
+                "中文（简体）",
+                "English",
+                "中文（繁體）",
+                "日本語",
+                "Deutsch",
+                "Français",
+                "Español",
+                "Italiano",
+                "한국어",
+                "Português",
+                "Bahasa Indonesia",
+                "ภาษาไทย",
+            ]
+            .into_iter()
+            .map(|name| SubtitleTrack {
+                lan_doc: name.into(),
+                subtitle_url: "//i0.hdslb.com/sub".into(),
+                ..Default::default()
+            }),
+        ));
+        ctx.frame(&mut screen, &mut app);
+        crate::tests::click_label(&mut ctx, &mut screen, &mut app, "字幕")?;
+        ctx.frame(&mut screen, &mut app);
+        assert!(app.open && !app.timed.subtitles);
+        crate::tests::click_label(&mut ctx, &mut screen, &mut app, "English")?;
+        ctx.frame(&mut screen, &mut app);
+        assert!(!app.open && app.timed.subtitles);
+        assert_eq!(app.timed.languages.value().map(|l| l.selected), Some(1));
+        app.style.y = 0.3;
+        app.style.font_scale = 1.5;
+        crate::tests::click_label(&mut ctx, &mut screen, &mut app, "字幕")?;
+        ctx.frame(&mut screen, &mut app);
+        crate::tests::click_label(&mut ctx, &mut screen, &mut app, "字幕位置")?;
+        ctx.frame(&mut screen, &mut app);
+        crate::tests::click_label(&mut ctx, &mut screen, &mut app, "恢复默认位置")?;
+        assert_eq!(app.style.y, Style::default().y);
+        assert_eq!(app.style.font_scale, 1.5);
+        crate::tests::click_label(&mut ctx, &mut screen, &mut app, "返回字幕列表")?;
+        crate::tests::click_label(&mut ctx, &mut screen, &mut app, "关闭")?;
+        assert!(!app.timed.subtitles && app.timed.danmaku);
+        assert_eq!(app.timed.languages.value().map(|l| l.selected), Some(1));
+        crate::tests::click_label(&mut ctx, &mut screen, &mut app, "字幕")?;
+        ctx.input.pointer = Some((240., 280.));
+        ctx.frame(&mut screen, &mut app);
+        ctx.input.scroll = 400.;
+        ctx.frame(&mut screen, &mut app);
+        ctx.frame(&mut screen, &mut app);
+        crate::tests::click_label(&mut ctx, &mut screen, &mut app, "ภาษาไทย")?;
+        assert_eq!(app.timed.languages.value().map(|l| l.selected), Some(11));
+        Ok(())
     }
 
     #[test]
@@ -787,10 +1288,10 @@ mod tests {
         feed.failed.push(3);
         assert_eq!(feed.next_segment(719.), None);
         assert_eq!(
-            timed.visible(361.).map(|d| d.time).collect::<Vec<_>>(),
+            timed.visible(361.).1.map(|d| d.time).collect::<Vec<_>>(),
             [359., 360.]
         );
-        assert_eq!(timed.visible(353.).count(), 1);
+        assert_eq!(timed.visible(353.).1.count(), 1);
         timed.feed.window(8);
         assert!(timed.feed.items.is_empty());
         assert!(timed.feed.failed.is_empty());
@@ -804,22 +1305,24 @@ mod tests {
         timed.feed.items[1].mode = DanmakuMode::Top;
         timed.scroll_seconds = 2.;
         assert_eq!(
-            timed.visible(3.).map(|d| d.mode).collect::<Vec<_>>(),
+            timed.visible(3.).1.map(|d| d.mode).collect::<Vec<_>>(),
             [DanmakuMode::Top]
         );
         timed.scroll_seconds = 24.;
-        assert_eq!(timed.visible(20.).count(), 1);
+        assert_eq!(timed.visible(20.).1.count(), 1);
     }
 
     #[test]
-    fn only_newest_active_rows_are_visible() {
+    fn density_never_shortens_the_visible_time_window() {
         let mut timed = Timed::default();
-        timed.feed.items = (0..=MAX_ACTIVE).map(|i| item(i as f64 / 100.)).collect();
-        assert_eq!(timed.visible(2.).count(), MAX_ACTIVE);
-        assert_eq!(timed.visible(2.).next().map(|d| d.time), Some(0.01));
-        assert_eq!(timed.visible(f64::NAN).count(), 0);
+        timed.feed.items = (0..=500).map(|i| item(i as f64 / 500.)).collect();
+        assert_eq!(timed.visible(2.).1.count(), 501);
+        assert_eq!(timed.visible(2.).1.next().map(|d| d.time), Some(0.));
+        assert_eq!(timed.visible(8.).1.count(), 500);
+        assert_eq!(timed.visible(9.).1.count(), 0);
+        assert_eq!(timed.visible(f64::NAN).1.count(), 0);
         timed.danmaku = false;
-        assert_eq!(timed.visible(2.).count(), 0);
+        assert_eq!(timed.visible(2.).1.count(), 0);
         assert!(!displayable(DanmakuMode::Advanced));
         assert!(!displayable(DanmakuMode::Code));
     }
@@ -875,6 +1378,64 @@ mod tests {
         );
         assert_eq!(Feed::drain_live(&mut items, &mut rx, 0.), MAX_LIVE);
         assert!(items.is_empty());
+    }
+
+    #[test]
+    fn inline_danmaku_bar_shrinks_and_stays_centered_on_wide_screens() -> anyhow::Result<()> {
+        struct Bar(Timed, Arc<Client>, Source);
+        impl cpui::App for Bar {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.row().w_fill().children(|ui| {
+                    self.0
+                        .bar(ui, &mut Style::default(), Some((&self.1, &self.2, 1.)));
+                });
+            }
+        }
+        let client = Arc::new(Client::with_data_dir(None)?);
+        client.set_cookies([("DedeUserID".into(), "42".into())]);
+        let source = Source {
+            aid: 1,
+            cid: 2,
+            ..Default::default()
+        };
+        let mut timed = Timed::default();
+        timed.switch(Playback::Video(source.aid, source.cid));
+        let mut app = Bar(timed, client, source);
+        for (width, scale) in [(300., 1.), (504., 1.), (1200., 1.75), (2160., 1.)] {
+            let mut ctx = cpui::Context::new(crate::theme());
+            let mut screen = cpui::Offscreen::new(width, 56., scale)?;
+            for _ in 0..3 {
+                ctx.frame(&mut screen, &mut app);
+            }
+            let nodes = ctx.accessibility().nodes;
+            let bounds = |text: &str| {
+                nodes
+                    .iter()
+                    .find(|(_, node)| {
+                        node.label() == Some(text) || node.placeholder() == Some(text)
+                    })
+                    .and_then(|(_, node)| node.bounds())
+                    .ok_or_else(|| anyhow::anyhow!("missing {text}"))
+            };
+            let toggle = bounds("关闭弹幕")?;
+            let settings = bounds("弹幕设置")?;
+            let input = bounds("发一条弹幕，回车发送")?;
+            let send = bounds("发送")?;
+            let width = f64::from(width);
+            let expected = (width - 24.).min(480.);
+            assert!(
+                (send.x1 - toggle.x0 - expected).abs() <= 1.,
+                "{toggle:?} {send:?}"
+            );
+            assert!((toggle.x0 + send.x1 - width).abs() <= 1.);
+            assert!(
+                toggle.x1 < settings.x0
+                    && settings.x1 < input.x0
+                    && input.x0 < input.x1
+                    && input.x1 < send.x0
+            );
+        }
+        Ok(())
     }
 
     #[test]

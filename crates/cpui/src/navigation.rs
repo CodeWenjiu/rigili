@@ -2,8 +2,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::preferences::{Settings, Writer};
+use crate::tooltip::{self, Hint};
 use cpui::{
-    Color, CursorIcon, FillRule, IconName, Key, Path, Place, Response, Shortcut, Theme, Ui,
+    Color, CursorIcon, Edges, FillRule, IconName, Key, Path, Place, Response, Shortcut, Theme, Ui,
 };
 use rigili_bilibili::api::search::{SearchOrder, SearchType};
 use rigili_bilibili::{ApiError, Client};
@@ -124,13 +125,7 @@ impl SearchTab {
                     .gap(if available < 660. { 6 } else { 16 })
                     .children(|ui| {
                         if available < 390. {
-                            let mut tab = self;
-                            if ui
-                                .select(&mut tab, SEARCH)
-                                .small()
-                                .aria_label("内容分类")
-                                .changed()
-                            {
+                            if let Some(tab) = choice_menu(ui, "内容分类", SEARCH, &self) {
                                 next = Some(search_feed(query, tab, order));
                             }
                             return;
@@ -224,22 +219,13 @@ fn more_filters(ui: &mut Ui<'_>) {
             });
             ui.text("更多筛选").text_size(12);
         });
-    ui.tooltip(&response, "暂未支持更多筛选");
+    response.hint(ui, "暂未支持更多筛选");
 }
 
 fn search_order(ui: &mut Ui<'_>, order: SearchOrder, available: f32) -> Option<SearchOrder> {
     let mut next = step(ORDERS, &order, direction(ui, true));
     if available < 520. {
-        let mut choice = order;
-        if ui
-            .select(&mut choice, ORDERS)
-            .small()
-            .aria_label("搜索排序")
-            .changed()
-        {
-            next = Some(choice);
-        }
-        return next;
+        return choice_menu(ui, "搜索排序", ORDERS, &order).or(next);
     }
     let t = ui.theme();
     ui.with_theme(
@@ -269,6 +255,46 @@ fn search_order(ui: &mut Ui<'_>, order: SearchOrder, available: f32) -> Option<S
 
 fn search_feed(query: &str, kind: SearchTab, order: SearchOrder) -> Feed {
     Feed::Search(query.to_owned(), kind, order)
+}
+
+pub(crate) fn choice_menu<T: Clone + PartialEq>(
+    ui: &mut Ui<'_>,
+    label: &str,
+    choices: &[(T, &str)],
+    current: &T,
+) -> Option<T> {
+    let (_, title) = choices.iter().find(|(value, _)| value == current)?;
+    let trigger = ui
+        .button(title)
+        .small()
+        .outline()
+        .icon_end(IconName::ChevronDown)
+        .aria_label(label)
+        .response();
+    let open = crate::back::popup(ui, |ui| {
+        ui.dropdown_menu(&trigger).children(|ui| {
+            let mut selected = None;
+            for (value, title) in choices {
+                if ui
+                    .menu_item(title)
+                    .when(value == current, |item| item.icon(IconName::Check))
+                    .clicked()
+                    && value != current
+                {
+                    selected = Some(value.clone());
+                }
+            }
+            selected
+        })
+    });
+    if let Some(selected) = open {
+        return selected;
+    }
+    if !trigger.focused() {
+        return None;
+    }
+    let delta = isize::from(ui.key_pressed(Key::Down)) - isize::from(ui.key_pressed(Key::Up));
+    step(choices, current, delta)
 }
 
 pub(crate) fn direction(ui: &Ui<'_>, shifted: bool) -> isize {
@@ -545,7 +571,14 @@ impl Navigation {
                             action = Some(Action::Browse(next));
                         }
                     } else if matches!(page, Some(Page::Mine(_) | Page::Space(..))) {
-                        ui.row().w(home_tabs_width(width)).children(|_| {});
+                        ui.row().w(home_tabs_width(width)).children(|ui| {
+                            if matches!(page, Some(Page::Space(..)))
+                                && library.toolbar_back
+                                && icon_button(ui, "返回", IconName::ArrowLeft)
+                            {
+                                action = Some(Action::CloseSpace);
+                            }
+                        });
                     } else if icon_button(ui, "返回  B", IconName::ArrowLeft) {
                         action = Some(Action::Back);
                     }
@@ -651,7 +684,7 @@ impl Navigation {
                 if mark.clicked() {
                     action = Some(Action::Help);
                 }
-                ui.tooltip(&mark, "快捷键  ?");
+                mark.hint(ui, "快捷键  ?");
                 if rail_item(
                     ui,
                     "首页",
@@ -685,14 +718,13 @@ impl Navigation {
                         .rounded_full()
                         .hover(|s| s.bg(hover))
                         .children_with_response(|ui| self.mine.avatar(ui, 32.));
-                    ui.tooltip(&avatar, "个人空间  Shift+1 · 右键管理账号");
+                    avatar.hint(ui, "个人空间  Shift+1 · 右键管理账号");
                     if avatar.clicked() {
                         action = Some(my_space(page, uid));
                     }
-                    if ui
-                        .context_menu(&avatar)
-                        .children(|ui| ui.menu_item("账号管理").clicked())
-                        == Some(true)
+                    if crate::back::context_menu(ui, &avatar, |ui| {
+                        ui.menu_item("账号管理").clicked()
+                    }) == Some(true)
                     {
                         action = Some(Action::Account);
                     }
@@ -728,6 +760,37 @@ pub(crate) fn inset(width: f32) -> f32 {
         20.
     } else {
         14.
+    }
+}
+
+pub(crate) fn grid_padding(ui: &Ui<'_>, feed: &Feed) -> Edges {
+    let (width, height) = ui.window_size();
+    let pad = inset(width);
+    if matches!(feed, Feed::Recommend) {
+        // Fractional clip edges can merge CPUI's exposed scroll strips into a full redraw.
+        let scale = ui.scale_factor();
+        let snap = |edge: f32| (edge * scale).round() / scale;
+        let x = rail_width(width);
+        let y = bar_height(width) + 1.;
+        return Edges {
+            left: snap(x + pad) - x,
+            top: snap(y + pad) - y,
+            right: width - snap(width - pad),
+            bottom: height - snap(height - pad),
+        };
+    }
+    let top = if feed.is_mine() {
+        12.
+    } else if feed.space_mid().is_some() {
+        14.
+    } else if feed.is_search() {
+        16.
+    } else {
+        pad
+    };
+    Edges {
+        top,
+        ..Edges::all(pad)
     }
 }
 
@@ -790,7 +853,7 @@ fn rail_item(ui: &mut Ui<'_>, label: &str, icon: IconName, active: bool, returni
                 .children(|_| {});
         });
     if returning {
-        ui.tooltip(&response, "返回上一级");
+        response.hint(ui, "返回上一级");
     }
     if response.hovered() {
         ui.set_cursor(CursorIcon::Pointer);
@@ -858,12 +921,7 @@ fn home_tabs(ui: &mut Ui<'_>, current: &Feed, width: f32, on_home: bool) -> Opti
 }
 
 fn icon_button(ui: &mut Ui<'_>, label: &str, icon: IconName) -> bool {
-    ui.button(label)
-        .icon(icon)
-        .icon_only()
-        .ghost()
-        .tooltip(label)
-        .clicked()
+    tooltip::icon(ui, label, icon).clicked()
 }
 
 pub(crate) fn refresh(ui: &mut Ui<'_>) -> Option<Action> {
@@ -906,7 +964,7 @@ fn shortcut(
         Action::FocusSearch
     } else if shifted('/') {
         Action::Help
-    } else if plain('b') || ui.back_pressed() {
+    } else if crate::back::page(ui) {
         Action::Back
     } else if plain('r') {
         Action::Reload
@@ -1342,14 +1400,13 @@ impl Suggestions {
                         theme.foreground
                     };
                     ui.text(word).text_color(color).truncate();
-                    ui.button(format_args!("删除搜索历史：{word}"))
-                        .icon(IconName::Close)
-                        .small()
-                        .ghost()
-                        .icon_only()
-                        .tooltip("删除  Delete")
-                        .tab_stop(false)
-                        .response()
+                    tooltip::small_button(
+                        ui,
+                        format_args!("删除搜索历史：{word}"),
+                        IconName::Close,
+                        |b| b.tab_stop(false).response(),
+                    )
+                    .hint(ui, "删除  Delete")
                 });
                 self.chips.push(response.rect());
                 result.pick(ui, response, word, selected && self.reveal);

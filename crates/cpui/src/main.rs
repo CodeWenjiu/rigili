@@ -1,8 +1,10 @@
 rigili_macro::mod_prv!(
     account,
     activation,
+    back,
     comments,
     covers,
+    cursor,
     danmaku,
     details,
     diagnostics,
@@ -25,6 +27,7 @@ rigili_macro::mod_prv!(
     space,
     surface,
     timed,
+    tooltip,
     video,
     watch_later,
 );
@@ -36,7 +39,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cpui::{App, Color, Frame, Key, Options, Rect, Shortcut, Theme, Ui, Window};
+use cpui::{App, Color, Frame, Options, Rect, Shortcut, Theme, Ui, Window};
 use rigili_bilibili::Client;
 use tokio::{runtime::Builder, task::JoinHandle};
 
@@ -48,6 +51,7 @@ use library::Library;
 use messages::Messages;
 use navigation::Navigation;
 use player::{Panel, Playback};
+use tooltip::Hint;
 
 struct Job<T> {
     result: mpsc::Receiver<T>,
@@ -193,10 +197,14 @@ impl Windows {
 }
 
 fn theme() -> Theme {
+    let surface = Color::hex(0x212227);
+    let foreground = Color::hex(0xe3e5e7);
     Theme {
         background: Color::hex(0x18191c),
-        surface: Color::hex(0x212227),
-        foreground: Color::hex(0xe3e5e7),
+        surface,
+        foreground,
+        tooltip: surface,
+        tooltip_foreground: foreground,
         muted: Color::hex(0x232427),
         muted_foreground: Color::hex(0x9499a0),
         border: Color::hex(0x2b2c30),
@@ -487,7 +495,16 @@ impl Desktop {
                             interactive,
                         };
                         let header = self.navigation.ui(ui, &self.client, bar);
-                        let body = self.pages(ui, interactive);
+                        let body = if feed.and_then(Feed::space_mid).is_some() {
+                            ui.column()
+                                .fill()
+                                .min_h(0)
+                                .gap(0)
+                                .overflow_hidden()
+                                .children(|ui| self.pages(ui, interactive))
+                        } else {
+                            self.pages(ui, interactive)
+                        };
                         header.or(body)
                     });
                 rail.or(content)
@@ -511,17 +528,7 @@ impl Desktop {
         let (hidden, action) = self.library.ui(
             ui,
             &self.client,
-            library::View {
-                feed: grid.feed(),
-                viewer: self.navigation.mine.profile(),
-                total: grid.space_total(),
-                keyword: if matches!(grid.feed(), Feed::Dynamics(_)) {
-                    grid.filter()
-                } else {
-                    grid.feed().keyword()
-                },
-                interactive,
-            },
+            grid.library_view(self.navigation.mine.profile(), interactive),
             &mut self.covers,
             &self.later,
         );
@@ -535,25 +542,14 @@ impl Desktop {
             }
             action
         } else {
-            let pad = navigation::inset(ui.window_size().0);
-            let top = if grid.feed().is_mine() {
-                12.
-            } else if grid.feed().space_mid().is_some() {
-                14.
-            } else if grid.feed().is_search() {
-                16.
-            } else {
-                pad
-            };
+            let padding = navigation::grid_padding(ui, grid.feed());
             let body = ui
                 .stack()
                 .fill()
                 .min_w(0)
                 .min_h(0)
                 .overflow_hidden()
-                .px(pad)
-                .pt(top)
-                .pb(pad)
+                .padding(padding)
                 .children(|ui| {
                     let content = grid.ui(
                         ui,
@@ -563,7 +559,11 @@ impl Desktop {
                         self.search.feature(grid.feed()),
                         interactive,
                     );
-                    navigation::refresh(ui).or(content)
+                    if grid.scrolling(ui) {
+                        content
+                    } else {
+                        navigation::refresh(ui).or(content)
+                    }
                 });
             action.or(body)
         }
@@ -580,6 +580,8 @@ impl Desktop {
         let messages = matches!(page, Page::Messages);
         let confirming = (messages && self.messages.confirming_discard(ui))
             || (matches!(page, Page::Account(_)) && ui.is_dialog_open(account::LOGOUT));
+        let nested = (messages && self.messages.composing())
+            || matches!(page, Page::Account(account) if account.logging_in());
         let help_open = matches!(page, Page::Help);
         let close = || if playing { Action::Help } else { Action::Back };
         let (x, y, w, h, label) = if messages {
@@ -630,11 +632,8 @@ impl Desktop {
                         .children(|ui| {
                             ui.text(label).font_semibold();
                             ui.spacer();
-                            ui.button("关闭")
-                                .icon(cpui::IconName::Close)
-                                .icon_only()
-                                .ghost()
-                                .tooltip("关闭  Esc")
+                            tooltip::button(ui, "关闭", cpui::IconName::Close, |b| b.response())
+                                .hint(ui, "关闭  B")
                                 .clicked()
                         });
                     ui.separator();
@@ -661,13 +660,11 @@ impl Desktop {
             ui.request_repaint();
         }
         action.or_else(|| {
-            if confirming {
+            if confirming || (nested && back::pressed(ui)) {
                 return None;
             }
             if scrim.clicked()
-                || (ui.input().preedit.is_empty() && ui.key_pressed(Key::Escape))
-                || ui.shortcut_pressed(Shortcut::new('b'))
-                || ui.back_pressed()
+                || back::pressed(ui)
                 || (help_open && ui.shortcut_pressed(Shortcut::new('/').shift()))
             {
                 Some(close())
@@ -690,6 +687,7 @@ impl App for Desktop {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        back::begin(ui);
         if let Some(request) = &mut self.windows.pending
             && let Some(result) = request.poll(ui)
         {
@@ -832,6 +830,7 @@ fn help(ui: &mut Ui<'_>, player: bool) {
     ];
     const PLAYER: &[(&str, &str)] = &[
         ("切换到主界面", "S"),
+        ("返回上一级、退出选择或退出全屏", "B"),
         ("播放 / 暂停", "Space"),
         ("快退 / 快进 5 秒", "← / →"),
         ("临时 4 倍速，松开恢复", "长按 →"),
@@ -850,7 +849,7 @@ fn help(ui: &mut Ui<'_>, player: bool) {
         ("将选中的分集、合集视频或推荐加入播放列表", "N"),
         ("打开 UP 主空间 / 展开简介", "A / E"),
         ("点赞 / 三连（最多投 2 枚硬币）", "U / 长按 U 2 秒"),
-        ("写评论", "/"),
+        ("发弹幕（聚焦评论区时写评论）", "/"),
         ("进入选集、合集或回复 / 返回上一级", "L / H"),
         ("展开评论 / 点赞 / 看图", "E / U / O"),
         ("收起 / 展开播放列表分支", "H / L"),
@@ -872,7 +871,7 @@ fn help(ui: &mut Ui<'_>, player: bool) {
     });
     ui.separator();
     ui.column().w_fill().px(16).py(10).gap(4).children(|ui| {
-        ui.text("按 B、Esc 或 ? 返回").text_sm().muted();
+        ui.text("按 B 或 ? 返回").text_sm().muted();
         let memory = diagnostics::memory_label();
         if !memory.is_empty() {
             ui.text(memory).text_sm().muted();

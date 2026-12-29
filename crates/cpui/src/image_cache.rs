@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, sync::Arc};
 
-pub(crate) const ENCODED_BUDGET: usize = 4 * 1024 * 1024;
+const ENCODED_BUDGET: usize = 8 * 1024 * 1024;
 const MAX_ITEM_BYTES: usize = 256 * 1024;
 const MAX_ENTRIES: usize = 384;
 
@@ -20,7 +20,15 @@ impl EncodedCache {
     }
 
     pub(crate) fn insert(&mut self, target: String, data: Arc<[u8]>) {
-        if data.is_empty() || data.len() > MAX_ITEM_BYTES {
+        self.store(target, data, MAX_ITEM_BYTES);
+    }
+
+    pub(crate) fn insert_picture(&mut self, target: String, data: Arc<[u8]>) {
+        self.store(target, data, ENCODED_BUDGET);
+    }
+
+    fn store(&mut self, target: String, data: Arc<[u8]>, max_bytes: usize) {
+        if data.is_empty() || data.len() > max_bytes {
             return;
         }
         if let Some(index) = self.entries.iter().position(|(url, _)| url == &target)
@@ -61,6 +69,23 @@ mod tests {
         assert_eq!(cache.entries.len(), 1);
         cache.trim(0);
         assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
+    fn original_picture_bytes_survive_the_normal_item_limit() {
+        let mut cache = EncodedCache::default();
+        let original: Arc<[u8]> = vec![7; MAX_ITEM_BYTES + 1].into();
+        cache.insert_picture("picture".into(), original.clone());
+        cache.insert("avatar".into(), Arc::from([1]));
+        assert!(
+            cache
+                .get("picture")
+                .is_some_and(|hit| Arc::ptr_eq(&hit, &original))
+        );
+        cache.insert_picture("huge".into(), vec![1; ENCODED_BUDGET + 1].into());
+        assert!(cache.get("huge").is_none());
+        cache.trim(MAX_ITEM_BYTES);
+        assert!(cache.get("picture").is_none());
     }
 
     #[test]

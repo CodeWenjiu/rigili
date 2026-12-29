@@ -154,6 +154,10 @@ pub(crate) struct Browser {
 }
 
 impl Browser {
+    pub(crate) fn active(&self) -> bool {
+        self.active
+    }
+
     pub(crate) fn jump(&mut self, selection: Selection) {
         self.selected = Some(selection);
         self.active = true;
@@ -226,6 +230,7 @@ impl Browser {
             self.active = false;
         }
         let key = |k| ui.shortcut_pressed(Shortcut::new(k));
+        let back = crate::back::page(ui);
         let selected = self.selected.unwrap_or(Selection::Intro);
         if key('i') {
             if self.active {
@@ -245,10 +250,10 @@ impl Browser {
                     Some(rows.current(group).unwrap_or(0)),
                 ));
             }
-        } else if key('h') || key('b') {
+        } else if key('h') || back {
             if let Selection::Group(group, Some(_)) = selected {
                 self.jump(Selection::Group(group, None));
-            } else if key('b') {
+            } else if back {
                 self.active = false;
             }
         } else if key('n') {

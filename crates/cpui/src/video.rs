@@ -8,18 +8,24 @@ use cpui::{Color, Font, Frame, Key, Rect, Shortcut, Sizing, Ui};
 
 use rigili_player::{PlaybackPhase, Player, PlayerStatus, VideoFrame, VideoSize};
 
-use crate::{danmaku, preferences::Style, surface::Surface, timed::Timed};
+use crate::{cursor::Cursor, danmaku, preferences::Style, surface::Surface, timed::Timed};
 
 pub(crate) const PAINT_TAG: u32 = 1;
+
+pub(crate) struct VideoResponse {
+    pub(crate) fullscreen: bool,
+    pub(crate) like: Option<(u64, u32)>,
+}
 
 #[derive(Default)]
 pub(crate) struct Video {
     surface: Option<Surface>,
+    cursor: Option<Cursor>,
     fallback: bool,
     frame: Option<VideoFrame>,
     size: Option<VideoSize>,
     revision: u64,
-    seconds: f64,
+    danmaku: danmaku::Scene,
     hold: Option<Hold>,
     caption: Cell<Option<CaptionLayout>>,
     gesture: CaptionGesture,
@@ -75,11 +81,8 @@ impl Video {
         if !self.fallback && self.surface.is_none() {
             let waker = ui.waker();
             player.set_frame_wake(Arc::new(move || waker.wake()));
-            if let Ok(surface) = Surface::new(ui, player) {
-                self.surface = Some(surface);
-            } else {
-                self.fallback = true;
-            }
+            self.surface = Surface::new(ui, player, &mut self.cursor).ok();
+            self.fallback = self.surface.is_none();
             player.redraw();
         }
     }
@@ -90,6 +93,12 @@ impl Video {
 
     pub(crate) fn dragging_caption(&self) -> bool {
         matches!(self.gesture, CaptionGesture::Drag { .. })
+    }
+
+    pub(crate) fn update_cursor(&mut self, ui: &mut Ui<'_>, idle: bool) {
+        if let Some(cursor) = &mut self.cursor {
+            cursor.update(ui, idle && !self.danmaku.pinned());
+        }
     }
 
     pub(crate) fn like_down(&self) -> bool {
@@ -104,6 +113,9 @@ impl Video {
         }
         self.caption.set(None);
         self.gesture.cancel();
+        if let Some(cursor) = &mut self.cursor {
+            cursor.restore();
+        }
         player.clear_frame_wake();
         self.fallback = false;
         if let Some(mut surface) = self.surface.take() {
@@ -111,6 +123,7 @@ impl Video {
         }
         self.frame = None;
         self.size = None;
+        self.danmaku = danmaku::Scene::default();
         self.cpu_danmaku = false;
         self.caption_text = None;
         self.revision = self.revision.wrapping_add(1);
@@ -124,7 +137,7 @@ impl Video {
         timed: &Timed,
         style: &mut Style,
         interactive: bool,
-    ) -> bool {
+    ) -> VideoResponse {
         self.attach(ui, player);
         let seconds = status.time_pos;
         let enabled = timed.danmaku
@@ -135,12 +148,11 @@ impl Video {
                 status.phase,
                 PlaybackPhase::Playing | PlaybackPhase::Buffering
             );
-        let visible = enabled && timed.visible(seconds).next().is_some();
-        let native = self
-            .surface
-            .as_mut()
-            .is_some_and(|surface| surface.prepare_danmaku(visible));
-        let cpu_danmaku = visible && !native;
+        if enabled {
+            self.danmaku.advance(status, Instant::now());
+        } else {
+            self.danmaku = danmaku::Scene::default();
+        }
         let caption = timed.caption(seconds);
         let caption_changed = self.caption_text.as_deref() != caption;
         if caption_changed {
@@ -156,15 +168,12 @@ impl Video {
         ];
         if self.size != status.video_size
             || caption_changed
-            || self.cpu_danmaku != cpu_danmaku
             || self.style_key != style_key
-            || (self.seconds != seconds && cpu_danmaku)
+            || (self.cpu_danmaku && self.danmaku.animating())
         {
             self.revision = self.revision.wrapping_add(1);
         }
         self.style_key = style_key;
-        self.cpu_danmaku = cpu_danmaku;
-        self.seconds = seconds;
         self.size = status.video_size;
         if self.fallback
             && let Some(frame) = player.take_frame()
@@ -175,32 +184,61 @@ impl Video {
         let response = ui
             .custom_area(PAINT_TAG, Sizing::FILL, Sizing::FILL)
             .revision(self.revision)
+            .track_pointer()
             .response();
-        let area = fit(response.rect(), self.size);
+        let pane = response.rect();
+        let area = fit(pane, self.size);
         let scale = ui.scale_factor();
-        let mapped = area.w > 0. && area.h > 0.;
+        let mapped = pane.w > 0. && pane.h > 0.;
+        let changed =
+            enabled && mapped && self.danmaku.update(pane, style, timed, ui.font_system());
+        let visible = mapped && self.danmaku.visible();
+        let native = self
+            .surface
+            .as_mut()
+            .is_some_and(|s| s.prepare_danmaku(visible));
         if !mapped || self.size.is_none() || caption.is_none() {
             self.caption.set(None);
         }
         let enabled_input = interactive && ui.window_focused();
-        let video_input = self.gesture.video_input(
+        let caption = self.caption.get().filter(|layout| layout.matches(area));
+        let video_input = self
+            .gesture
+            .video_input(ui, &response, enabled_input, caption, style);
+        let over_caption = caption.zip(ui.pointer()).is_some_and(|(c, p)| c.hit(p));
+        let renderer = self
+            .surface
+            .as_ref()
+            .filter(|_| native)
+            .and_then(Surface::danmaku_renderer);
+        let pin_changed = self.danmaku.interact(
             ui,
             &response,
-            enabled_input,
-            self.caption.get().filter(|layout| layout.matches(area)),
-            style,
+            visible && video_input && !over_caption,
+            renderer,
         );
+        let like = self.danmaku.pinned_ui(ui, pane, timed);
+        let video_input = video_input && !self.danmaku.pinned() && !pin_changed;
+        let cpu_danmaku = visible && !native;
+        if self.cpu_danmaku != cpu_danmaku || (cpu_danmaku && (changed || pin_changed)) {
+            self.cpu_danmaku = cpu_danmaku;
+            self.revision = self.revision.wrapping_add(1);
+            ui.request_repaint();
+        }
+        if cpu_danmaku && self.danmaku.animating() {
+            ui.request_repaint();
+        }
         if mapped {
             player.set_viewport(VideoSize::new(
-                (area.w * scale).round() as u32,
-                (area.h * scale).round() as u32,
+                (pane.w * scale).round() as u32,
+                (pane.h * scale).round() as u32,
             ));
         } else {
             ui.request_repaint();
         }
         if let Some(surface) = &mut self.surface {
             if surface
-                .present(player, (area.x, area.y, area.w, area.h))
+                .present(player, (pane.x, pane.y, pane.w, pane.h))
                 .is_err()
             {
                 self.surface = None;
@@ -209,10 +247,8 @@ impl Video {
                 ui.request_repaint();
             } else {
                 surface.sync_danmaku(
-                    (native && enabled && mapped).then_some(area),
+                    (native && enabled && mapped).then_some(&self.danmaku),
                     scale,
-                    status,
-                    timed,
                     style,
                 );
             }
@@ -243,10 +279,13 @@ impl Video {
         if video_input && response.clicked() && !response.double_clicked() {
             player.toggle_pause();
         }
-        video_input && response.double_clicked()
+        VideoResponse {
+            fullscreen: video_input && response.double_clicked(),
+            like,
+        }
     }
 
-    pub(crate) fn paint(&self, frame: &mut Frame<'_>, rect: Rect, timed: &Timed, style: &Style) {
+    pub(crate) fn paint(&self, frame: &mut Frame<'_>, rect: Rect, style: &Style) {
         self.caption.set(None);
         let black = Color::hex(0);
         if self.size.is_none() || self.surface.is_none() && self.frame.is_none() {
@@ -254,13 +293,13 @@ impl Video {
             return;
         }
         let area = fit(rect, self.size);
-        let video = frame.covered(area, 0.);
-        frame.rect_except(rect, 0., black, video);
         if let Some(pixels) = &self.frame {
+            let video = frame.covered(area, 0.);
+            frame.rect_except(rect, 0., black, video);
             frame.pixels_scaled(area, pixels.width, pixels.height, &pixels.data, area);
         }
         if self.cpu_danmaku {
-            danmaku::paint(frame, area, timed, self.seconds, style);
+            self.danmaku.paint(frame, rect, style);
         }
         if let Some(caption) = self.caption_text.as_deref() {
             self.caption
@@ -488,6 +527,98 @@ mod tests {
         assert_eq!(key(420, false, false, true), Some(Effect::Speed(1.5)));
         assert_eq!(key(500, true, true, true), None);
         assert_eq!(key(510, false, false, false), None);
+    }
+
+    #[test]
+    fn danmaku_paints_in_both_pairs_of_black_bars() -> anyhow::Result<()> {
+        use rigili_bilibili::{Danmaku, DanmakuMode};
+
+        struct Probe {
+            video: Video,
+            timed: Timed,
+        }
+
+        impl cpui::App for Probe {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let area = ui
+                    .custom_area(PAINT_TAG, Sizing::FILL, Sizing::FILL)
+                    .response()
+                    .rect();
+                self.video.danmaku.advance(
+                    &PlayerStatus {
+                        paused: true,
+                        time_pos: 1.,
+                        ..Default::default()
+                    },
+                    Instant::now(),
+                );
+                self.video
+                    .danmaku
+                    .update(area, &Style::default(), &self.timed, ui.font_system());
+            }
+
+            fn paint(&mut self, _: u32, frame: &mut Frame<'_>, rect: Rect) {
+                self.video.paint(frame, rect, &Style::default());
+            }
+        }
+
+        let message = |mode| Danmaku {
+            mode,
+            time: 0.,
+            id: 1,
+            font_size: 25,
+            color: 0xffffff,
+            likes: 0,
+            mid_hash: None,
+            text: "TEST".into(),
+        };
+        for landscape in [true, false] {
+            let (size, modes) = if landscape {
+                (
+                    VideoSize::new(16, 9),
+                    [DanmakuMode::Top, DanmakuMode::Bottom],
+                )
+            } else {
+                (
+                    VideoSize::new(9, 16),
+                    [DanmakuMode::Scroll, DanmakuMode::Reverse],
+                )
+            };
+            let mut probe = Probe {
+                video: Video {
+                    size: Some(size),
+                    cpu_danmaku: true,
+                    frame: Some(VideoFrame {
+                        width: 2,
+                        height: 2,
+                        data: [64, 64, 64, 255].repeat(4).into(),
+                    }),
+                    ..Video::default()
+                },
+                timed: Timed::fixture(modes.map(message)),
+            };
+            let mut ctx = cpui::Context::new(crate::theme());
+            let mut screen = cpui::Offscreen::new(640., 480., 1.)?;
+            ctx.frame(&mut screen, &mut probe);
+            ctx.frame(&mut screen, &mut probe);
+            let image = screen.snapshot();
+            let mut bars = [0; 2];
+            for (i, pixel) in image.pixels.iter().enumerate() {
+                let (x, y) = (i % 640, i / 640);
+                let (pos, begin, end) = if landscape {
+                    (y, 60, 420)
+                } else {
+                    (x, 185, 455)
+                };
+                if (pos < begin || pos >= end) && pixel & 0xffffff > 0x808080 {
+                    bars[usize::from(pos >= end)] += 1;
+                }
+            }
+            assert!(bars.iter().all(|&count| count > 10), "{size:?}: {bars:?}");
+            assert_eq!(image.pixels[0] & 0xffffff, 0);
+            assert_eq!(image.pixels[240 * 640 + 320] & 0xffffff, 0x404040);
+        }
+        Ok(())
     }
 
     #[test]

@@ -8,8 +8,10 @@ use rigili_bilibili::{
 use rigili_player::{PlaybackPhase, PlayerStatus};
 
 use crate::info::{Group, Rows, Selection};
+use crate::player::{SIDEBAR_FOCUS_WIDTH, sidebar_card, sidebar_expand};
 use crate::queue::Queue;
 use crate::source::{Source, video_target};
+use crate::tooltip::{self, Hint};
 use crate::{Covers, Job, Load, Target};
 
 const RELATED_PAGE_SIZE: u32 = 10;
@@ -350,6 +352,10 @@ impl Details {
         }
     }
 
+    pub(crate) fn picking(&self) -> bool {
+        self.picker.is_some()
+    }
+
     pub(crate) fn ui(
         &mut self,
         ui: &mut Ui<'_>,
@@ -362,7 +368,12 @@ impl Details {
         let tab = queue.id()?;
         let (browser, playlist) = queue.info()?;
         let rows = Rows::new(source);
-        let mut action = browser.input(ui, &rows, interactive);
+        let cancel_picker = interactive && self.picking() && crate::back::page(ui);
+        if cancel_picker && !self.busy() {
+            self.picker = None;
+            ui.request_repaint();
+        }
+        let mut action = browser.input(ui, &rows, interactive && !cancel_picker);
         let selection = browser.selected();
         let reveal = browser.take_reveal();
         let outline = browser.color(ui, interactive);
@@ -384,17 +395,11 @@ impl Details {
                             let selected = (selection == Some(item)).then_some(outline);
                             let clicked = match item {
                                 Selection::Intro => {
-                                    let clicked =
-                                        ui.column().w_fill().pt(16).gap(0).children(|ui| {
-                                            ui.column()
-                                                .w_fill()
-                                                .gap(16)
-                                                .rounded(6)
-                                                .when_some(selected, |c, color| c.border(2, color))
-                                                .children(|ui| {
-                                                    self.overview(ui, client, source, covers)
-                                                })
-                                        });
+                                    let clicked = ui.column().w_fill().py(8).children(|ui| {
+                                        sidebar_card(ui, selected).gap(12).children(|ui| {
+                                            self.overview(ui, client, source, covers)
+                                        })
+                                    });
                                     ui.separator();
                                     clicked
                                 }
@@ -563,9 +568,10 @@ impl Details {
             Load::Ready(tags) if !tags.is_empty() => {
                 ui.column().w_fill().gap(8).children(|ui| {
                     ui.text("相关词条").text_size(12).muted();
-                    ui.flow().w_fill().gap(8).children(|ui| {
+                    ui.flow().w_fill().gap(8).overflow_hidden().children(|ui| {
+                        let width = ui.available_width();
                         for tag in tags {
-                            if ui.button(tag).small().clicked() {
+                            if tag_button(ui, tag, width) {
                                 search = Some(tag.clone());
                             }
                         }
@@ -610,15 +616,17 @@ impl Details {
                 .icon(IconName::Check)
                 .small()
                 .ghost()
-                .tooltip("取消关注")
                 .aria_label("取消关注")
         } else {
             ui.button("关注").icon(IconName::Plus).small().primary()
         };
-        if button
+        let button = button
             .disabled(self.busy() || matches!(self.following, Load::Pending(_)))
-            .clicked()
-        {
+            .response();
+        if on {
+            button.hint(ui, "取消关注");
+        }
+        if button.clicked() {
             if self.account.is_some() {
                 self.submit(ui, client, Action::Follow(mid, !on));
             } else {
@@ -869,14 +877,9 @@ fn video_action(
                     ..t
                 },
                 |ui| match icon {
-                    ActionIcon::Named(name) => ui
-                        .button(label)
-                        .icon(name)
-                        .icon_only()
-                        .ghost()
-                        .disabled(disabled)
-                        .tooltip(hint)
-                        .response(),
+                    ActionIcon::Named(name) => {
+                        tooltip::button(ui, label, name, |b| b.disabled(disabled).response())
+                    }
                     ActionIcon::Coins => ui.stack().size(22, 22).children(|ui| {
                         let button = ui
                             .button("")
@@ -884,13 +887,13 @@ fn video_action(
                             .ghost()
                             .aria_label(label)
                             .disabled(disabled)
-                            .tooltip(hint)
                             .response();
                         coin_icon(ui, if disabled { color.alpha(0.45) } else { color });
                         button
                     }),
                 },
             );
+            button.hint(ui, hint);
             let text = count.map(compact_count);
             ui.text(text.as_deref().unwrap_or(label))
                 .text_size(12)
@@ -974,12 +977,8 @@ fn episode_list(
     };
     let mut action = None;
     ui.column().w_fill().py(8).children(|ui| {
-        ui.column()
-            .w_fill()
-            .rounded(6)
-            .p(8)
+        sidebar_card(ui, focus.selected)
             .gap(8)
-            .when_some(focus.selected, |c, color| c.border(2, color))
             .when(focus.entered.is_some(), |c| {
                 c.border(1, t.accent.alpha(0.35))
             })
@@ -1074,7 +1073,9 @@ fn episode_row(
         .px(8)
         .rounded(6)
         .when(playing, |s| s.bg(t.accent.alpha(0.1)))
-        .when(focus.entered == Some(index), |s| s.border(2, focus.outline))
+        .when(focus.entered == Some(index), |s| {
+            s.border(SIDEBAR_FOCUS_WIDTH, focus.outline)
+        })
         .hover(|s| s.bg(t.surface))
         .children_with_response(|ui| {
             ui.text(label)
@@ -1090,7 +1091,7 @@ fn episode_row(
         });
     if response.hovered() {
         ui.set_cursor(CursorIcon::Pointer);
-        ui.tooltip(&response, label);
+        response.hint(ui, label);
     }
     if response.middle_clicked() || (response.clicked() && ui.input().shift) {
         return Some(crate::Action::NewTab(target));
@@ -1098,13 +1099,12 @@ fn episode_row(
     if response.clicked() && !playing {
         return Some(crate::Action::Open(target));
     }
-    ui.context_menu(&response)
-        .children(|ui| {
-            ui.menu_item("加入播放列表")
-                .clicked()
-                .then(|| crate::Action::Queue(label.to_owned(), target))
-        })
-        .flatten()
+    crate::back::context_menu(ui, &response, |ui| {
+        ui.menu_item("加入播放列表")
+            .clicked()
+            .then(|| crate::Action::Queue(label.to_owned(), target))
+    })
+    .flatten()
 }
 
 fn related_video(
@@ -1116,14 +1116,14 @@ fn related_video(
     queued: Option<usize>,
 ) -> Option<crate::Action> {
     let t = ui.theme();
-    let (author, row) = ui
+    let ((title, author), row) = ui
         .row()
         .w_fill()
         .items_start()
         .gap(8)
         .p(4)
         .rounded(6)
-        .when_some(outline, |row, color| row.border(2, color))
+        .when_some(outline, |row, color| row.border(SIDEBAR_FOCUS_WIDTH, color))
         .hover(|s| s.bg(t.surface))
         .children_with_response(|ui| {
             ui.stack()
@@ -1159,7 +1159,7 @@ fn related_video(
                     .when(hovered.0, |s| s.text_color(t.accent))
                     .line_clamp(2)
                     .response();
-                let (_, author) = ui
+                let (name, author) = ui
                     .row()
                     .w_fill()
                     .items_center()
@@ -1172,7 +1172,8 @@ fn related_video(
                             .children(|ui| {
                                 ui.text("UP").text_size(9).line_height(16).muted();
                             });
-                        ui.text(&video.owner.name)
+                        let name = ui
+                            .text(&video.owner.name)
                             .w_fill()
                             .text_size(12)
                             .line_height(19)
@@ -1181,7 +1182,8 @@ fn related_video(
                             } else {
                                 t.muted_foreground
                             })
-                            .truncate();
+                            .truncate()
+                            .response();
                         if let Some(position) = queued {
                             ui.row()
                                 .items_center()
@@ -1196,7 +1198,16 @@ fn related_video(
                                     ui.text(position).text_size(10).muted();
                                 });
                         }
+                        name
                     });
+                if author.hovered()
+                    && ui
+                        .font_system()
+                        .measure(cpui::Font::ui(t.text_size(12)), &video.owner.name)
+                        > name.rect().w
+                {
+                    author.hint(ui, &video.owner.name);
+                }
                 ui.row().w_fill().items_center().gap(8).children(|ui| {
                     stat(ui, IconName::Play, &compact_count(video.stat.view));
                     stat(
@@ -1205,23 +1216,20 @@ fn related_video(
                         &compact_count(video.stat.danmaku),
                     );
                 });
-                let next = (title.hovered(), author.hovered() && video.owner.mid != 0);
+                let over_title = ui
+                    .pointer()
+                    .is_some_and(|(x, y)| title.rect().contains(x, y));
+                let next = (over_title, author.hovered() && video.owner.mid != 0);
                 if next != hovered {
                     ui.local_mut("related-hover", || (false, false), |value| *value = next);
                     ui.request_repaint();
                 }
-                author
+                (title, author)
             })
         });
-    if author.hovered() && video.owner.mid != 0 {
+    title.hint_for(ui, &row, &video.title);
+    if row.hovered() || (author.hovered() && video.owner.mid != 0) {
         ui.set_cursor(CursorIcon::Pointer);
-        ui.tooltip(
-            &author,
-            format_args!("打开 {} 的个人空间", video.owner.name),
-        );
-    } else if row.hovered() {
-        ui.set_cursor(CursorIcon::Pointer);
-        ui.tooltip(&row, &video.title);
     }
     if author.clicked() && video.owner.mid != 0 {
         return Some(crate::Action::Open(Target::Space(video.owner.mid)));
@@ -1232,17 +1240,16 @@ fn related_video(
     if row.clicked() {
         return Some(crate::Action::Open(target.clone()));
     }
-    ui.context_menu(&row)
-        .children(|ui| {
-            if ui.menu_item("在新标签页打开").clicked() {
-                Some(crate::Action::NewTab(target.clone()))
-            } else if ui.menu_item("加入播放列表").clicked() {
-                Some(crate::Action::Queue(video.title.clone(), target.clone()))
-            } else {
-                None
-            }
-        })
-        .flatten()
+    crate::back::context_menu(ui, &row, |ui| {
+        if ui.menu_item("在新标签页打开").clicked() {
+            Some(crate::Action::NewTab(target.clone()))
+        } else if ui.menu_item("加入播放列表").clicked() {
+            Some(crate::Action::Queue(video.title.clone(), target.clone()))
+        } else {
+            None
+        }
+    })
+    .flatten()
 }
 
 fn stat(ui: &mut Ui<'_>, icon: IconName, value: &str) {
@@ -1254,6 +1261,28 @@ fn stat(ui: &mut Ui<'_>, icon: IconName, value: &str) {
             .line_height(19)
             .text_color(color);
     });
+}
+
+fn tag_button(ui: &mut Ui<'_>, tag: &str, width: f32) -> bool {
+    let theme = ui.theme();
+    let font = cpui::Font::ui(theme.font_size_sm);
+    let fonts = ui.font_system();
+    let available = width - 2.5 * theme.spacing;
+    if fonts.measure(font, tag).ceil() <= available {
+        return ui.button(tag).small().clicked();
+    }
+    let end = fonts.index_at(
+        font,
+        tag,
+        cpui::TextDirection::Ltr,
+        available - fonts.measure(font, "…") - font.size / 2.,
+    );
+    ui.button(format_args!("{}…", &tag[..end]))
+        .small()
+        .aria_label(tag)
+        .response()
+        .hint(ui, tag)
+        .clicked()
 }
 
 fn author_row(ui: &mut Ui<'_>, covers: &mut Covers, owner: &Owner, meta: &str) -> bool {
@@ -1303,8 +1332,9 @@ fn author_row(ui: &mut Ui<'_>, covers: &mut Covers, owner: &Owner, meta: &str) -
         });
     if row.hovered() || nickname.hovered() {
         ui.set_cursor(CursorIcon::Pointer);
-        ui.tooltip(
-            if nickname.hovered() { &nickname } else { &row },
+        let target = if nickname.hovered() { nickname } else { row };
+        target.hint(
+            ui,
             format_args!("打开 {name} 的个人空间 · UID {}", owner.mid),
         );
     }
@@ -1325,21 +1355,24 @@ fn published_at(timestamp: i64) -> Option<String> {
 }
 
 fn intro(ui: &mut Ui<'_>, source: &Source, view: Option<&VideoInfo>, expanded: &mut bool) {
-    ui.text(&source.title)
+    let title = ui
+        .text(&source.title)
         .w_fill()
         .text_size(16)
         .line_height(26)
         .font_medium()
         .selectable()
-        .when(!*expanded, |title| {
-            title.line_clamp(2).tooltip(&source.title)
-        });
+        .when(!*expanded, |title| title.line_clamp(2))
+        .response();
+    if !*expanded {
+        title.hint(ui, &source.title);
+    }
     ui.column().w_fill().gap(4).children(|ui| {
         ui.row()
             .w_fill()
             .flex_wrap()
             .items_center()
-            .gap(16)
+            .gap(8)
             .children(|ui| {
                 if let Some(view) = view {
                     stat(ui, IconName::Play, &compact_count(view.stat.view));
@@ -1352,26 +1385,7 @@ fn intro(ui: &mut Ui<'_>, source: &Source, view: Option<&VideoInfo>, expanded: &
                         stat(ui, IconName::Calendar, &date);
                     }
                 }
-                let style = cpui::Theme {
-                    control_height_sm: 20.,
-                    accent: cpui::Color::hex(0x00aeec),
-                    accent_hover: cpui::Color::hex(0x40c5f1),
-                    ..ui.theme()
-                };
-                let (label, icon, hint) = if *expanded {
-                    ("收起", IconName::ChevronUp, "收起简介")
-                } else {
-                    ("展开", IconName::ChevronDown, "展开简介")
-                };
-                if ui.with_theme(style, |ui| {
-                    ui.button(label)
-                        .link()
-                        .small()
-                        .icon_end(icon)
-                        .aria_label(hint)
-                        .tooltip("展开或收起简介  E")
-                        .clicked()
-                }) {
+                if sidebar_expand(ui, "简介", *expanded) {
                     *expanded = !*expanded;
                     ui.request_repaint();
                 }
@@ -1653,14 +1667,15 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn intro_and_recommendations_follow_the_keyboard_in_one_list() -> anyhow::Result<()> {
+    fn intro_fixture() -> anyhow::Result<Fixture> {
         let mut source = source();
         source.title =
             "Rust + GPUI开发的Desktop Shell：mandara 精致美观仿macOS，适用于niri桌面环境".into();
         let mut detail = VideoDetail::default();
         detail.view.bvid = source.bvid.clone();
         detail.view.aid = source.aid;
+        detail.view.rights.no_reprint = 1;
+        detail.view.desc = "这里是视频简介".into();
         detail.view.owner.mid = 18;
         detail.view.owner.name = "桌面开发者".into();
         detail.view.owner.face = "fixture/profile".into();
@@ -1697,11 +1712,79 @@ mod tests {
             .collect();
         assert!(source.update_detail(detail));
         let mut app = Fixture::new(source)?;
-        let mut ctx = cpui::Context::new(crate::theme());
-        let mut screen = cpui::Offscreen::with_fonts(340., 930., 1., &crate::options(true).fonts)?;
         let face = cpui::Bitmap::from_rgba(160, 160, [0, 255, 0, 255].repeat(160 * 160))
             .ok_or_else(|| anyhow::anyhow!("avatar"))?;
         app.covers.seed_avatar("fixture/profile", face);
+        Ok(app)
+    }
+
+    #[test]
+    fn intro_outline_clears_controls_and_wrapped_tags() -> anyhow::Result<()> {
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            check_intro_outline(scale)?;
+        }
+        Ok(())
+    }
+
+    fn check_intro_outline(scale: f32) -> anyhow::Result<()> {
+        let long_tag = "特别长的相关词条".repeat(6);
+        let mut screen =
+            cpui::Offscreen::with_fonts(340., 660., scale, &crate::options(true).fonts)?;
+        for expanded in [false, true] {
+            let mut ctx = cpui::Context::new(crate::theme());
+            let mut app = intro_fixture()?;
+            app.details.tags = Load::Ready(vec![
+                "复仇者联盟".into(),
+                "电影解说".into(),
+                "钢铁侠".into(),
+                "漫威电影".into(),
+                long_tag.clone(),
+            ]);
+            app.details.expanded_description = expanded;
+            for _ in 0..3 {
+                ctx.frame(&mut screen, &mut app);
+            }
+            let bounds = |ctx: &cpui::Context, label: &str| {
+                ctx.accessibility()
+                    .nodes
+                    .into_iter()
+                    .find(|(_, n)| n.value() == Some(label) || n.label() == Some(label))
+                    .and_then(|(_, n)| n.bounds())
+                    .ok_or_else(|| anyhow::anyhow!("missing {label}"))
+            };
+            let title = bounds(&ctx, &app.source.title)?;
+            ctx.input.push_shortcut(cpui::Shortcut::new('i'));
+            for _ in 0..3 {
+                ctx.frame(&mut screen, &mut app);
+            }
+            assert_eq!(title, bounds(&ctx, &app.source.title)?);
+            assert!(title.x0 >= 22., "{scale}× {title:?}");
+            let follow = bounds(&ctx, "关注")?;
+            assert!(follow.x1 <= 318., "{expanded}: {follow:?}");
+            if expanded {
+                let first = bounds(&ctx, "复仇者联盟")?;
+                let last = bounds(&ctx, "漫威电影")?;
+                assert!(first.x0 >= 22. && last.y0 > first.y0);
+                assert!(bounds(&ctx, "BV7")?.x0 >= 22.);
+                let tag = bounds(&ctx, &long_tag)?;
+                assert!(tag.x1 <= 318., "{tag:?}");
+            }
+            crate::player::assert_sidebar_card_focus(&screen, scale);
+            if expanded {
+                click_label(&mut ctx, &mut screen, &mut app, &long_tag)?;
+                assert!(
+                    matches!(app.action, Some(crate::Action::Browse(crate::Feed::Search(query, _, _))) if query == long_tag)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn intro_and_recommendations_follow_the_keyboard_in_one_list() -> anyhow::Result<()> {
+        let mut app = intro_fixture()?;
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::with_fonts(340., 930., 1., &crate::options(true).fonts)?;
         for _ in 0..4 {
             ctx.frame(&mut screen, &mut app);
         }
@@ -1714,7 +1797,7 @@ mod tests {
             Some(Selection::Intro)
         );
         let shot = screen.snapshot();
-        assert_eq!(shot.pixels[16 * 340 + 100] & 0xffffff, 0xfb7299);
+        assert_eq!(shot.pixels[8 * 340 + 100] & 0xffffff, 0xfb7299);
         assert_eq!(shot.pixels[38 * 340 + 36] & 0xffffff, 0x00ff00);
         assert_ne!(shot.pixels[20 * 340 + 18] & 0xffffff, 0x00ff00);
         let nodes = ctx.accessibility().nodes;
@@ -1726,14 +1809,14 @@ mod tests {
                 .ok_or_else(|| anyhow::anyhow!("missing {label}"))
         };
         let title = bounds(&app.source.title)?;
-        assert_eq!(title.x0, 16.);
+        assert_eq!(title.x0, 24.);
         assert_eq!(title.height(), 52.);
-        assert_eq!(bounds("419粉丝 · 1.4万点赞")?.x0, 68.);
+        assert_eq!(bounds("419粉丝 · 1.4万点赞")?.x0, 76.);
         assert!(bounds("2026-12-23 10:16")?.x1 < bounds("展开简介")?.x0);
         assert!(bounds("展开简介")?.y0 < bounds("6391")?.y1);
         let first = bounds(&app.source.related()[0].title)?;
         assert_eq!(first.x0, 148.);
-        assert!((first.y0 - 248.).abs() <= 2.);
+        assert!((first.y0 - 252.).abs() <= 2., "{first:?}");
         assert!(first.y0 > bounds("复制链接")?.y1);
         for i in 0..20 {
             ctx.input.push_shortcut(cpui::Shortcut::new('j'));
@@ -1769,10 +1852,7 @@ mod tests {
             app.queue.info().and_then(|(browser, _)| browser.selected()),
             Some(Selection::Intro)
         );
-        assert_eq!(
-            screen.snapshot().pixels[16 * 340 + 100] & 0xffffff,
-            0xfb7299
-        );
+        assert_eq!(screen.snapshot().pixels[8 * 340 + 100] & 0xffffff, 0xfb7299);
         ctx.input.push_shortcut(cpui::Shortcut::new('a'));
         ctx.frame(&mut screen, &mut app);
         assert_eq!(
@@ -2041,6 +2121,14 @@ mod tests {
                 .iter()
                 .any(|(_, n)| n.label() == Some("确认投 2 枚"))
         );
+        ctx.input
+            .push_shortcut(cpui::Shortcut::new(cpui::Key::Escape));
+        ctx.frame(&mut screen, &mut app);
+        assert!(app.details.picking());
+        ctx.input.push_shortcut(cpui::Shortcut::new('b'));
+        ctx.frame(&mut screen, &mut app);
+        assert!(!app.details.picking());
+        assert!(app.details.action.is_none());
         Ok(())
     }
 
