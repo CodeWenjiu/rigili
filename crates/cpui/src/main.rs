@@ -22,6 +22,7 @@ rigili_macro::mod_prv!(
     preferences,
     preview,
     queue,
+    request,
     search,
     source,
     space,
@@ -463,21 +464,15 @@ impl Desktop {
         let feed = self.history.back().map(|grid| grid.feed().clone());
         let feed = feed.as_ref();
         self.search.update(ui, &self.client, feed);
-        let has_player = self.playback.has_tab();
         let content = ui
             .row()
             .fill()
             .gap(0)
             .disabled(!interactive)
             .children(|ui| {
-                let rail = self.navigation.rail(
-                    ui,
-                    &self.client,
-                    &mut self.covers,
-                    &self.page,
-                    feed,
-                    has_player,
-                );
+                let rail =
+                    self.navigation
+                        .rail(ui, &self.client, &mut self.covers, &self.page, feed);
                 let width = ui.window_size().0;
                 let content = ui
                     .column()
@@ -491,7 +486,7 @@ impl Desktop {
                             search: &self.search,
                             filter: self.history.back().map_or("", Grid::filter),
                             library: &mut self.library,
-                            has_player,
+                            has_player: self.playback.has_tab(),
                             interactive,
                         };
                         let header = self.navigation.ui(ui, &self.client, bar);

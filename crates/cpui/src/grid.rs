@@ -17,7 +17,7 @@ use crate::preview::{Preview, Slot};
 use crate::search::{self, Feature};
 use crate::tooltip::Hint;
 use crate::watch_later::{Button as LaterButton, WatchLater};
-use crate::{Action, Job, Target};
+use crate::{Action, Target, request::Action as RequestAction};
 
 const MIN_COVER: f32 = 176.0;
 const WIDE_MIN_COVER: f32 = 200.0;
@@ -40,7 +40,7 @@ pub(crate) struct Grid {
     filter: Option<Filter>,
     seen: HashSet<CardId>,
     next: Option<Cursor>,
-    job: Option<Job<Result<feed::Fetched, String>>>,
+    page: RequestAction<Result<feed::Fetched, String>>,
     error: Option<String>,
     empty_pages: u8,
     position: Position,
@@ -123,7 +123,7 @@ impl Grid {
             filter: None,
             seen: HashSet::new(),
             next: Some(Cursor::default()),
-            job: None,
+            page: RequestAction::default(),
             error: None,
             empty_pages: 0,
             position: Position::default(),
@@ -160,7 +160,7 @@ impl Grid {
     }
 
     pub(crate) fn remove_later(&mut self, id: &str) {
-        if self.job.is_some() || self.next.is_some() {
+        if self.page.is_pending() || self.next.is_some() {
             self.reload();
             return;
         }
@@ -263,7 +263,6 @@ impl Grid {
     }
 
     fn finish(&mut self, result: Result<Page, String>) {
-        self.job = None;
         let page = match result {
             Ok(page) => page,
             Err(error) => {
@@ -296,7 +295,7 @@ impl Grid {
     }
 
     fn request_cursor(&mut self, retry: bool) -> Option<Cursor> {
-        if self.job.is_some() || (!retry && !self.auto_load()) {
+        if self.page.is_pending() || (!retry && !self.auto_load()) {
             return None;
         }
         if retry {
@@ -316,11 +315,10 @@ impl Grid {
         let Some(cursor) = self.request_cursor(retry) else {
             return;
         };
-        let client = Arc::clone(client);
         let feed = self.feed.clone();
-        self.job = Some(Job::new(ui, async move {
+        self.page.request(ui, client, |client| async move {
             feed::fetch(&client, &feed, cursor).await
-        }));
+        });
     }
 
     pub(crate) fn ui(
@@ -332,7 +330,7 @@ impl Grid {
         feature: Option<&Feature>,
         interactive: bool,
     ) -> Option<Action> {
-        if let Some(result) = self.job.as_mut().and_then(Job::poll) {
+        if let Some(result) = self.page.poll() {
             let page = result.map(|batch| {
                 if self.space_total != batch.space_total {
                     self.space_total = batch.space_total;
@@ -556,7 +554,7 @@ impl Grid {
                 message.hint(ui, error);
             }
             "重试"
-        } else if self.filter.is_some() && self.job.is_none() {
+        } else if self.filter.is_some() && !self.page.is_pending() {
             if self.displayed_len() == 0 {
                 ui.text("已加载的内容中没有匹配项").muted();
             }
@@ -3047,7 +3045,7 @@ mod tests {
         let mut screen = cpui::Offscreen::new(720., 440., 1.)?;
         click_control(&mut ctx, &mut screen, &mut app, "扫码登录")?;
         assert!(matches!(app.page, crate::Page::Account(_)));
-        assert!(app.history[1].job.is_none());
+        assert!(!app.history[1].page.is_pending());
         Ok(())
     }
 

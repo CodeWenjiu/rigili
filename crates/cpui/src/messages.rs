@@ -8,7 +8,12 @@ use rigili_bilibili::{
     ApiError, Client, MessageCursor, MessageFeed, MessageFeedItem, MessageSessions, MessageUserInfo,
 };
 
-use crate::{Action, Covers, Job, Target, account::profile_avatar, tooltip::Hint};
+use crate::{
+    Action, Covers, Target,
+    account::profile_avatar,
+    request::{Action as RequestAction, Job},
+    tooltip::Hint,
+};
 
 #[derive(Default)]
 pub(crate) struct Messages {
@@ -87,7 +92,7 @@ struct Composer {
     uid: String,
     name: Option<String>,
     draft: String,
-    send: Option<Job<Result<(), &'static str>>>,
+    send: RequestAction<Result<(), &'static str>>,
     error: Option<&'static str>,
 }
 
@@ -108,7 +113,7 @@ impl Messages {
             if composer.uid == uid {
                 return true;
             }
-            if composer.send.is_some() || !composer.draft.is_empty() {
+            if composer.send.is_pending() || !composer.draft.is_empty() {
                 return false;
             }
         }
@@ -144,11 +149,12 @@ impl Messages {
     }
 
     pub(crate) fn poll_send(&mut self, client: &Client) -> Option<&'static str> {
-        self.composer.as_ref()?.send.as_ref()?;
+        if !self.composer.as_ref()?.send.is_pending() {
+            return None;
+        }
         self.sync_account(client.account_uid().ok().filter(|&id| id != 0));
         let composer = self.composer.as_mut()?;
-        let result = composer.send.as_mut()?.poll()?;
-        composer.send = None;
+        let result = composer.send.poll()?;
         match result {
             Ok(()) => {
                 self.composer = None;
@@ -571,11 +577,11 @@ impl Composer {
     fn outgoing(&self, account: u64) -> Option<(u64, &str)> {
         let uid = positive_id(self.uid.trim())?;
         let text = self.draft.trim();
-        (uid != account && !text.is_empty() && self.send.is_none()).then_some((uid, text))
+        (uid != account && !text.is_empty() && !self.send.is_pending()).then_some((uid, text))
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>, client: &Arc<Client>, account: u64) -> bool {
-        let sending = self.send.is_some();
+        let sending = self.send.is_pending();
         let mut cancel = false;
         let mut submit = false;
         let short = short_panel(ui);
@@ -669,9 +675,8 @@ impl Composer {
             && let Some((uid, text)) = self.outgoing(account)
         {
             let text = text.to_owned();
-            let client = Arc::clone(client);
             self.error = None;
-            self.send = Some(Job::new(ui, async move {
+            self.send.request(ui, client, |client| async move {
                 if client.account_uid().ok() != Some(account) {
                     return Err("登录状态已改变，请重新登录");
                 }
@@ -679,7 +684,7 @@ impl Composer {
                     .send_message(uid, &text)
                     .await
                     .map_err(|error| failure(error, "发送未确认，请先核对聊天列表"))
-            }));
+            });
             ui.request_repaint();
         }
         cancel
@@ -924,7 +929,7 @@ mod tests {
         let composer = messages.composer.as_ref().expect("composer");
         assert_eq!(composer.uid, "7");
         assert_eq!(composer.draft, "草稿");
-        assert!(composer.send.is_none());
+        assert!(!composer.send.is_pending());
     }
 
     #[test]
@@ -1057,6 +1062,35 @@ mod tests {
                 confirming: false,
             })
         }
+    }
+
+    #[test]
+    fn message_send_keeps_failed_drafts_and_ignores_ack_after_account_change() -> anyhow::Result<()>
+    {
+        let mut view = View::offline(true)?;
+        assert!(view.messages.compose(1, 2, "接收者".into()));
+        let Some(composer) = &mut view.messages.composer else {
+            anyhow::bail!("missing composer");
+        };
+        composer.draft = "未发送".into();
+        let (ack, send) = RequestAction::controlled();
+        composer.send = send;
+        assert!(composer.outgoing(1).is_none());
+        assert!(ack.send(Err("发送失败")).is_ok());
+        assert_eq!(view.messages.poll_send(&view.client), Some("发送失败"));
+        assert_eq!(view.messages.poll_send(&view.client), None);
+        let Some(composer) = &mut view.messages.composer else {
+            anyhow::bail!("lost draft");
+        };
+        assert_eq!(composer.outgoing(1), Some((2, "未发送")));
+        let (ack, send) = RequestAction::controlled();
+        composer.send = send;
+        assert!(ack.send(Ok(())).is_ok());
+        view.client.set_cookies([("DedeUserID".into(), "3".into())]);
+        assert_eq!(view.messages.poll_send(&view.client), None);
+        assert!(view.messages.composer.is_none());
+        assert_eq!(view.messages.account, Some(3));
+        Ok(())
     }
 
     impl cpui::App for View {

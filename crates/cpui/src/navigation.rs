@@ -6,14 +6,15 @@ use crate::tooltip::{self, Hint};
 use cpui::{
     Color, CursorIcon, Edges, FillRule, IconName, Key, Path, Place, Response, Shortcut, Theme, Ui,
 };
+use rigili_bilibili::Client;
 use rigili_bilibili::api::search::{SearchOrder, SearchType};
-use rigili_bilibili::{ApiError, Client};
 use serde_json::Value;
 
 use crate::{
-    Action, Job, Library, Target,
+    Action, Library, Target,
     feed::{Feed, SearchTab},
     mine::Mine,
+    request::Load,
 };
 
 const HOME: &[(Feed, &str)] = &[
@@ -659,7 +660,6 @@ impl Navigation {
         covers: &mut crate::Covers,
         screen: &crate::Page,
         feed: Option<&Feed>,
-        has_player: bool,
     ) -> Option<Action> {
         let page = feed.map(Page::from);
         self.mine
@@ -706,9 +706,6 @@ impl Navigation {
                     action = Some(Action::Browse(self.preferences.mine_feed()));
                 }
                 ui.spacer();
-                if has_player && icon_button(ui, "切换到播放器  S", IconName::Play) {
-                    action = Some(Action::Player);
-                }
                 if uid.is_some() {
                     let hover = ui.theme().muted;
                     let (_, avatar) = ui
@@ -1073,18 +1070,13 @@ impl SearchBox {
             return Some(self.submit(ui, prefs, query));
         }
         if input.focused() && !composing && self.panel.as_ref().is_none_or(|p| p.term != term) {
-            self.panel = Some(Suggestions::new(ui, client, term, self.hot.as_ref()));
+            self.panel = Some(Suggestions {
+                term: term.to_owned(),
+                ..Default::default()
+            });
         }
         let panel = self.panel.as_mut()?;
-        if let Some(result) = panel.job.as_mut().and_then(Job::poll) {
-            ui.request_repaint();
-            panel.job = None;
-            panel.failed = result.is_err();
-            panel.words = result.unwrap_or_default();
-            if panel.term.is_empty() && !panel.words.is_empty() {
-                self.hot = Some((Instant::now(), panel.words.clone()));
-            }
-        }
+        panel.load(ui, client, &mut self.hot);
         if self.composing {
             return None;
         }
@@ -1200,50 +1192,55 @@ impl From<rigili_bilibili::SearchSuggestion> for SearchWord {
 #[derive(Default)]
 struct Suggestions {
     term: String,
-    job: Option<Job<Result<Vec<SearchWord>, ApiError>>>,
-    words: Vec<SearchWord>,
+    results: Load<Vec<SearchWord>>,
     expanded: bool,
     chips: Vec<cpui::Rect>,
     content_height: f32,
     split: usize,
     active: Option<usize>,
     reveal: bool,
-    failed: bool,
 }
 
 impl Suggestions {
-    fn new(
-        ui: &Ui<'_>,
+    fn load(
+        &mut self,
+        ui: &mut Ui<'_>,
         client: &Arc<Client>,
-        term: &str,
-        hot: Option<&(Instant, Vec<SearchWord>)>,
-    ) -> Self {
-        if term.is_empty()
-            && let Some((at, words)) = hot
+        hot: &mut Option<(Instant, Vec<SearchWord>)>,
+    ) {
+        if !matches!(self.results, Load::Idle | Load::Pending(_)) {
+            return;
+        }
+        if self.term.is_empty()
+            && let Some((at, words)) = hot.as_ref()
             && at.elapsed() < Duration::from_secs(300)
         {
-            return Self {
-                words: words.clone(),
-                ..Self::default()
-            };
+            self.results = Load::Ready(words.clone());
+            return;
         }
-        let client = Arc::clone(client);
-        let query = term.to_owned();
-        let job = Job::new(ui, async move {
-            if query.is_empty() {
-                let hot = client.hot_words().await?;
-                Ok(words(hot.items.into_iter()))
-            } else {
-                tokio::time::sleep(Duration::from_millis(160)).await;
-                let suggestions = client.search_suggestions(&query).await?;
-                Ok(words(suggestions.items.into_iter()))
+        self.results.load(ui, client, |client| {
+            let query = self.term.clone();
+            async move {
+                if query.is_empty() {
+                    let hot = client.hot_words().await?;
+                    Ok(words(hot.items.into_iter()))
+                } else {
+                    tokio::time::sleep(Duration::from_millis(160)).await;
+                    let suggestions = client.search_suggestions(&query).await?;
+                    Ok(words(suggestions.items.into_iter()))
+                }
             }
         });
-        Self {
-            term: term.to_owned(),
-            job: Some(job),
-            ..Self::default()
+        if !self.results.is_pending() {
+            if self.term.is_empty() && !self.words().is_empty() {
+                *hot = Some((Instant::now(), self.words().to_vec()));
+            }
+            ui.request_repaint();
         }
+    }
+
+    fn words(&self) -> &[SearchWord] {
+        self.results.value().map_or(&[], Vec::as_slice)
     }
 
     fn recent<'a>(&self, prefs: &'a Preferences) -> &'a [String] {
@@ -1259,14 +1256,14 @@ impl Suggestions {
     fn selected<'a>(&'a self, prefs: &'a Preferences) -> Option<&'a str> {
         self.recent(prefs)
             .iter()
-            .chain(self.words.iter().map(|word| &word.value))
+            .chain(self.words().iter().map(|word| &word.value))
             .nth(self.active?)
             .map(String::as_str)
     }
 
     fn move_selection(&mut self, down: bool, prefs: &Preferences) {
         let count = self.recent(prefs).len();
-        let len = count + self.words.len();
+        let len = count + self.words().len();
         self.reveal = true;
 
         if let Some(i) = self.active
@@ -1320,11 +1317,11 @@ impl Suggestions {
                 } else if ui.take_key(Key::Right) {
                     self.active = Some((index + 1).min(count - 1));
                 }
-            } else if self.split > 0 && self.split < self.words.len() {
+            } else if self.split > 0 && self.split < self.words().len() {
                 if index >= count + self.split && ui.take_key(Key::Left) {
                     self.active = Some(index - self.split);
                 } else if index < count + self.split && ui.take_key(Key::Right) {
-                    self.active = Some((index + self.split).min(count + self.words.len() - 1));
+                    self.active = Some((index + self.split).min(count + self.words().len() - 1));
                 }
             }
         }
@@ -1446,7 +1443,7 @@ impl Suggestions {
             .gap(if hot { 0 } else { 4 })
             .children(|ui| {
                 for index in range {
-                    let word = &self.words[index];
+                    let word = &self.words()[index];
                     let selected = self.active == Some(offset + index);
                     let row = ui
                         .row()
@@ -1521,17 +1518,17 @@ impl Suggestions {
         if hot {
             ui.text("热搜").font_semibold();
         }
-        if self.words.is_empty() {
-            let hint = match (self.job.is_some(), self.failed, hot) {
-                (true, _, true) => "正在加载热搜…",
-                (true, _, false) => "正在加载建议…",
-                (_, true, _) => "暂时无法加载",
+        if self.words().is_empty() {
+            let hint = match &self.results {
+                Load::Pending(_) if hot => "正在加载热搜…",
+                Load::Pending(_) => "正在加载建议…",
+                Load::Failed(_) => "暂时无法加载",
                 _ => "暂无结果",
             };
             ui.text(hint).text_sm().muted();
             return;
         }
-        let len = self.words.len();
+        let len = self.words().len();
 
         ui.row().w_fill().gap(12).items_start().children(|ui| {
             self.rows(ui, 0..self.split, count, result);
@@ -1554,9 +1551,9 @@ impl Suggestions {
         let inner = (width - 42.0).max(1.0);
         let previous_split = self.split;
         self.split = if self.term.is_empty() && inner >= 300.0 {
-            self.words.len().div_ceil(2)
+            self.words().len().div_ceil(2)
         } else {
-            self.words.len()
+            self.words().len()
         };
         if self.split != previous_split {
             ui.request_repaint();
@@ -1567,7 +1564,7 @@ impl Suggestions {
                 + history.div_ceil(3) as f32 * 40.0
                 + if history > 0 { 36.0 } else { 0.0 }
         } else {
-            (self.words.len().max(1) * 44 - 4) as f32
+            (self.words().len().max(1) * 44 - 4) as f32
         };
         let height = if self.content_height > 0.0 {
             self.content_height
@@ -1756,7 +1753,7 @@ mod tests {
         let mut prefs = Preferences::default();
         prefs.record("已搜");
         let mut panel = Suggestions {
-            words: vec!["热词".into()],
+            results: Load::Ready(vec!["热词".into()]),
             ..Default::default()
         };
         panel.move_selection(true, &prefs);
@@ -1820,7 +1817,7 @@ mod tests {
         };
         panel.move_selection(false, &prefs);
         assert_eq!(panel.active, None);
-        panel.words = vec!["词一".into(), "词二".into()];
+        panel.results = Load::Ready(vec!["词一".into(), "词二".into()]);
         for (down, expected) in [(false, 1), (true, 1), (false, 0), (false, 0), (true, 1)] {
             panel.move_selection(down, &prefs);
             assert_eq!(panel.active, Some(expected));
@@ -1833,8 +1830,10 @@ mod tests {
         let mut panel = Suggestions::default();
         panel.move_selection(false, &prefs);
         assert_eq!(panel.selected(&prefs), None);
-        panel.words = words(["  ", " 甲", "甲 ", "乙"].into_iter().map(String::from));
-        assert_eq!(panel.words, ["甲", "乙"]);
+        panel.results = Load::Ready(words(
+            ["  ", " 甲", "甲 ", "乙"].into_iter().map(String::from),
+        ));
+        assert_eq!(panel.words(), ["甲", "乙"]);
         panel.move_selection(true, &prefs);
         assert_eq!(panel.selected(&prefs), Some("甲"));
         panel.move_selection(false, &prefs);
@@ -1876,7 +1875,7 @@ mod tests {
         }
         let mut panel = Suggestions {
             active: Some(HISTORY_COLLAPSED),
-            words: vec!["热搜".into()],
+            results: Load::Ready(vec!["热搜".into()]),
             ..Default::default()
         };
         assert_eq!(panel.selected(&prefs), Some("热搜"));
@@ -1910,7 +1909,7 @@ mod tests {
                 cpui::Rect::new(60., 40., 140., 32.),
             ],
             active: Some(1),
-            words: vec!["热词".into()],
+            results: Load::Ready(vec!["热词".into()]),
             ..Default::default()
         };
         panel.move_selection(true, &prefs);
@@ -1928,21 +1927,21 @@ mod tests {
             {"keyword":" 关键词 ", "show_name":"展示名", "word_type":5}, {"keyword":"关键词"}, {"keyword":" "}
         ]}))?;
         let mut panel = Suggestions {
-            words: words(hot.items.into_iter()),
+            results: Load::Ready(words(hot.items.into_iter())),
             active: Some(0),
             ..Default::default()
         };
-        assert_eq!(panel.words.len(), 1);
-        assert_eq!(panel.words[0].name, "展示名");
-        assert_eq!(panel.words[0].badge, Some(rigili_bilibili::HotBadge::Hot));
+        assert_eq!(panel.words().len(), 1);
+        assert_eq!(panel.words()[0].name, "展示名");
+        assert_eq!(panel.words()[0].badge, Some(rigili_bilibili::HotBadge::Hot));
         let prefs = Preferences::default();
         assert_eq!(panel.selected(&prefs), Some("关键词"));
         let item: rigili_bilibili::SearchSuggestion = serde_json::from_value(serde_json::json!({
             "value":"完整词", "name":"<em class=\"suggest_high_light\">完整</em>词"
         }))?;
         panel.term = "完整".into();
-        panel.words = words(std::iter::once(item));
-        assert!(panel.words[0].segments[0].highlight);
+        panel.results = Load::Ready(words(std::iter::once(item)));
+        assert!(panel.words()[0].segments[0].highlight);
         assert_eq!(panel.selected(&prefs), Some("完整词"));
         Ok(())
     }
@@ -2004,6 +2003,32 @@ mod tests {
     }
 
     #[test]
+    fn failed_suggestions_wait_for_a_new_query_across_redraws() -> anyhow::Result<()> {
+        let mut app = SearchFixture::new()?;
+        let mut target = cpui::Offscreen::new(420., 220., 1.)?;
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut app);
+        }
+        app.search.value = "新词".into();
+        app.search.panel = Some(Suggestions {
+            term: app.search.value.clone(),
+            results: Load::Failed(rigili_bilibili::ApiError::InvalidResponse(
+                "请求失败".into(),
+            )),
+            ..Default::default()
+        });
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut app);
+            assert!(matches!(
+                app.search.panel.as_ref().map(|panel| &panel.results),
+                Some(Load::Failed(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn hot_columns_follow_width_and_keep_rank_order() -> anyhow::Result<()> {
         for (width, split, picked) in [(420., 3, "四"), (230., 5, "一")] {
             let mut target = cpui::Offscreen::new(width, 220., 1.)?;
@@ -2051,7 +2076,7 @@ mod tests {
         app.search.value = "草稿".into();
         app.search.panel = Some(Suggestions {
             term: "草稿".into(),
-            words: vec!["建议".into()],
+            results: Load::Ready(vec!["建议".into()]),
             active: Some(0),
             ..Default::default()
         });
@@ -2113,7 +2138,7 @@ mod tests {
             // Preload the response for the committed text so no request is spawned.
             app.search.panel = Some(Suggestions {
                 term: text.into(),
-                words: vec!["候选词".into()],
+                results: Load::Ready(vec!["候选词".into()]),
                 active: Some(0),
                 ..Default::default()
             });
@@ -2200,6 +2225,7 @@ mod tests {
             ctx.frame(&mut target, header);
             header.action.take()
         };
+        assert_eq!(press(&mut header, Shortcut::new('s')), Some(Action::Player));
         assert!(matches!(
             press(&mut header, Shortcut::new(']').shift()),
             Some(Action::Browse(Feed::FollowedBangumi))

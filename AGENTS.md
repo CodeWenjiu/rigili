@@ -128,6 +128,7 @@ just profile                # 自动增量构建、在 perf 下运行、生成�
 ## UI 约定
 
 - 使用当前锁定版本的 CPUI 接口，优先复用主题和虚拟列表。异步工作不要阻塞 UI 线程。
+- 前端异步请求由 `crates/cpui/src/request.rs` 管理。页面内单次读取用 `Load`，参数改变时需要替换请求用 `Resource`。显式提交和追加分页用 `ApiAction`，分阶段结果与持续推送用有界 `Stream`。状态由页面持有，刷新时显式失效。
 - 主页管理应用生命周期。关闭主页时停止所有播放并退出，单独关闭播放器时保留主页。`--file` 可直接启动播放器。
 - 播放器指针与控制栏共用空闲计时。`crates/cpui/src/cursor.rs` 负责 Wayland 和 X11 指针显隐，在播放器窗口关闭前释放。
 - 界面和弹幕使用 Fontconfig 选择的系统字体，测试环境需有中文字体。Wayland DMA-BUF 呈现和弹幕渲染分别位于 `crates/cpui/src/native.rs` 和 `crates/cpui/src/danmaku/`。

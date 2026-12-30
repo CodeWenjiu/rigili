@@ -7,7 +7,7 @@ use std::{
 use cpui::{IconName, Ui, Window};
 use rigili_bilibili::{ApiError, Client};
 
-use crate::Job;
+use crate::request::{ApiAction, Job};
 
 const MAX_UPDATES: usize = 4;
 const RETRY_DELAY: Duration = Duration::from_secs(15);
@@ -17,7 +17,7 @@ pub(crate) type Items = HashMap<String, u64>;
 pub(crate) struct WatchLater {
     account: Option<u64>,
     items: Option<Items>,
-    loading: Option<Job<Option<Items>>>,
+    loading: ApiAction<Items>,
     retry_at: Option<Instant>,
     pending: Vec<Update>,
 }
@@ -109,29 +109,25 @@ impl WatchLater {
     pub(crate) fn ensure(&mut self, ui: &Ui<'_>, client: &Arc<Client>) {
         let Some(account) = self.account else { return };
         if self.items.is_some()
-            || self.loading.is_some()
+            || self.loading.is_pending()
             || self.retry_at.is_some_and(|at| at > Instant::now())
         {
             return;
         }
         self.retry_at = None;
-        let client = Arc::clone(client);
-        self.loading = Some(Job::new(ui, async move {
-            if client.account_uid().ok() != Some(account) {
-                return None;
+        self.loading.request(ui, client, |client| async move {
+            if client.account_uid()? != account {
+                return Err(ApiError::InvalidResponse("登录状态已改变".into()));
             }
-            Some(
-                client
-                    .watch_later()
-                    .await
-                    .ok()?
-                    .into_items()
-                    .into_iter()
-                    .filter(|item| !item.bvid.is_empty())
-                    .map(|item| (item.bvid, item.aid))
-                    .collect(),
-            )
-        }));
+            Ok(client
+                .watch_later()
+                .await?
+                .into_items()
+                .into_iter()
+                .filter(|item| !item.bvid.is_empty())
+                .map(|item| (item.bvid, item.aid))
+                .collect())
+        });
     }
 
     pub(crate) fn replace(&mut self, mut items: Items) {
@@ -147,7 +143,7 @@ impl WatchLater {
                 }
             }
         }
-        self.loading = None;
+        self.loading.cancel();
         self.retry_at = None;
         self.items = Some(items);
     }
@@ -248,9 +244,8 @@ impl WatchLater {
         client: &Client,
     ) -> Option<(Window, Result<Change, &'static str>)> {
         self.sync(client.account_uid().ok().filter(|id| *id != 0));
-        if let Some(items) = self.loading.as_mut().and_then(Job::poll) {
-            self.loading = None;
-            self.items = items;
+        if let Some(items) = self.loading.poll() {
+            self.items = items.ok();
             if self.items.is_none() {
                 self.retry_at = Some(Instant::now() + RETRY_DELAY);
             }

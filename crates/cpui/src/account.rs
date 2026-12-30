@@ -4,7 +4,10 @@ use cpui::{Bitmap, Ui};
 use qrcodegen::{QrCode, QrCodeEcc};
 use rigili_bilibili::{ApiError, Client, Nav, NavStat, QrPoll, api::login::cookies_from_login_url};
 
-use crate::{Action, Covers, Feed, Job, Target};
+use crate::{
+    Action, Covers, Feed, Target,
+    request::{Job, Load},
+};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const QUIET_ZONE: i32 = 4;
@@ -37,8 +40,7 @@ enum Page {
     Retry(&'static str),
     SignedIn {
         nav: Nav,
-        stats: Option<NavStat>,
-        loading: Option<Job<Option<NavStat>>>,
+        stats: Load<NavStat>,
         unsaved: bool,
     },
     ClearFailed,
@@ -213,17 +215,13 @@ impl Account {
             Page::SignedIn {
                 nav,
                 stats,
-                loading,
                 unsaved,
             } => {
-                if let Some(result) = loading.as_mut().and_then(Job::poll) {
-                    *stats = result;
-                    *loading = None;
-                }
-                self.action = profile_ui(ui, nav, stats.as_ref(), covers);
-                if loading.is_some() {
+                stats.poll();
+                self.action = profile_ui(ui, nav, stats.value(), covers);
+                if stats.is_pending() {
                     loading_status(ui, "正在更新统计…");
-                } else if stats.is_none() {
+                } else if stats.value().is_none() {
                     ui.text("统计暂不可用，请刷新资料重试。").text_sm().muted();
                 }
                 if *unsaved {
@@ -243,7 +241,7 @@ impl Account {
                     let refresh = ui
                         .button("刷新资料")
                         .ghost()
-                        .disabled(*unsaved || loading.is_some())
+                        .disabled(*unsaved || stats.is_pending())
                         .clicked();
                     ui.spacer();
                     (refresh, logout_confirmed(ui))
@@ -364,11 +362,7 @@ impl Profile {
     fn show(self, ui: &Ui<'_>, unsaved: bool) -> Page {
         Page::SignedIn {
             nav: self.nav,
-            stats: None,
-            loading: Some(Job::new(
-                ui,
-                async move { self.client.nav_stat().await.ok() },
-            )),
+            stats: Load::Pending(Job::new(ui, async move { self.client.nav_stat().await })),
             unsaved,
         }
     }

@@ -5,10 +5,11 @@ use rigili_bilibili::api::space::SpaceVideoOrder;
 use rigili_bilibili::{ApiError, Client, CollectionArchives, FavFolder, Nav, SpaceCollections};
 
 use crate::{
-    Action, Job, Target,
+    Action, Target,
     covers::Covers,
     feed::{Feed, Folder},
     navigation::{self, inset},
+    request::{ApiAction, Load},
     space::{self, Profile, Tab},
     tooltip::Hint,
     watch_later::{Button as LaterButton, WatchLater},
@@ -62,7 +63,7 @@ impl Library {
             return true;
         }
         if self.folders.editor.is_some() {
-            if self.folders.saving.is_none() {
+            if !self.folders.saving.is_pending() {
                 self.folders = Folders::default();
             }
             return true;
@@ -329,56 +330,13 @@ fn toolbar(ui: &mut Ui<'_>, feed: &Feed) -> Option<Action> {
     action
 }
 
-pub(crate) fn failure(error: ApiError) -> &'static str {
+pub(crate) fn failure(error: &ApiError) -> &'static str {
     if error.is_login_required() {
         "请重新登录"
     } else if error.is_risk_control() || error.is_captcha_required() {
         "请求受限，请稍后重试或在网页端完成验证"
     } else {
         "请求失败，请稍后重试"
-    }
-}
-
-#[derive(Default)]
-enum Load<T> {
-    #[default]
-    Idle,
-    Pending(Job<Result<T, ApiError>>),
-    Ready(T),
-    Failed(&'static str),
-}
-
-impl<T: Send + 'static> Load<T> {
-    fn show(
-        &mut self,
-        ui: &mut Ui<'_>,
-        start: impl FnOnce(&Ui<'_>) -> Job<Result<T, ApiError>>,
-    ) -> Option<&mut T> {
-        if let Self::Pending(job) = self
-            && let Some(result) = job.poll()
-        {
-            *self = match result {
-                Ok(value) => Self::Ready(value),
-                Err(error) => Self::Failed(failure(error)),
-            };
-        }
-        match self {
-            Self::Ready(value) => return Some(value),
-            Self::Failed(message) => {
-                ui.text(*message).w_fill().muted().truncate();
-                if ui.button("重试").outline().clicked() {
-                    *self = Self::Pending(start(ui));
-                    ui.request_repaint();
-                }
-            }
-            Self::Idle | Self::Pending(_) => {
-                if matches!(self, Self::Idle) {
-                    *self = Self::Pending(start(ui));
-                }
-                ui.text("正在加载…").w_fill().muted();
-            }
-        }
-        None
     }
 }
 
@@ -721,7 +679,7 @@ struct Listing {
     columns: usize,
     page: u32,
     done: bool,
-    loading: Option<Job<Result<Batch, ApiError>>>,
+    loading: ApiAction<Batch>,
     error: Option<&'static str>,
     top: (usize, f32),
     selected: Option<usize>,
@@ -805,11 +763,10 @@ impl Listing {
         interactive: bool,
     ) -> Option<(usize, Intent)> {
         let (mut covers, later) = media.unzip();
-        if let Some(result) = self.loading.as_mut().and_then(Job::poll) {
-            self.loading = None;
+        if let Some(result) = self.loading.poll() {
             match result {
                 Ok(batch) => self.append(batch),
-                Err(error) => self.error = Some(failure(error)),
+                Err(error) => self.error = Some(failure(&error)),
             }
         }
         let mut load = self.page == 0 && self.error.is_none();
@@ -847,7 +804,9 @@ impl Listing {
                                 "未找到匹配的合集或系列"
                             })
                             .muted();
-                        } else if !self.query.is_empty() && self.page > 0 && self.loading.is_none()
+                        } else if !self.query.is_empty()
+                            && self.page > 0
+                            && !self.loading.is_pending()
                         {
                             if self.visible.is_empty() {
                                 ui.text("已加载内容中没有匹配项").muted();
@@ -939,11 +898,10 @@ impl Listing {
             self.on_profile = row == 0;
             self.top = (rows.range(row.saturating_sub(1).min(count)).start, offset);
         }
-        if load && !self.done && self.loading.is_none() {
+        if load && !self.done && !self.loading.is_pending() {
             self.error = None;
             let page = self.page + 1;
-            let client = client.clone();
-            self.loading = Some(Job::new(ui, async move {
+            self.loading.request(ui, client, |client| async move {
                 match route {
                     None => client.collections(mid, page).await.map(Batch::directory),
                     Some(Collection::Season(id)) => client
@@ -955,7 +913,7 @@ impl Listing {
                         .await
                         .map(Batch::videos),
                 }
-            }));
+            });
         }
         if interactive && !menu_open && choice.is_none() && !self.visible.is_empty() {
             choice = self.keyboard(ui, &list, route.is_some(), rows);
@@ -1029,7 +987,7 @@ fn video_menu(ui: &mut Ui<'_>, later: LaterButton) -> Option<Intent> {
 #[derive(Default)]
 struct Folders {
     editor: Option<Editor>,
-    saving: Option<Job<Result<(), ApiError>>>,
+    saving: ApiAction<()>,
     error: Option<&'static str>,
 }
 
@@ -1045,21 +1003,20 @@ impl Folders {
         client: &Arc<Client>,
         account: Option<u64>,
     ) -> (bool, Option<Action>) {
-        if let Some(result) = self.saving.as_mut().and_then(Job::poll) {
-            self.saving = None;
+        if let Some(result) = self.saving.poll() {
             match result {
                 Ok(()) => {
                     *self = Self::default();
                     ui.toast("收藏夹已保存").success();
                     return (false, Some(Action::Reload));
                 }
-                Err(error) => self.error = Some(failure(error)),
+                Err(error) => self.error = Some(failure(&error)),
             }
         }
         let Some(editor) = &mut self.editor else {
             return (false, None);
         };
-        let busy = self.saving.is_some();
+        let busy = self.saving.is_pending();
         let pad = inset(ui.window_size().0);
         let mut cancel = false;
         let mut action = None;
@@ -1098,47 +1055,52 @@ impl Folders {
                         if enabled && (create || input.submitted()) {
                             let title = name.to_owned();
                             let private = *private;
-                            let client = client.clone();
-                            self.saving = Some(Job::new(ui, async move {
+                            self.saving.request(ui, client, |client| async move {
                                 client.create_folder(&title, private).await.map(|_| ())
-                            }));
+                            });
                         }
                     }
                     Editor::Sort(load) => {
                         ui.text("收藏夹排序").font_semibold();
-                        if let Some(order) = load.show(ui, |ui| {
-                            let client = client.clone();
-                            Job::new(ui, async move {
-                                Order::new(client.fav_folders(account).await?.into_items())
-                            })
+                        match load.load(ui, client, |client| async move {
+                            Order::new(client.fav_folders(account).await?.into_items())
                         }) {
-                            ui.text(if order.folders.len() < 2 {
-                                "没有可调整的顺序"
-                            } else {
-                                "使用上移、下移调整顺序，默认收藏夹固定在首位"
-                            })
-                            .w_fill()
-                            .text_sm()
-                            .muted()
-                            .truncate();
-                            if ui
-                                .button("确认保存排序")
-                                .primary()
-                                .disabled(busy || !order.changed())
-                                .clicked()
-                            {
-                                let ids = order.ids();
-                                let client = client.clone();
-                                self.saving =
-                                    Some(Job::new(
-                                        ui,
-                                        async move { client.sort_folders(&ids).await },
-                                    ));
+                            Load::Failed(error) => {
+                                ui.text(failure(error)).w_fill().muted().truncate();
+                                if ui.button("重试").outline().clicked() {
+                                    load.invalidate();
+                                    ui.request_repaint();
+                                }
+                            }
+                            Load::Idle | Load::Pending(_) => {
+                                ui.text("正在加载…").w_fill().muted();
+                            }
+                            Load::Ready(order) => {
+                                ui.text(if order.folders.len() < 2 {
+                                    "没有可调整的顺序"
+                                } else {
+                                    "使用上移、下移调整顺序，默认收藏夹固定在首位"
+                                })
+                                .w_fill()
+                                .text_sm()
+                                .muted()
+                                .truncate();
+                                if ui
+                                    .button("确认保存排序")
+                                    .primary()
+                                    .disabled(busy || !order.changed())
+                                    .clicked()
+                                {
+                                    let ids = order.ids();
+                                    self.saving.request(ui, client, |client| async move {
+                                        client.sort_folders(&ids).await
+                                    });
+                                }
                             }
                         }
                     }
                 }
-                if self.saving.is_some() {
+                if self.saving.is_pending() {
                     self.error = None;
                     ui.text("保存中…").muted();
                 } else {
@@ -1154,7 +1116,7 @@ impl Folders {
         }
         ui.separator();
         if let Some(Editor::Sort(Load::Ready(order))) = &mut self.editor {
-            order.ui(ui, self.saving.is_some());
+            order.ui(ui, self.saving.is_pending());
         }
         (matches!(self.editor, Some(Editor::Sort(_))), action)
     }
@@ -1400,14 +1362,11 @@ mod tests {
     async fn back_does_not_cancel_an_in_flight_folder_save() {
         let mut library = Library::default();
         library.folders.editor = Some(Editor::Sort(Load::Idle));
-        library.folders.saving = Some(Job {
-            result: std::sync::mpsc::channel().1,
-            task: tokio::spawn(std::future::pending()),
-        });
+        library.folders.saving = ApiAction::pending();
         assert!(library.back());
-        assert!(library.folders.saving.is_some());
+        assert!(library.folders.saving.is_pending());
         assert!(library.folders.editor.is_some());
-        library.folders.saving = None;
+        library.folders.saving.cancel();
         library.folders.error = Some("保存失败");
         assert!(library.back());
         assert!(library.folders.editor.is_none());

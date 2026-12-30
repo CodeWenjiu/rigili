@@ -4,7 +4,12 @@ use cpui::{Color, Gradient, IconName, Response, Theme, Ui};
 use rigili_bilibili::{ApiError, Client, Nav, SpaceProfile, api::space::SpaceVideoOrder};
 
 use crate::{
-    Action, Job, account::profile_avatar, covers::Covers, feed::Feed, library, mine, navigation,
+    Action,
+    account::profile_avatar,
+    covers::Covers,
+    feed::Feed,
+    library, mine, navigation,
+    request::{ApiAction, Load, Resource},
     tooltip::Hint,
 };
 
@@ -129,11 +134,9 @@ pub(crate) struct Header<'a> {
 
 #[derive(Default)]
 pub(crate) struct Profile {
-    info: Option<SpaceProfile>,
-    loading: Option<Job<Result<SpaceProfile, ApiError>>>,
-    error: Option<&'static str>,
+    info: Resource<u64, SpaceProfile>,
     pub(crate) confirming: bool,
-    saving: Option<Job<Result<bool, ApiError>>>,
+    saving: ApiAction<bool>,
     pub(crate) followed: Option<bool>,
 }
 
@@ -141,44 +144,34 @@ impl Profile {
     #[cfg(test)]
     pub(crate) fn fixture(info: SpaceProfile) -> Self {
         Self {
-            info: Some(info),
+            info: Resource::ready(info.user.mid, info),
             ..Self::default()
         }
     }
 
     pub(crate) fn reload(&mut self) {
-        if self.saving.is_none() {
+        if !self.saving.is_pending() {
             *self = Self::default();
         }
     }
 
     fn poll(&mut self, ui: &mut Ui<'_>, client: &Arc<Client>, mid: u64) {
-        if let Some(result) = self.loading.as_mut().and_then(Job::poll) {
-            self.loading = None;
-            match result {
-                Ok(info) => self.info = Some(info),
-                Err(error) => self.error = Some(library::failure(error)),
+        let state = self.info.load(ui, client, &mid, |client, mid| async move {
+            let mut info = client.space_profile(mid).await?;
+            if info.user.mid != 0 && info.user.mid != mid {
+                return Err(ApiError::InvalidResponse("空间用户不匹配".into()));
             }
-        }
-        if self.info.is_none() && self.loading.is_none() && self.error.is_none() {
-            let client = client.clone();
-            self.loading = Some(Job::new(ui, async move {
-                let mut info = client.space_profile(mid).await?;
-                if info.user.mid != 0 && info.user.mid != mid {
-                    return Err(ApiError::InvalidResponse("空间用户不匹配".into()));
-                }
-                info.viewer = info
-                    .viewer
-                    .filter(|status| status.mid == 0 || status.mid == mid);
-                Ok(info)
-            }));
-        }
-        if let Some(result) = self.saving.as_mut().and_then(Job::poll) {
-            self.saving = None;
+            info.viewer = info
+                .viewer
+                .filter(|status| status.mid == 0 || status.mid == mid);
+            Ok(info)
+        });
+        if let Some(result) = self.saving.poll() {
             match result {
                 Ok(follow) => {
                     self.followed = Some(follow);
-                    if let Some(stats) = self.info.as_mut().and_then(|info| info.relation.as_mut())
+                    if let Load::Ready(info) = state
+                        && let Some(stats) = &mut info.relation
                     {
                         stats.follower = if follow {
                             stats.follower.saturating_add(1)
@@ -194,7 +187,7 @@ impl Profile {
                     .success();
                 }
                 Err(error) => {
-                    ui.toast(library::failure(error)).danger();
+                    ui.toast(library::failure(&error)).danger();
                 }
             }
         }
@@ -215,8 +208,8 @@ impl Profile {
         } = header;
         self.poll(ui, client, mid);
         let seed = viewer.filter(|user| account == Some(mid) && user.mid == mid);
-        let info = self.info.as_ref();
-        let identity = Identity::new(info, seed, self.loading.is_some());
+        let info = self.info.value();
+        let identity = Identity::new(info, seed, self.info.state().is_pending());
         let (width, height) = ui.window_size();
         let t = ui.theme();
         let short = height < 620.;
@@ -292,18 +285,17 @@ impl Profile {
                 ui.request_repaint();
             }
             Some(Intent::Follow(follow)) => {
-                let client = client.clone();
-                self.saving = Some(Job::new(ui, async move {
+                self.saving.request(ui, client, |client| async move {
                     client.modify_relation(mid, follow).await.map(|()| follow)
-                }));
+                });
                 self.confirming = false;
                 ui.request_repaint();
             }
             None => {}
         }
-        if let Some(error) = self.error {
+        if let Load::Failed(error) = self.info.state() {
             retry |= ui.row().gap(12).items_center().children(|ui| {
-                ui.text(error).muted();
+                ui.text(library::failure(error)).muted();
                 ui.button("重试").small().outline().clicked()
             });
         }
@@ -315,7 +307,7 @@ impl Profile {
     }
 
     fn actions(&self, ui: &mut Ui<'_>, signed_in: bool) -> Option<Intent> {
-        let info = self.info.as_ref();
+        let info = self.info.value();
         let followed = self
             .followed
             .unwrap_or_else(|| info.is_some_and(SpaceProfile::followed));
@@ -343,7 +335,7 @@ impl Profile {
                     }
                     return None;
                 }
-                let busy = self.saving.is_some();
+                let busy = self.saving.is_pending();
                 let button = if unknown {
                     ui.button("重试关注状态").ghost()
                 } else if followed {

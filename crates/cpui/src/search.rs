@@ -1,123 +1,113 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use cpui::{Color, CursorIcon, IconName, Response, Theme, Ui};
-use rigili_bilibili::{ApiError, Client, SearchAll, SearchUser, SpaceVideos};
+use rigili_bilibili::{Client, SearchAll, SearchUser, SpaceVideos};
 
 use crate::{
-    Action, Covers, Job, Target,
+    Action, Covers, Target,
     account::profile_avatar,
     feed::{self, Card, CardRow, Feed},
+    request::{ApiAction, Load, Resource},
     tooltip::Hint,
 };
 
 #[derive(Default)]
 pub(crate) struct Summary {
-    query: String,
+    results: Resource<String, Results>,
+    saving: ApiAction<(u64, bool)>,
+}
+
+struct Results {
     counts: BTreeMap<String, u64>,
     feature: Option<Feature>,
-    pending: Option<Job<Option<SearchAll>>>,
-    uploads: Option<Job<Option<SpaceVideos>>>,
-    relation: Option<Job<Result<bool, ApiError>>>,
-    saving: Option<(u64, Job<Result<bool, ApiError>>)>,
+}
+
+impl Results {
+    fn new(all: SearchAll, account: Option<u64>) -> Self {
+        Self {
+            counts: all
+                .pageinfo
+                .into_iter()
+                .map(|(key, page)| (key, page.num_results))
+                .collect(),
+            feature: all
+                .users
+                .into_iter()
+                .find_map(|user| Feature::new(user, account)),
+        }
+    }
 }
 
 pub(crate) struct Feature {
     pub(crate) mid: u64,
     pub(crate) owner: Card,
     pub(crate) uploads: Vec<Card>,
+    latest: Load<SpaceVideos>,
     follow: Follow,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Follow {
     Guest,
     Own,
-    Loading,
-    Failed,
-    Ready(bool),
+    Status(Load<bool>),
     Saving(bool),
 }
 
 impl Summary {
+    fn results(&self, query: &str) -> Option<&Results> {
+        self.results
+            .value()
+            .filter(|_| self.results.key().is_some_and(|key| key == query))
+    }
+
     pub(crate) fn count(&self, query: &str, key: &str) -> Option<u64> {
-        self.counts
+        self.results(query)?
+            .counts
             .get(key)
             .copied()
-            .filter(|n| self.query == query && *n > 0)
+            .filter(|n| *n > 0)
     }
 
     pub(crate) fn feature(&self, feed: &Feed) -> Option<&Feature> {
-        self.feature
-            .as_ref()
-            .filter(|_| matches!(feed, Feed::Search(query, feed::SearchTab::All, _) if *query == self.query))
+        let Feed::Search(query, feed::SearchTab::All, _) = feed else {
+            return None;
+        };
+        self.results(query)?.feature.as_ref()
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut Feature> {
+        let Load::Ready(results) = self.results.state_mut() else {
+            return None;
+        };
+        results.feature.as_mut()
     }
 
     pub(crate) fn reload(&mut self) {
-        self.query.clear();
+        self.results.invalidate();
     }
 
     pub(crate) fn update(&mut self, ui: &mut Ui<'_>, client: &Arc<Client>, feed: Option<&Feed>) {
-        if let Some(Feed::Search(query, feed::SearchTab::All, _)) = feed
-            && *query != self.query
-        {
-            let client = client.clone();
-            let keyword = query.clone();
-            *self = Self {
-                query: query.clone(),
-                pending: Some(Job::new(ui, async move {
-                    client.search_all(&keyword).await.ok()
-                })),
-                saving: self.saving.take(),
-                ..Self::default()
-            };
+        if let Some(Feed::Search(query, feed::SearchTab::All, _)) = feed {
+            self.results
+                .load(ui, client, query, |api, keyword| async move {
+                    let all = api.search_all(&keyword).await?;
+                    Ok(Results::new(
+                        all,
+                        api.account_uid().ok().filter(|uid| *uid != 0),
+                    ))
+                });
+        } else {
+            self.results.state_mut().poll();
         }
-        if let Some(result) = self.pending.as_mut().and_then(Job::poll) {
-            self.pending = None;
-            if let Some(all) = result {
-                self.accept(all);
-                if let Some(feature) = &mut self.feature {
-                    let mid = feature.mid;
-                    let space = client.clone();
-                    self.uploads = Some(Job::new(ui, async move {
-                        space.space_preview_videos(mid).await.ok()
-                    }));
-                    match client.account_uid().ok().filter(|uid| *uid != 0) {
-                        None => feature.follow = Follow::Guest,
-                        Some(uid) if uid == mid => feature.follow = Follow::Own,
-                        Some(_) => self.load_relation(ui, client, mid),
-                    }
-                }
-            }
+        if let Some(feature) = self.feature_mut() {
+            feature.update(ui, client);
         }
-        if let Some(result) = self.uploads.as_mut().and_then(Job::poll) {
-            self.uploads = None;
-            if let (Some(feature), Some(videos)) = (&mut self.feature, result) {
-                feature.uploads =
-                    feed::latest_uploads(feature.mid, videos, std::mem::take(&mut feature.uploads));
-            }
-        }
-        if let Some(result) = self.relation.as_mut().and_then(Job::poll) {
-            self.relation = None;
-            if let Some(feature) = &mut self.feature {
-                feature.follow = result.map_or(Follow::Failed, Follow::Ready);
-            }
-        }
-        if let Some((mid, job)) = &mut self.saving
-            && let Some(result) = job.poll()
-        {
-            if let Some(feature) = self.feature.as_mut().filter(|feature| feature.mid == *mid) {
-                self.relation = None;
-                if let Ok(value) = result {
-                    feature.follow = Follow::Ready(value);
-                } else if let Follow::Saving(previous) = feature.follow {
-                    feature.follow = Follow::Ready(previous);
-                } else {
-                    feature.follow = Follow::Failed;
-                }
-            }
-            self.saving = None;
+        if let Some(result) = self.saving.poll() {
             match result {
-                Ok(value) => {
+                Ok((mid, value)) => {
+                    if let Some(feature) = self.feature_mut().filter(|f| f.mid == mid) {
+                        feature.follow = Follow::Status(Load::Ready(value));
+                    }
                     ui.toast(if value {
                         "已关注"
                     } else {
@@ -126,50 +116,33 @@ impl Summary {
                     .success();
                 }
                 Err(error) => {
-                    ui.toast(crate::library::failure(error)).danger();
+                    if let Some(feature) = self.feature_mut()
+                        && let Follow::Saving(previous) = feature.follow
+                    {
+                        feature.follow = Follow::Status(Load::Ready(previous));
+                    }
+                    ui.toast(crate::library::failure(&error)).danger();
                 }
             }
         }
     }
 
-    fn accept(&mut self, all: SearchAll) {
-        self.counts = all
-            .pageinfo
-            .into_iter()
-            .map(|(key, page)| (key, page.num_results))
-            .collect();
-        self.feature = all.users.into_iter().find_map(Feature::new);
-    }
-
-    fn load_relation(&mut self, ui: &Ui<'_>, client: &Arc<Client>, mid: u64) {
-        let client = client.clone();
-        self.relation = Some(Job::new(ui, async move {
-            let statuses = client.relation_statuses(&[mid]).await?;
-            Ok(statuses.get(&mid).is_some_and(|s| s.is_followed()))
-        }));
-    }
-
     pub(crate) fn toggle(&mut self, ui: &mut Ui<'_>, client: &Arc<Client>, mid: u64) {
-        let Some(feature) = self.feature.as_mut().filter(|f| f.mid == mid) else {
+        let busy = self.saving.is_pending();
+        let Some(feature) = self.feature_mut().filter(|f| f.mid == mid) else {
             return;
         };
         match feature.follow {
-            Follow::Failed => {
-                feature.follow = Follow::Loading;
-                self.load_relation(ui, client, mid);
+            Follow::Status(Load::Failed(_)) => {
+                feature.follow = Follow::Status(Load::Idle);
+                ui.request_repaint();
             }
-            Follow::Ready(followed) if self.saving.is_none() => {
+            Follow::Status(Load::Ready(followed)) if !busy => {
                 feature.follow = Follow::Saving(followed);
-                let client = client.clone();
-                self.saving = Some((
-                    mid,
-                    Job::new(ui, async move {
-                        client
-                            .modify_relation(mid, !followed)
-                            .await
-                            .map(|()| !followed)
-                    }),
-                ));
+                self.saving.request(ui, client, |client| async move {
+                    client.modify_relation(mid, !followed).await?;
+                    Ok((mid, !followed))
+                });
             }
             _ => {}
         }
@@ -177,15 +150,40 @@ impl Summary {
 }
 
 impl Feature {
-    fn new(mut user: SearchUser) -> Option<Self> {
+    fn new(mut user: SearchUser, account: Option<u64>) -> Option<Self> {
         let mid = user.mid;
         let uploads = feed::embedded_uploads(&mut user);
         Some(Self {
             mid,
             owner: feed::user_card(user)?,
             uploads,
-            follow: Follow::Loading,
+            latest: Load::Idle,
+            follow: match account {
+                None => Follow::Guest,
+                Some(uid) if uid == mid => Follow::Own,
+                Some(_) => Follow::Status(Load::Idle),
+            },
         })
+    }
+
+    fn update(&mut self, ui: &Ui<'_>, client: &Arc<Client>) {
+        let mid = self.mid;
+        if let Load::Ready(videos) = self.latest.load(ui, client, |api| async move {
+            api.space_preview_videos(mid).await
+        }) && !videos.list.vlist.is_empty()
+        {
+            self.uploads = feed::latest_uploads(
+                mid,
+                std::mem::take(videos),
+                std::mem::take(&mut self.uploads),
+            );
+        }
+        if let Follow::Status(status) = &mut self.follow {
+            status.load(ui, client, |api| async move {
+                let statuses = api.relation_statuses(&[mid]).await?;
+                Ok(statuses.get(&mid).is_some_and(|s| s.is_followed()))
+            });
+        }
     }
 
     pub(crate) fn profile(&self, ui: &mut Ui<'_>, covers: &mut Covers) -> Option<Action> {
@@ -210,7 +208,7 @@ impl Feature {
                 if response.clicked() || response.middle_clicked() {
                     return Some(Action::Open(Target::Space(self.mid)));
                 }
-                if self.follow == Follow::Own {
+                if matches!(self.follow, Follow::Own) {
                     return None;
                 }
                 let theme = Theme {
@@ -220,25 +218,32 @@ impl Feature {
                     ..t
                 };
                 ui.with_theme(theme, |ui| {
-                    let followed =
-                        matches!(self.follow, Follow::Ready(true) | Follow::Saving(true));
-                    let button = if self.follow == Follow::Failed {
+                    let followed = matches!(
+                        self.follow,
+                        Follow::Status(Load::Ready(true)) | Follow::Saving(true)
+                    );
+                    let button = if matches!(self.follow, Follow::Status(Load::Failed(_))) {
                         ui.button("重试关注状态").ghost()
                     } else if followed {
                         ui.button("已关注").icon(IconName::Check).w(84)
                     } else {
                         ui.button("关注").icon(IconName::Plus).w(84).primary()
                     };
-                    let busy = matches!(self.follow, Follow::Loading | Follow::Saving(_));
+                    let busy = matches!(
+                        self.follow,
+                        Follow::Status(Load::Idle | Load::Pending(_)) | Follow::Saving(_)
+                    );
                     let button = button.loading(busy).disabled(busy).response();
                     if followed {
                         button.hint(ui, "取消关注");
                     }
-                    button.clicked().then_some(if self.follow == Follow::Guest {
-                        Action::Account
-                    } else {
-                        Action::SearchFollow(self.mid)
-                    })
+                    button
+                        .clicked()
+                        .then_some(if matches!(self.follow, Follow::Guest) {
+                            Action::Account
+                        } else {
+                            Action::SearchFollow(self.mid)
+                        })
                 })
             })
     }
@@ -441,20 +446,104 @@ impl Summary {
                 })
             })
             .collect::<Vec<_>>();
-        let mut result = Self {
-            query: query.into(),
-            ..Self::default()
-        };
-        result.accept(serde_json::from_value(json!({
-            "pageinfo": {"video":{"numResults":101},"article":{"numResults":200},"bili_user":{"numResults":7}},
-            "result": [{"result_type":"bili_user","data":[{
-                "mid": 7, "uname": "示例Q", "upic": face, "level": 6, "fans": 1365000, "videos": 702,
-                "official_verify": {"desc": "bilibili 知名游戏UP主"}, "res": uploads
-            }]}]
-        }))?);
+        let mut result = Results::new(
+            serde_json::from_value(json!({
+                "pageinfo": {"video":{"numResults":101},"article":{"numResults":200},"bili_user":{"numResults":7}},
+                "result": [{"result_type":"bili_user","data":[{
+                    "mid": 7, "uname": "示例Q", "upic": face, "level": 6, "fans": 1365000, "videos": 702,
+                    "official_verify": {"desc": "bilibili 知名游戏UP主"}, "res": uploads
+                }]}]
+            }))?,
+            Some(1),
+        );
         if let Some(feature) = &mut result.feature {
-            feature.follow = Follow::Ready(true);
+            feature.follow = Follow::Status(Load::Ready(true));
+            feature.latest = Load::Ready(SpaceVideos::default());
         }
-        Ok(result)
+        Ok(Self {
+            results: Resource::ready(query.into(), result),
+            ..Self::default()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{feed::SearchTab, request::Job};
+    use rigili_bilibili::api::search::SearchOrder;
+
+    struct Search {
+        summary: Summary,
+        client: Arc<Client>,
+        feed: Feed,
+    }
+
+    impl Search {
+        fn new(query: &str) -> anyhow::Result<Self> {
+            Ok(Self {
+                summary: Summary::fixture(query, 1, &mut Covers::new()?)?,
+                client: Arc::new(Client::with_data_dir(None)?),
+                feed: Feed::Search(query.into(), SearchTab::All, SearchOrder::Default),
+            })
+        }
+    }
+
+    impl cpui::App for Search {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.summary.update(ui, &self.client, Some(&self.feed));
+        }
+    }
+
+    #[test]
+    fn summary_counts_arrive_after_switching_to_video_results() -> anyhow::Result<()> {
+        let mut app = Search::new("示例")?;
+        let (send, job) = Job::controlled();
+        let Load::Ready(result) =
+            std::mem::replace(app.summary.results.state_mut(), Load::Pending(job))
+        else {
+            anyhow::bail!("expected seeded search results");
+        };
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(900., 540., 1.)?;
+        ctx.frame(&mut screen, &mut app);
+        app.feed = Feed::Search("示例".into(), SearchTab::Video, SearchOrder::Default);
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.summary.count("示例", "video"), None);
+        assert!(send.send(Ok(result)).is_ok());
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.summary.count("示例", "video"), Some(101));
+        assert_eq!(app.summary.count("其他", "video"), None);
+        assert!(app.summary.feature(&app.feed).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reload_discards_old_results_and_scopes_follow_ack_to_user() -> anyhow::Result<()> {
+        let mut app = Search::new("之前")?;
+        let (old, pending) = Job::controlled();
+        *app.summary.results.state_mut() = Load::Pending(pending);
+        let (ack, saving) = ApiAction::controlled();
+        app.summary.saving = saving;
+        app.summary.reload();
+        let stale = Results {
+            counts: BTreeMap::new(),
+            feature: None,
+        };
+        assert!(old.send(Ok(stale)).is_err());
+        assert!(app.summary.saving.is_pending());
+
+        app.feed = Feed::Search("示例".into(), SearchTab::All, SearchOrder::Default);
+        app.summary.results = Summary::fixture("示例", 1, &mut Covers::new()?)?.results;
+        assert!(ack.send(Ok((8, false))).is_ok());
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(900., 540., 1.)?;
+        ctx.frame(&mut screen, &mut app);
+        assert!(!app.summary.saving.is_pending());
+        let featured = app.summary.feature(&app.feed);
+        assert!(featured.is_some_and(|f| {
+            f.mid == 7 && matches!(f.follow, Follow::Status(Load::Ready(true)))
+        }));
+        Ok(())
     }
 }

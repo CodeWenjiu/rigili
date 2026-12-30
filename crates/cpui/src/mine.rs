@@ -4,10 +4,11 @@ use cpui::{Bitmap, Color, CursorIcon, Theme, Ui};
 use rigili_bilibili::{ApiError, Client, Nav, NavStat};
 
 use crate::{
-    Action, Covers, Job, Library, Target,
+    Action, Covers, Library, Target,
     account::balance,
     feed::{Feed, Folder, format_count},
     navigation::{choice_menu, direction, inset, step},
+    request::ApiAction,
     tooltip::Hint,
 };
 
@@ -47,9 +48,9 @@ pub(crate) struct Mine {
     open: bool,
     expired: bool,
     profile: Option<Nav>,
-    loading: Option<Job<Result<Nav, ApiError>>>,
+    loading: ApiAction<Nav>,
     stats: Option<NavStat>,
-    counting: Option<Job<Option<NavStat>>>,
+    counting: ApiAction<NavStat>,
     face: Option<Bitmap>,
 }
 
@@ -87,15 +88,11 @@ impl Mine {
         if changed || entering {
             self.load(ui, client, false);
         }
-        if let Some(profile) = self.loading.as_mut().and_then(Job::poll) {
-            self.loading = None;
+        if let Some(profile) = self.loading.poll() {
             self.accept_profile(profile);
         }
-        if let Some(stats) = self.counting.as_mut().and_then(Job::poll) {
-            self.counting = None;
-            if stats.is_some() {
-                self.stats = stats;
-            }
+        if let Some(Ok(stats)) = self.counting.poll() {
+            self.stats = Some(stats);
         }
         self.face = self
             .profile
@@ -114,7 +111,7 @@ impl Mine {
                 self.expired = true;
                 self.profile = None;
                 self.stats = None;
-                self.counting = None;
+                self.counting.cancel();
                 self.face = None;
             }
         }
@@ -128,13 +125,13 @@ impl Mine {
         if self.uid.is_none() {
             return;
         }
-        if self.loading.is_none() && (refresh || self.profile.is_none()) {
-            let client = Arc::clone(client);
-            self.loading = Some(Job::new(ui, async move { client.nav().await }));
+        if refresh || self.profile.is_none() {
+            self.loading
+                .request(ui, client, |client| async move { client.nav().await });
         }
-        if self.open && self.counting.is_none() && (refresh || self.stats.is_none()) {
-            let client = Arc::clone(client);
-            self.counting = Some(Job::new(ui, async move { client.nav_stat().await.ok() }));
+        if self.open && (refresh || self.stats.is_none()) {
+            self.counting
+                .request(ui, client, |client| async move { client.nav_stat().await });
         }
     }
 
@@ -211,7 +208,7 @@ impl Mine {
                     .children(|ui| {
                         if let Some(nav) = &self.profile {
                             identity(ui, nav, narrow);
-                        } else if self.loading.is_some() {
+                        } else if self.loading.is_pending() {
                             ui.skeleton().size(150, 20).rounded(4).children(|_| {});
                             ui.skeleton().size(110, 14).rounded(4).children(|_| {});
                         } else {
@@ -456,6 +453,11 @@ mod tests {
     #[test]
     fn stale_profile_cannot_show_another_accounts_details() -> serde_json::Result<()> {
         let mut mine = Mine::fixture(42)?;
+        let (send_stats, counting) = ApiAction::controlled();
+        mine.counting = counting;
+        mine.accept_profile(Err(ApiError::InvalidResponse("暂时无法刷新".into())));
+        assert_eq!(mine.profile().map(|profile| profile.mid), Some(42));
+        assert!(mine.stats.is_some() && mine.counting.is_pending());
         mine.accept_profile(Ok(Nav {
             mid: 9,
             is_login: true,
@@ -463,6 +465,7 @@ mod tests {
         }));
         assert!(mine.uid().is_none());
         assert!(mine.profile.is_none() && mine.stats.is_none());
+        assert!(send_stats.send(Ok(NavStat::default())).is_err());
         mine.accept_profile(Ok(Nav {
             mid: 42,
             is_login: true,

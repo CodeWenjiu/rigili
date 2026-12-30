@@ -118,7 +118,7 @@ impl Timed {
                 if self.reactions.account.is_some() {
                     self.reactions.sync(client.account_uid().ok());
                     if let Some(Err(error)) = self.reactions.poll() {
-                        ui.toast(crate::library::failure(error)).danger();
+                        ui.toast(crate::library::failure(&error)).danger();
                     }
                 }
                 self.request_languages(ui, client, source);
