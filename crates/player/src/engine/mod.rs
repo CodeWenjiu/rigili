@@ -261,6 +261,11 @@ impl EngineState {
             *lock(&slots.frame) = None;
             self.sync_native_state(&slots.native);
         }
+        if previous.renders() != mode.renders()
+            && let Some(audio) = &mut self.audio_session
+        {
+            audio.configure_cache(mode);
+        }
         let Some(video) = self.video_session.as_mut() else {
             return;
         };
@@ -270,10 +275,10 @@ impl EngineState {
             if self.audio_session.is_some() {
                 video.suspend_video();
             } else {
-                video.set_video_budget(mode.video_budget());
+                video.configure_cache(mode);
             }
         } else {
-            video.set_video_budget(mode.video_budget());
+            video.configure_cache(mode);
             if previous == TabMode::AudioOnly {
                 self.video_eof = false;
                 self.last_present_at = Instant::now();
@@ -339,7 +344,7 @@ impl EngineState {
         if self.tab_mode == TabMode::AudioOnly {
             video.suspend_video();
         } else {
-            video.set_video_budget(self.tab_mode.video_budget());
+            video.configure_cache(self.tab_mode);
         }
         self.hwdec = video.info.hw_vaapi.then(|| "vaapi".to_owned());
         self.video_session = Some(video);
@@ -568,7 +573,7 @@ impl EngineState {
             }
         };
 
-        video_session.set_video_budget(self.tab_mode.video_budget());
+        video_session.configure_cache(self.tab_mode);
         let seek_failed = target_start > 0.05 && !video_session.seek(target_start);
         if slots.interrupt.pending() {
             return;
@@ -742,6 +747,7 @@ impl EngineState {
                 return false;
             }
         };
+        session.configure_cache(self.tab_mode);
         let seek_failed = position > 0.05 && !session.seek(position);
         if slots.interrupt.pending() {
             self.interrupted(position);

@@ -5,7 +5,7 @@ use std::{
 };
 
 use super::stream::{HttpStream, REFERER_URL, StreamSource, USER_AGENT};
-use crate::playback::IoInterrupt;
+use crate::playback::{IoInterrupt, TabMode};
 
 pub(super) const PIX_VAAPI: i32 = 1;
 pub(super) const PIX_YUV420P: i32 = 2;
@@ -316,9 +316,6 @@ impl AvSession {
             return Err(read_c_error(&err_buf));
         }
         let info = convert_info(&raw_info);
-        if let Some(source) = &source {
-            source.configure_cache(info.duration);
-        }
         let session = Self {
             raw,
             interrupt: Arc::clone(interrupt),
@@ -332,9 +329,9 @@ impl AvSession {
         Ok(session)
     }
 
-    pub(super) fn set_video_budget(&mut self, bytes: usize) {
+    pub(super) fn configure_cache(&mut self, mode: TabMode) {
         if let Some(source) = &mut self.source {
-            source.set_video_budget(bytes);
+            source.configure_cache(self.info.duration, mode);
         }
     }
 
