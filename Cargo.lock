@@ -2965,7 +2965,7 @@ dependencies = [
 
 [[package]]
 name = "rigili_bilibili"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "brotli",
  "flate2",
@@ -2985,7 +2985,7 @@ dependencies = [
 
 [[package]]
 name = "rigili_cpui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "ash",
@@ -3020,11 +3020,11 @@ dependencies = [
 
 [[package]]
 name = "rigili_macro"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "rigili_monitor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rigili_macro",
  "tracing",
@@ -3032,7 +3032,7 @@ dependencies = [
 
 [[package]]
 name = "rigili_player"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ash",
  "cc",

@@ -51,7 +51,7 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 nix develop .#ci -c cargo test --workspace  # 使用与 CI 相同的 Noto Sans CJK 字体配置
-just release-check          # fmt-check + lint + test + nix build
+just release-check          # fmt-check + lint + test + Nix 源码包和预编译包验证
 ```
 
 桌面图标与启动器入口（用户级安装，不改系统文件）：
@@ -59,13 +59,18 @@ just release-check          # fmt-check + lint + test + nix build
 ```bash
 just install-desktop        # 安装 .desktop 与 hicolor 图标到 $XDG_DATA_HOME
 nix build .#default         # 构建包含 .desktop 与图标的 Nix 包
+nix build .#release -o result-release  # 构建当前架构的预编译 Flake 压缩包
+bash scripts/check-release.sh result-release  # 解包后验证 Nix 包装、桌面资源和程序启动
 ```
 
 发布渠道是 Nix flake：`nix run github:CodeWenjiu/rigili`、
 `nix profile install github:CodeWenjiu/rigili`，NixOS 可用 flake overlay。
 
 版本号只在 `Cargo.toml` 的 `[workspace.package]` 维护，`flake.nix` 自动读取。
-打 tag `v*` 会触发 `.github/workflows/release.yml` 创建 GitHub Release；
+推送与版本一致的 `v*` 标签会触发 `.github/workflows/release.yml` 创建 GitHub Release。
+工作流上传 `rigili-x86_64-linux.tar.gz` 及 SHA-256 校验文件，`v0.*` 标为预发布。
+压缩包包含已编译的客户端和固定 nixpkgs 的 Flake，可直接用 `nix run` 加附件 URL 运行。
+`packaging/linux/runtime.nix` 供源码包和预编译包共用，维护运行库和启动器配置。
 发布前运行 `just release-check` 并手动验证登录、播放、倍速、评论、剪贴板和全屏。
 
 视频流排障（编译期开关，关闭时零开销）：

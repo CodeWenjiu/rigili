@@ -91,9 +91,11 @@ test:
 # 提交前检查：格式 + lint + 测试
 check: fmt-check lint test
 
-# 发版前检查：格式、lint、测试和 Nix 构建
+# 发版前检查：格式、lint、测试、Nix 构建和预编译包验证
 release-check: fmt-check lint test
     nix build .#default
+    nix build .#release --out-link result-release
+    bash scripts/check-release.sh result-release
 
 # 播放器手动测试：视频，可选独立音频（DASH 路径）
 test-player video audio="":

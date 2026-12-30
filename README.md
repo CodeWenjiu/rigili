@@ -51,7 +51,20 @@
 
 界面和弹幕跟随系统字体。请确保系统已安装中文字体，例如 Noto Sans CJK SC。
 
-试用：
+### 预编译版（x86_64 Linux）
+
+从 [GitHub Releases](https://github.com/CodeWenjiu/rigili/releases) 选择版本，复制 `rigili-x86_64-linux.tar.gz` 的下载地址。Nix 会复用本机已有的相同依赖，补齐缺少的运行库并生成启动器，无需编译 Rust。
+
+以下命令以 v0.2.0 为例，分别用于试用和安装。
+
+```bash
+nix run https://github.com/CodeWenjiu/rigili/releases/download/v0.2.0/rigili-x86_64-linux.tar.gz
+nix profile install https://github.com/CodeWenjiu/rigili/releases/download/v0.2.0/rigili-x86_64-linux.tar.gz
+```
+
+### 源码版（x86_64 和 aarch64 Linux）
+
+下列命令跟随仓库默认分支，首次构建需要编译客户端。
 
 ```bash
 nix run github:CodeWenjiu/rigili
@@ -89,7 +102,7 @@ NixOS 系统级安装（flake input + overlay）：
 }
 ```
 
-首次安装会从源码构建客户端及依赖，耗时较长。
+在 x86_64 Linux 上使用预编译版时，将上面的 `inputs.rigili.url` 换成所选版本的压缩包地址即可。
 
 ## 运行要求
 

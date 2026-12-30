@@ -19,24 +19,30 @@ jobs:
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
-      - run: nix build .#default --print-build-logs
+      - name: Build and verify the prebuilt flake
+        run: |
+          version="$(nix eval --raw .#default.version)"
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Expected tag v$version, got $GITHUB_REF_NAME"
+            exit 1
+          fi
+          nix build .#release --print-build-logs --out-link result-release
+          bash scripts/check-release.sh result-release
+          cp result-release rigili-x86_64-linux.tar.gz
+          sha256sum rigili-x86_64-linux.tar.gz > rigili-x86_64-linux.tar.gz.sha256
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           notes="docs/release-notes/${GITHUB_REF_NAME}.md"
-          prerelease=""
+          flags=(--verify-tag --title "Rigili $GITHUB_REF_NAME")
           case "$GITHUB_REF_NAME" in
-            v0.*) prerelease="--prerelease" ;;
+            v0.*) flags+=(--prerelease) ;;
           esac
           if [ -f "$notes" ]; then
-            gh release create "$GITHUB_REF_NAME" \
-              --title "Rigili $GITHUB_REF_NAME" \
-              --notes-file "$notes" \
-              $prerelease
+            flags+=(--notes-file "$notes")
           else
-            gh release create "$GITHUB_REF_NAME" \
-              --title "Rigili $GITHUB_REF_NAME" \
-              --generate-notes \
-              $prerelease
+            flags+=(--generate-notes)
           fi
+          gh release create "$GITHUB_REF_NAME" "${flags[@]}" \
+            rigili-x86_64-linux.tar.gz rigili-x86_64-linux.tar.gz.sha256
