@@ -77,11 +77,15 @@ just run-monitor                                          # 同上，等价于�
 just run-heap-profile                                     # dhat 堆剖析，退出后写 dhat-heap.json
 ```
 
-日志异步写入 `$XDG_DATA_HOME/rigili/monitor.log`（`RIGILI_DATA_DIR` 可改），权限 0600；
-每 30 秒一行 `mem:`，记录 RSS、峰值 RSS、swap、线程数、mimalloc 提交量（Linux 上是估计值，
-可能高于 RSS）与峰值，用来观察趋势；不要直接用 RSS 减 mimalloc 归因。内存采样现在始终运行，
-在主界面或播放器按 `?` 打开快捷键界面，可查看实时的当前/峰值 RSS 与核显/显存占用；
-monitor 构建另有上述 30 秒日志。
+所有构建都在后台每秒采样一次。在主界面或播放器按 `?` 查看内存，单位为 MiB。
+评估进程占用优先看 PSS，它按比例分摊共享页。私有内存只计独占页，RSS 全额计入共享页。
+RSS 峰值结合内核高水位和实测值，PSS 和 GPU 峰值只覆盖采样点。
+GPU 驻留与共享缓冲按 DRM 设备和客户端汇总，可能包含系统内存。同一缓冲可能被多个客户端引用，
+共享缓冲也可能未驻留。不要把 GPU 数据与进程内存相加，也不要相减推算独占显存。
+
+monitor 构建异步写入 `$XDG_DATA_HOME/rigili/monitor.log`（`RIGILI_DATA_DIR` 可改），权限 0600。
+每 30 秒一行 `mem:`，另记录 swap、线程数、mimalloc 提交量与峰值。Linux 上的提交量是估计值，
+可能高于 RSS，不要直接用 RSS 减 mimalloc 归因。
 `heap-profile` 构建用 dhat 替换全局分配器，快捷键界面会标注 dhat，属正常；
 正常关闭窗口后堆剖析写入 `$XDG_DATA_HOME/rigili/dhat-heap.json`，不要用 `kill` 结束进程。
 

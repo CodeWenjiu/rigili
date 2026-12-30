@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashMap, HashSet},
     fs,
     io::Read as _,
     sync::mpsc,
@@ -184,27 +185,15 @@ fn install_stderr_logger() {
 
 fn watch_memory(stop: mpsc::Receiver<()>) {
     let mut status = String::with_capacity(2048);
+    let mut rollup = String::with_capacity(1024);
     let mut fdinfo = String::with_capacity(1024);
-    let mut seen_clients = Vec::with_capacity(8);
-    let mut vram_peak_mb = 0;
+    let mut snapshot = MemorySnapshot::default();
     for tick in 0u64.. {
-        status.clear();
-        if let Ok(mut file) = fs::File::open("/proc/self/status") {
-            let _ = file.read_to_string(&mut status);
-        }
-        let vram_mb = read_drm_vram_mb(&mut fdinfo, &mut seen_clients);
-        vram_peak_mb = vram_peak_mb.max(vram_mb);
-        let (mimalloc_mb, peak_mb) = mimalloc_commit_mb();
-        let snapshot = MemorySnapshot {
-            rss_mb: status_value(&status, "VmRSS:") / 1024,
-            rss_peak_mb: status_value(&status, "VmHWM:") / 1024,
-            vram_mb,
-            vram_peak_mb,
-            swap_mb: status_value(&status, "VmSwap:") / 1024,
-            threads: status_value(&status, "Threads:"),
-            mimalloc_mb,
-            peak_mb,
-        };
+        read_proc("/proc/self/status", &mut status);
+        read_proc("/proc/self/smaps_rollup", &mut rollup);
+        let gpu = read_gpu_memory(&mut fdinfo);
+        update_memory(&mut snapshot, &status, &rollup, gpu);
+        (snapshot.mimalloc_bytes, snapshot.mimalloc_peak_bytes) = mimalloc_commit_bytes();
         rigili_monitor::record(snapshot);
         if tick.is_multiple_of(30) {
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -212,18 +201,7 @@ fn watch_memory(stop: mpsc::Receiver<()>) {
                 // SAFETY: glibc's malloc_trim is thread-safe and takes no pointers.
                 unsafe { libc::malloc_trim(0) };
             }
-            rigili_monitor::monitor!(
-                "mem",
-                "rss={}MB hwm={}MB vram={}MB vram_peak={}MB swap={}MB threads={} mimalloc={}MB peak={}MB",
-                snapshot.rss_mb,
-                snapshot.rss_peak_mb,
-                snapshot.vram_mb,
-                snapshot.vram_peak_mb,
-                snapshot.swap_mb,
-                snapshot.threads,
-                snapshot.mimalloc_mb,
-                snapshot.peak_mb
-            );
+            rigili_monitor::monitor!("mem", "{snapshot}");
         }
         if stop.recv_timeout(Duration::from_secs(1)) != Err(mpsc::RecvTimeoutError::Timeout) {
             break;
@@ -231,7 +209,7 @@ fn watch_memory(stop: mpsc::Receiver<()>) {
     }
 }
 
-fn mimalloc_commit_mb() -> (u64, u64) {
+fn mimalloc_commit_bytes() -> (u64, u64) {
     use std::ptr::null_mut;
 
     let mut commit = 0usize;
@@ -249,114 +227,264 @@ fn mimalloc_commit_mb() -> (u64, u64) {
             null_mut(),
         );
     }
-    (commit as u64 / (1024 * 1024), peak as u64 / (1024 * 1024))
+    (commit as u64, peak as u64)
 }
 
-fn status_value(status: &str, name: &str) -> u64 {
+fn read_proc(path: &str, buf: &mut String) {
+    buf.clear();
+    if fs::File::open(path)
+        .and_then(|mut file| file.read_to_string(buf))
+        .is_err()
+    {
+        buf.clear();
+    }
+}
+
+fn status_value(status: &str, name: &str) -> Option<u64> {
     status
         .lines()
-        .find_map(|line| line.strip_prefix(name))
-        .and_then(|rest| rest.split_whitespace().next())
-        .and_then(|value| value.parse().ok())
-        .unwrap_or_default()
+        .find_map(|line| line.strip_prefix(name))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
 }
 
-fn read_drm_vram_mb(buf: &mut String, seen_clients: &mut Vec<u64>) -> u64 {
-    seen_clients.clear();
-    let Ok(entries) = fs::read_dir("/proc/self/fdinfo") else {
-        return 0;
-    };
-    let mut total_bytes = 0u64;
-    for entry in entries.flatten() {
-        buf.clear();
-        let Ok(mut file) = fs::File::open(entry.path()) else {
-            continue;
-        };
-        if file.read_to_string(buf).is_ok()
-            && let Some((client_id, bytes)) = parse_drm_fdinfo(buf)
-            && !seen_clients.contains(&client_id)
-        {
-            seen_clients.push(client_id);
-            total_bytes = total_bytes.saturating_add(bytes);
+fn kib_bytes(data: &str, name: &str) -> Option<u64> {
+    status_value(data, name)?.checked_mul(1024)
+}
+
+fn update_memory(s: &mut MemorySnapshot, status: &str, rollup: &str, gpu: GpuMemory) {
+    s.rss_bytes = kib_bytes(rollup, "Rss:")
+        .or_else(|| kib_bytes(status, "VmRSS:"))
+        .unwrap_or_default();
+    s.rss_peak_bytes = s
+        .rss_peak_bytes
+        .max(kib_bytes(status, "VmHWM:").unwrap_or_default())
+        .max(s.rss_bytes);
+    s.pss_bytes = kib_bytes(rollup, "Pss:");
+    s.pss_peak_bytes = s.pss_peak_bytes.max(s.pss_bytes);
+    s.private_bytes = kib_bytes(rollup, "Private_Clean:")
+        .zip(kib_bytes(rollup, "Private_Dirty:"))
+        .map(|(clean, dirty)| clean.saturating_add(dirty));
+    s.gpu_resident_bytes = gpu.resident;
+    s.gpu_peak_bytes = s.gpu_peak_bytes.max(gpu.resident);
+    s.gpu_shared_bytes = gpu.shared;
+    s.swap_bytes = kib_bytes(status, "VmSwap:").unwrap_or_default();
+    s.threads = status_value(status, "Threads:").unwrap_or_default();
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GpuMemory {
+    resident: Option<u64>,
+    shared: Option<u64>,
+}
+
+impl GpuMemory {
+    fn combine(self, other: Self) -> Self {
+        Self {
+            resident: self
+                .resident
+                .zip(other.resident)
+                .map(|(a, b)| a.saturating_add(b)),
+            shared: self
+                .shared
+                .zip(other.shared)
+                .map(|(a, b)| a.saturating_add(b)),
         }
     }
-    total_bytes / (1024 * 1024)
 }
 
-fn parse_drm_fdinfo(content: &str) -> Option<(u64, u64)> {
-    let mut client_id = None;
-    let mut resident = None::<u64>;
-    let mut memory = 0u64;
+#[derive(Default)]
+struct GpuClients {
+    seen: HashSet<(Option<String>, u64)>,
+    memory: Option<GpuMemory>,
+}
+
+impl GpuClients {
+    fn add(&mut self, content: &str) {
+        let Some(id) = status_value(content, "drm-client-id:") else {
+            return;
+        };
+        let device = content
+            .lines()
+            .find_map(|line| line.strip_prefix("drm-pdev:"))
+            .map(|value| value.trim().to_owned());
+        if !self.seen.insert((device, id)) {
+            return;
+        }
+        if let Some(memory) = parse_drm_memory(content) {
+            self.memory = Some(self.memory.map_or(memory, |prev| prev.combine(memory)));
+        }
+    }
+}
+
+fn read_gpu_memory(buf: &mut String) -> GpuMemory {
+    let mut clients = GpuClients::default();
+    if let Ok(entries) = fs::read_dir("/proc/self/fdinfo") {
+        for entry in entries.flatten() {
+            buf.clear();
+            if let Ok(mut file) = fs::File::open(entry.path())
+                && file.read_to_string(buf).is_ok()
+            {
+                clients.add(buf);
+            }
+        }
+    }
+    clients.memory.unwrap_or_default()
+}
+
+fn parse_drm_memory(content: &str) -> Option<GpuMemory> {
+    #[derive(Default)]
+    struct Region {
+        resident: Option<u64>,
+        legacy: Option<u64>,
+        shared: Option<u64>,
+    }
+    let mut regions = HashMap::<&str, Region>::new();
     for line in content.lines() {
         let Some((key, value)) = line.split_once(':') else {
             continue;
         };
-        if key == "drm-client-id" {
-            client_id = value.trim().parse().ok();
-        } else if key.starts_with("drm-resident-") {
-            resident = Some(
-                resident
-                    .unwrap_or_default()
-                    .saturating_add(parse_drm_size_bytes(value)),
-            );
-        } else if key.starts_with("drm-memory-") {
-            memory = memory.saturating_add(parse_drm_size_bytes(value));
+        if let Some(name) = key.strip_prefix("drm-resident-") {
+            regions.entry(name).or_default().resident = parse_drm_size_bytes(value);
+        } else if let Some(name) = key.strip_prefix("drm-memory-") {
+            regions.entry(name).or_default().legacy = parse_drm_size_bytes(value);
+        } else if let Some(name) = key.strip_prefix("drm-shared-") {
+            regions.entry(name).or_default().shared = parse_drm_size_bytes(value);
         }
     }
-    Some((client_id?, resident.unwrap_or(memory)))
+    // DRM shared buffers can be nonresident, so subtracting them cannot yield private residency.
+    regions
+        .into_values()
+        .map(|region| GpuMemory {
+            resident: region.resident.or(region.legacy),
+            shared: region.shared,
+        })
+        .reduce(GpuMemory::combine)
 }
 
-fn parse_drm_size_bytes(value: &str) -> u64 {
+fn parse_drm_size_bytes(value: &str) -> Option<u64> {
     let mut parts = value.split_whitespace();
-    let Some(num) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
-        return 0;
+    let num = parts.next()?.parse::<u64>().ok()?;
+    let multiplier = match parts.next() {
+        Some("KiB") => 1024,
+        Some("MiB") => 1024 * 1024,
+        Some("GiB") => 1024 * 1024 * 1024,
+        None | Some("B") => 1,
+        _ => return None,
     };
-    match parts.next() {
-        Some("KiB") => num.saturating_mul(1024),
-        Some("MiB") => num.saturating_mul(1024 * 1024),
-        Some("GiB") => num.saturating_mul(1024 * 1024 * 1024),
-        _ => num,
-    }
+    num.checked_mul(multiplier)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_drm_fdinfo, parse_drm_size_bytes, status_value};
+    use super::*;
 
     #[test]
-    fn reads_status_counters_with_and_without_units() {
-        let status = "VmRSS:\t2048 kB\nVmHWM: 4096 kB\nThreads: 7\nVmSwap: invalid\n";
-        assert_eq!(status_value(status, "VmRSS:"), 2048);
-        assert_eq!(status_value(status, "VmHWM:"), 4096);
-        assert_eq!(status_value(status, "Threads:"), 7);
-        assert_eq!(status_value(status, "VmSwap:"), 0);
-        assert_eq!(status_value("", "VmRSS:"), 0);
+    fn samples_proportional_and_private_pages_separately_from_rss() {
+        let mut snapshot = MemorySnapshot::default();
+        let status = "VmRSS: 2048 kB\nVmHWM: 4096 kB\nThreads: 7\nVmSwap: 4 kB\n";
+        let rollup = "Rss: 2060 kB\nPss_Dirty: 700 kB\nPss: 1536 kB\nPrivate_Clean: 12 kB\n\
+                      Private_Dirty: 1012 kB\nShared_Dirty: 1036 kB\n";
+        let gpu = GpuMemory {
+            resident: Some(2000),
+            shared: Some(3000),
+        };
+        update_memory(&mut snapshot, status, rollup, gpu);
+        assert_eq!(snapshot.rss_bytes, 2060 * 1024);
+        assert_eq!(snapshot.rss_peak_bytes, 4096 * 1024);
+        assert_eq!(snapshot.pss_bytes, Some(1536 * 1024));
+        assert_eq!(snapshot.private_bytes, Some(1024 * 1024));
+        assert_eq!(snapshot.threads, 7);
+        assert_eq!(snapshot.swap_bytes, 4096);
+        assert_eq!(snapshot.gpu_resident_bytes, Some(2000));
+        assert_eq!(snapshot.gpu_shared_bytes, Some(3000));
+
+        update_memory(&mut snapshot, status, "", GpuMemory::default());
+        assert_eq!(snapshot.rss_bytes, 2048 * 1024);
+        assert_eq!(snapshot.pss_bytes, None);
+        assert_eq!(snapshot.private_bytes, None);
+        assert_eq!(snapshot.gpu_resident_bytes, None);
+        assert_eq!(snapshot.gpu_shared_bytes, None);
+        assert_eq!(snapshot.gpu_peak_bytes, Some(2000));
+
+        update_memory(
+            &mut snapshot,
+            "",
+            "Rss: 4200 kB\nPss: 1024 kB\nPrivate_Clean: 8 kB",
+            GpuMemory::default(),
+        );
+        assert_eq!(snapshot.pss_peak_bytes, Some(1536 * 1024));
+        assert_eq!(snapshot.rss_peak_bytes, 4200 * 1024);
+        assert_eq!(snapshot.private_bytes, None);
     }
 
     #[test]
     fn parses_drm_size_units() {
-        assert_eq!(parse_drm_size_bytes("512"), 512);
-        assert_eq!(parse_drm_size_bytes("5124 KiB"), 5124 * 1024);
-        assert_eq!(parse_drm_size_bytes("12 MiB"), 12 * 1024 * 1024);
-        assert_eq!(parse_drm_size_bytes("2 GiB"), 2 * 1024 * 1024 * 1024);
-        assert_eq!(parse_drm_size_bytes("18446744073709551615 GiB"), u64::MAX);
-        assert_eq!(parse_drm_size_bytes("invalid"), 0);
+        assert_eq!(parse_drm_size_bytes("512"), Some(512));
+        assert_eq!(parse_drm_size_bytes("5124 KiB"), Some(5124 * 1024));
+        assert_eq!(parse_drm_size_bytes("12 MiB"), Some(12 * 1024 * 1024));
+        assert_eq!(parse_drm_size_bytes("2 GiB"), Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(parse_drm_size_bytes("18446744073709551615 GiB"), None);
+        assert_eq!(parse_drm_size_bytes("1 unknown"), None);
+        assert_eq!(parse_drm_size_bytes("invalid"), None);
     }
 
     #[test]
-    fn prefers_resident_regions_even_when_zero() {
-        let i915 = "drm-client-id:\t11224\ndrm-resident-stolen-local0: 8 KiB\n\
-                    drm-resident-system0: 337500 KiB\ndrm-total-system0: 347764 KiB\n";
-        assert_eq!(parse_drm_fdinfo(i915), Some((11224, 337_508 * 1024)));
-        let mixed = "drm-client-id: 7\ndrm-memory-vram: 128 MiB\ndrm-resident-vram: 0\n";
-        assert_eq!(parse_drm_fdinfo(mixed), Some((7, 0)));
+    fn keeps_shared_buffers_separate_even_when_larger_than_residency() {
+        let stats = parse_drm_memory(
+            "drm-resident-stolen-local0: 8 KiB\ndrm-shared-stolen-local0: 0\n\
+                                      drm-resident-system0: 337500 KiB\ndrm-total-system0: 600000 KiB\n\
+                                      drm-shared-system0: 400000 KiB\n",
+        );
+        assert_eq!(
+            stats,
+            Some(GpuMemory {
+                resident: Some(337_508 * 1024),
+                shared: Some(400_000 * 1024),
+            })
+        );
     }
 
     #[test]
-    fn falls_back_to_legacy_drm_memory_for_known_clients() {
-        let legacy = "drm-client-id: 42\ndrm-memory-vram: 128 MiB\ndrm-memory-gtt: 16 MiB\n";
-        assert_eq!(parse_drm_fdinfo(legacy), Some((42, 144 * 1024 * 1024)));
-        assert_eq!(parse_drm_fdinfo("drm-memory-vram: 128 MiB\n"), None);
-        assert_eq!(parse_drm_fdinfo("pos:\t0\nflags:\t02000002\n"), None);
+    fn handles_legacy_aliases_per_region_and_unknown_shared_counters() {
+        let mixed = "drm-memory-vram: 128 MiB\ndrm-resident-vram: 0\ndrm-shared-vram: 0\n\
+                     drm-memory-gtt: 16 MiB\n";
+        assert_eq!(
+            parse_drm_memory(mixed),
+            Some(GpuMemory {
+                resident: Some(16 * 1024 * 1024),
+                shared: None,
+            })
+        );
+        assert_eq!(parse_drm_memory("drm-total-vram: 128 MiB\n"), None);
+    }
+
+    #[test]
+    fn counts_each_drm_client_once_per_device() {
+        let mut clients = GpuClients::default();
+        clients.add("drm-resident-vram: 88 MiB\n");
+        clients.add("pos: 0\nflags: 02000002\n");
+        assert_eq!(clients.memory, None);
+        let stats = "drm-client-id: 7\ndrm-resident-system0: 128 MiB\ndrm-shared-system0: 16 MiB\n";
+        clients.add(&format!("drm-pdev: 0000:00:02.0\n{stats}"));
+        clients.add(&format!("drm-pdev: 0000:00:02.0\n{stats}"));
+        clients.add(&format!("drm-pdev: 0000:01:00.0\n{stats}"));
+        assert_eq!(
+            clients.memory,
+            Some(GpuMemory {
+                resident: Some(256 * 1024 * 1024),
+                shared: Some(32 * 1024 * 1024),
+            })
+        );
+        clients.add("drm-client-id: 8\ndrm-memory-vram: 8 MiB\n");
+        assert_eq!(
+            clients.memory,
+            Some(GpuMemory {
+                resident: Some(264 * 1024 * 1024),
+                shared: None,
+            })
+        );
     }
 }
