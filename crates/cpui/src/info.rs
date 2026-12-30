@@ -261,6 +261,7 @@ pub(crate) struct Browser {
 }
 
 impl Browser {
+    #[cfg(test)]
     pub(crate) fn active(&self) -> bool {
         self.active
     }

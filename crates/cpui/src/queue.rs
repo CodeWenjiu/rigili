@@ -401,14 +401,6 @@ impl Queue {
         Some(playlist.nodes.get(index)?.entry.1.clone())
     }
 
-    pub(crate) fn advance(&self, source: &Source) -> Option<Target> {
-        if matches!(self.current()?, Target::Live(_)) {
-            return None;
-        }
-        self.step(source, true, true)
-            .or_else(|| self.step(source, false, true))
-    }
-
     fn position(&self, source: &Source, entries: &[Entry]) -> Option<usize> {
         let find = |item| entries.iter().position(|(_, t)| media(t) == Some(item));
         let current = match self.current()? {
@@ -507,12 +499,9 @@ impl Queue {
         Some((&mut tab.info, &tab.playlist))
     }
 
-    pub(crate) fn navigating(&self, panel: Panel) -> bool {
-        self.tabs.get(self.active).is_some_and(|tab| match panel {
-            Panel::Details => tab.info.active(),
-            Panel::Playlist => tab.nav.active,
-            _ => false,
-        })
+    #[cfg(test)]
+    pub(crate) fn navigating_playlist(&self) -> bool {
+        self.tabs.get(self.active).is_some_and(|tab| tab.nav.active)
     }
 
     pub(crate) fn playlist_ui(&mut self, ui: &mut Ui<'_>, interactive: bool) -> Option<Action> {

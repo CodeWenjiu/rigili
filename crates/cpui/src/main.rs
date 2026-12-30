@@ -35,14 +35,13 @@ rigili_macro::mod_prv!(
 
 use std::{
     collections::VecDeque,
-    future::Future,
-    sync::{Arc, mpsc},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use cpui::{App, Color, Frame, Options, Rect, Shortcut, Theme, Ui, Window};
 use rigili_bilibili::Client;
-use tokio::{runtime::Builder, task::JoinHandle};
+use tokio::runtime::Builder;
 
 use account::Account;
 use covers::Covers;
@@ -53,60 +52,6 @@ use messages::Messages;
 use navigation::Navigation;
 use player::{Panel, Playback};
 use tooltip::Hint;
-
-struct Job<T> {
-    result: mpsc::Receiver<T>,
-    task: JoinHandle<()>,
-}
-
-impl<T: Send + 'static> Job<T> {
-    fn new(ui: &Ui<'_>, future: impl Future<Output = T> + Send + 'static) -> Self {
-        let (tx, result) = mpsc::channel();
-        let waker = ui.waker();
-        let task = tokio::spawn(async move {
-            if tx.send(future.await).is_ok() {
-                waker.wake();
-            }
-        });
-        Self { result, task }
-    }
-
-    fn poll(&mut self) -> Option<T> {
-        self.result.try_recv().ok()
-    }
-}
-
-impl<T> Drop for Job<T> {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-#[derive(Default)]
-enum Load<T> {
-    #[default]
-    Idle,
-    Pending(Job<Option<T>>),
-    Ready(T),
-    Failed,
-}
-
-impl<T: Send + 'static> Load<T> {
-    fn poll(&mut self) {
-        if let Self::Pending(job) = self
-            && let Some(result) = job.poll()
-        {
-            *self = result.map_or(Self::Failed, Self::Ready);
-        }
-    }
-
-    fn value(&self) -> Option<&T> {
-        match self {
-            Self::Ready(value) => Some(value),
-            _ => None,
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq)]
 enum Target {
@@ -231,6 +176,7 @@ fn options(player: bool) -> Options {
     let options = if player {
         Options::new("Rigili · 播放器")
             .size(1120, 760)
+            .fullscreen(Playback::START_FULLSCREEN)
             .transparent(true)
     } else {
         Options::new("Rigili").size(1224, 840)
@@ -656,7 +602,13 @@ impl Desktop {
                         }
                         Page::Messages => self.messages.ui(ui, &self.client, &mut self.covers),
                         Page::Help => {
-                            help(ui, playing);
+                            let media = playing.then(|| self.playback.media_details());
+                            help(
+                                ui,
+                                media.as_deref(),
+                                playing && self.playback.is_live(),
+                                &diagnostics::memory_label(),
+                            );
                             None
                         }
                         Page::Grid => None,
@@ -820,7 +772,7 @@ fn visit(history: &mut VecDeque<Grid>, feed: Feed) {
     history.push_back(cached.unwrap_or_else(|| Grid::new(feed)));
 }
 
-fn help(ui: &mut Ui<'_>, player: bool) {
+fn help(ui: &mut Ui<'_>, media: Option<&str>, live: bool, memory: &str) {
     const BROWSER: &[(&str, &str)] = &[
         ("搜索或筛选当前页面", "/"),
         ("在个人列表、投稿或合集中查找", "Ctrl+F"),
@@ -839,7 +791,7 @@ fn help(ui: &mut Ui<'_>, player: bool) {
     ];
     const PLAYER: &[(&str, &str)] = &[
         ("切换到主界面", "S"),
-        ("返回上一级、退出选择或退出全屏", "B"),
+        ("退出选择或返回上一级", "B"),
         ("播放 / 暂停", "Space"),
         ("快退 / 快进 5 秒", "← / →"),
         ("临时 4 倍速，松开恢复", "长按 →"),
@@ -847,8 +799,8 @@ fn help(ui: &mut Ui<'_>, player: bool) {
         ("从头播放 / 重新加载", "0 / R"),
         ("静音 / 全屏", "M / F"),
         ("弹幕 / 字幕", "D / T"),
-        ("上一分 P / 下一分 P", "Shift+[ / Shift+]"),
-        ("上一视频 / 下一视频", "< / >"),
+        ("上一分 P 或上一集 / 下一分 P 或下一集", "Shift+[ / Shift+]"),
+        ("播放列表上一项 / 下一项", "< / >"),
         ("下一标签 / 上一标签", "Tab / Shift+Tab"),
         ("关闭当前标签", "Ctrl+W"),
         ("简介 / 评论 / 播放列表 / 侧栏", "X / C / V / P"),
@@ -864,8 +816,32 @@ fn help(ui: &mut Ui<'_>, player: bool) {
         ("收起 / 展开播放列表分支", "H / L"),
         ("删除选中的分支", "Delete"),
     ];
-    let rows = if player { PLAYER } else { BROWSER };
+    const LIVE: &[(&str, &str)] = &[
+        ("切换到主界面", "S"),
+        ("关闭弹窗或返回上一级", "B"),
+        ("播放 / 暂停", "Space"),
+        ("重新连接直播", "R"),
+        ("静音 / 全屏", "M / F"),
+        ("显示或隐藏直播弹幕", "D"),
+        ("发送直播弹幕", "/"),
+        ("下一标签 / 上一标签", "Tab / Shift+Tab"),
+        ("关闭当前标签", "Ctrl+W"),
+    ];
+    let player = media.is_some();
+    let rows = if live {
+        LIVE
+    } else if player {
+        PLAYER
+    } else {
+        BROWSER
+    };
     ui.scroll().fill().p(12).gap(2).children(|ui| {
+        if let Some(details) = media.filter(|s| !s.is_empty()) {
+            for line in details.lines() {
+                ui.text(line).w_fill().text_sm().tabular_nums(true);
+            }
+            ui.separator();
+        }
         for &(label, keys) in rows {
             ui.row()
                 .w_fill()
@@ -879,11 +855,10 @@ fn help(ui: &mut Ui<'_>, player: bool) {
         }
     });
     ui.separator();
-    ui.column().w_fill().px(16).py(10).gap(4).children(|ui| {
+    ui.column().w_fill().px(16).py(8).gap(2).children(|ui| {
         ui.text("按 B 或 ? 返回").text_sm().muted();
-        let memory = diagnostics::memory_label();
-        if !memory.is_empty() {
-            ui.text(memory).text_sm().muted();
+        for line in memory.lines() {
+            ui.text(line).w_fill().text_sm().muted().tabular_nums(true);
         }
     });
     ui.request_repaint_after(Duration::from_secs(1));
@@ -914,6 +889,58 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_memory_rows_stay_visible_below_the_scroll_area() -> anyhow::Result<()> {
+        const MIB: u64 = 1024 * 1024;
+        let memory = rigili_monitor::MemorySnapshot {
+            rss_bytes: 220 * MIB,
+            rss_peak_bytes: 230 * MIB,
+            pss_bytes: Some(153 * MIB),
+            pss_peak_bytes: Some(160 * MIB),
+            private_bytes: Some(104 * MIB),
+            gpu_resident_bytes: Some(148 * MIB),
+            gpu_peak_bytes: Some(150 * MIB),
+            gpu_shared_bytes: Some(94 * MIB),
+            ..Default::default()
+        }
+        .details()
+        .expect("memory statistics");
+        const MEDIA: &str = "视频  3840×2160 · HEVC · HDR (PQ) → SDR 色调映射\n音轨  FLAC · 96 kHz · 24 位 · 2 声道\n应用音频输出  96 kHz · 32 位浮点 · 立体声";
+        struct Help(bool, String);
+        impl App for Help {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.column()
+                    .fill()
+                    .gap(0)
+                    .children(|ui| help(ui, self.0.then_some(MEDIA), false, &self.1));
+            }
+        }
+        for (player, width) in [(false, 560.), (true, 340.)] {
+            let mut ctx = cpui::Context::new(theme());
+            let mut screen = cpui::Offscreen::new(width, 350., 1.)?;
+            let mut app = Help(player, memory.clone());
+            ctx.frame(&mut screen, &mut app);
+            let nodes = ctx.accessibility().nodes;
+            let mut bottom = 0.;
+            for line in MEDIA
+                .lines()
+                .filter(|_| player)
+                .chain(std::iter::once("按 B 或 ? 返回"))
+                .chain(memory.lines())
+            {
+                let bounds = nodes
+                    .iter()
+                    .find(|(_, n)| n.value() == Some(line) || n.label() == Some(line))
+                    .and_then(|(_, n)| n.bounds())
+                    .ok_or_else(|| anyhow::anyhow!("missing {line}"))?;
+                assert!(bounds.x0 >= 0. && bounds.x1 <= f64::from(width), "{line}");
+                assert!(bounds.y0 >= bottom && bounds.y1 <= 350., "{line}");
+                bottom = bounds.y1;
+            }
+        }
+        Ok(())
+    }
 
     pub(crate) fn click_label(
         ctx: &mut cpui::Context,

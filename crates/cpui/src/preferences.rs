@@ -226,6 +226,7 @@ pub(crate) struct Controls {
     pub(crate) style: Style,
     pub(crate) speed: f64,
     pub(crate) quality: Option<u32>,
+    pub(crate) live_quality: Option<u32>,
     pub(crate) audio: Option<&'static str>,
     pub(crate) danmaku: bool,
     pub(crate) subtitles: bool,
@@ -238,6 +239,13 @@ impl Controls {
         let default = Style::default();
         let number = |v: &Value, fallback: f32, lo: f32, hi: f32| {
             v.as_f64().map_or(fallback, |n| (n as f32).clamp(lo, hi))
+        };
+        let quality = |key: &str| {
+            fields
+                .get(key)
+                .and_then(Value::as_u64)
+                .and_then(|q| u32::try_from(q).ok())
+                .filter(|q| *q > 0)
         };
         Self {
             style: Style {
@@ -256,11 +264,8 @@ impl Controls {
                 .and_then(Value::as_f64)
                 .unwrap_or(1.)
                 .clamp(0.25, 4.),
-            quality: fields
-                .get("preferred_quality")
-                .and_then(Value::as_u64)
-                .and_then(|q| u32::try_from(q).ok())
-                .filter(|q| *q > 0),
+            quality: quality("preferred_quality"),
+            live_quality: quality("preferred_live_quality"),
             audio: ["regular", "dolby", "flac"]
                 .into_iter()
                 .find(|&name| fields.get("preferred_audio").and_then(Value::as_str) == Some(name)),
@@ -413,6 +418,9 @@ impl Preferences {
         if old.quality != c.quality {
             changes.insert("preferred_quality".into(), json!(c.quality));
         }
+        if old.live_quality != c.live_quality {
+            changes.insert("preferred_live_quality".into(), json!(c.live_quality));
+        }
         if old.audio != c.audio {
             changes.insert("preferred_audio".into(), json!(c.audio));
         }
@@ -481,12 +489,23 @@ mod tests {
     }
 
     #[test]
+    fn live_quality_is_independent_of_video_quality() {
+        let mut fields = Settings::new();
+        fields.insert("preferred_quality".into(), json!(80));
+        fields.insert("preferred_live_quality".into(), json!(400));
+        let controls = Preferences::new(fields, None).controls;
+        assert_eq!(controls.quality, Some(80));
+        assert_eq!(controls.live_quality, Some(400));
+    }
+
+    #[test]
     fn legacy_settings_and_explicit_start() {
         let Value::Object(fields) = json!({"danmaku":{"opacity":-1,"enabled":false},"subtitle":{"enabled":true,"x":3},"speed":1.75,"preferred_audio":"dolby","preferred_quality":80,"last_cids":{"BV":5},"resume":{"BV/5":{"position":42}}})
         else {
             unreachable!()
         };
         let p = Preferences::new(fields, None);
+        assert_eq!(p.controls.live_quality, None);
         assert_eq!((p.controls.style.opacity, p.controls.style.x), (0.05, 1.));
         assert!(!p.controls.danmaku && p.controls.subtitles);
         assert_eq!(

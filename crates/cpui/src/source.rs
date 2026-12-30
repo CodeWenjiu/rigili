@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rigili_bilibili::{
-    ApiError, Client, Dash, DashAudio, EpisodeId, PgcEpisode,
+    ApiError, Client, Dash, DashAudio, EpisodeId, LivePlayback, LiveQuality, PgcEpisode,
     PgcPlayUrl, PgcSeason, PlayUrl, PlayerInfo, RecommendVideo, SubtitleInfo, VideoDetail,
     VideoInfo, normalize_url,
 };
@@ -18,6 +18,23 @@ pub(crate) struct Track<T> {
     backups: VecDeque<String>,
 }
 
+#[derive(Clone)]
+pub(crate) struct LiveStream {
+    pub(crate) room: u64,
+    pub(crate) current_qn: u32,
+    pub(crate) qualities: Vec<LiveQuality>,
+    backups: VecDeque<String>,
+}
+
+impl LiveStream {
+    pub(crate) fn label(&self) -> &str {
+        self.qualities
+            .iter()
+            .find(|q| q.qn == self.current_qn)
+            .map_or("清晰度", |q| &q.label)
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Source {
     pub(crate) title: String,
@@ -25,6 +42,7 @@ pub(crate) struct Source {
     pub(crate) cid: u64,
     pub(crate) bvid: String,
     pub(crate) episode: Option<EpisodeId>,
+    pub(crate) live: Option<LiveStream>,
     pub(crate) skip_history: bool,
     pub(crate) start: Option<f64>,
     pub(crate) duration: f64,
@@ -43,6 +61,7 @@ pub(crate) async fn resolve(
     client: &Client,
     target: &Target,
     last_cid: Option<u64>,
+    live_quality: Option<u32>,
     on_metadata: impl FnOnce(&Source),
 ) -> Result<Source, String> {
     match target {
@@ -67,11 +86,7 @@ pub(crate) async fn resolve(
             resolve_pgc(client, target, None, None).await
         }
         Target::Live(room) if *room != 0 => {
-            let url = client
-                .live_play_url(*room)
-                .await
-                .map_err(|_| "无法获取直播地址")?;
-            live_source(*room, &url)
+            resolve_live(client, *room, live_quality.unwrap_or(10000)).await
         }
         Target::Local(path) => {
             let path = path.clone();
@@ -86,11 +101,31 @@ pub(crate) async fn resolve(
     }
 }
 
-fn live_source(room: u64, url: &str) -> Result<Source, String> {
-    let url = remote_url(url).ok_or("直播地址不可用")?;
+pub(crate) async fn resolve_live(client: &Client, room: u64, qn: u32) -> Result<Source, String> {
+    let playback = client
+        .live_playback(room, qn)
+        .await
+        .map_err(|_| "无法获取直播地址")?;
+    live_source(room, playback)
+}
+
+pub(crate) fn live_source(room: u64, playback: LivePlayback) -> Result<Source, String> {
+    let mut urls: VecDeque<_> = playback
+        .urls
+        .iter()
+        .filter_map(|url| remote_url(url))
+        .collect();
+    let url = urls.pop_front().ok_or("直播地址不可用")?;
+    let live = LiveStream {
+        room,
+        current_qn: playback.current_qn,
+        qualities: playback.qualities,
+        backups: urls,
+    };
     Ok(Source {
         title: format!("直播间 {room}"),
-        videos: vec![("直播".into(), url)],
+        videos: vec![(live.label().to_owned(), url)],
+        live: Some(live),
         ..Source::default()
     })
 }
@@ -529,16 +564,10 @@ const REGULAR: &str = "regular";
 const DOLBY: &str = "dolby";
 const FLAC: &str = "flac";
 
-fn audio_rank(kind: &str) -> u32 {
-    match kind {
-        FLAC => 2,
-        DOLBY => 1,
-        _ => 0,
-    }
-}
-
 fn preferred_index(ranks: impl Iterator<Item = u32> + Clone, preferred: u32) -> usize {
-    let ranks = ranks.enumerate();
+    let ranks = ranks
+        .enumerate()
+        .filter(|&(_, rank)| rank != 126 || preferred == 126);
     ranks
         .clone()
         .filter(|&(_, rank)| rank <= preferred)
@@ -557,10 +586,15 @@ impl Source {
         let video = preferred_quality.map_or(0, |quality| {
             preferred_index(self.video_tracks.iter().map(|track| track.id), quality)
         });
-        let audio = preferred_index(
-            self.audio_tracks.iter().map(|track| audio_rank(track.id)),
-            audio_rank(preferred_audio.unwrap_or(REGULAR)),
-        );
+        let audio = match preferred_audio {
+            None => [FLAC, REGULAR, DOLBY],
+            Some(FLAC) => [FLAC, DOLBY, REGULAR],
+            Some(DOLBY) => [DOLBY, REGULAR, FLAC],
+            _ => [REGULAR, DOLBY, FLAC],
+        }
+        .into_iter()
+        .find_map(|kind| self.audio_index(kind))
+        .unwrap_or_default();
         (video, audio)
     }
 
@@ -590,21 +624,57 @@ impl Source {
         self.audio_tracks.get(index).map(|track| track.id)
     }
 
+    fn audio_index(&self, kind: &str) -> Option<usize> {
+        self.audio_tracks.iter().position(|track| track.id == kind)
+    }
+
     pub(crate) fn audio_short_label(&self, index: usize) -> Option<&'static str> {
         Some(match self.audio_kind(index)? {
             REGULAR => "普通",
-            DOLBY => "杜比全景声",
+            DOLBY => "杜比音轨",
             FLAC => "Hi-Res",
             _ => return None,
         })
     }
 
-    pub(crate) fn next_video_cdn(&mut self, index: usize) -> bool {
+    fn next_video_cdn(&mut self, index: usize) -> bool {
         next_cdn(&mut self.video_tracks, &mut self.videos, index)
     }
 
-    pub(crate) fn next_audio_cdn(&mut self, index: usize) -> bool {
+    pub(crate) fn retry_video(&mut self, index: usize) -> Option<usize> {
+        if let Some(live) = &mut self.live {
+            let (_, url) = self.videos.get_mut(index)?;
+            *url = live.backups.pop_front()?;
+            return Some(index);
+        }
+        if self.next_video_cdn(index) {
+            return Some(index);
+        }
+        match self.quality_id(index)? {
+            126 => self.video_tracks.iter().position(|t| t.id != 126),
+            125 => self
+                .video_tracks
+                .iter()
+                .position(|t| !matches!(t.id, 125 | 126)),
+            _ => None,
+        }
+    }
+
+    fn next_audio_cdn(&mut self, index: usize) -> bool {
         next_cdn(&mut self.audio_tracks, &mut self.audios, index)
+    }
+
+    pub(crate) fn retry_audio(&mut self, index: usize) -> Option<usize> {
+        if self.next_audio_cdn(index) {
+            return Some(index);
+        }
+        match self.audio_kind(index)? {
+            FLAC => self
+                .audio_index(REGULAR)
+                .or_else(|| self.audio_index(DOLBY)),
+            DOLBY => self.audio_index(REGULAR),
+            _ => None,
+        }
     }
 
     fn add_audio(&mut self, kind: &'static str, tracks: impl IntoIterator<Item = DashAudio>) {
@@ -619,7 +689,7 @@ impl Source {
             return;
         };
         let label = match kind {
-            DOLBY => "杜比全景声".into(),
+            DOLBY => "杜比音轨".into(),
             FLAC => "Hi-Res 无损".into(),
             _ => {
                 let kbps = match audio.id {
@@ -641,8 +711,19 @@ impl Source {
         labels: &[String],
     ) -> Result<Self, String> {
         let mut dash = dash.ok_or("没有可用的 DASH 流")?;
-        dash.video
-            .sort_by_key(|v| Reverse((v.codecid == 7, v.bandwidth, v.id)));
+        dash.video.sort_by_key(|v| {
+            // Dolby Vision dynamic metadata is not applied by the renderer.
+            let priority = match v.id {
+                125 => 2,
+                126 => 0,
+                _ => 1,
+            };
+            let preferred_codec = match v.id {
+                125 | 126 => matches!(v.codecid, 12 | 13),
+                _ => v.codecid == 7,
+            };
+            Reverse((priority, preferred_codec, v.bandwidth, v.id))
+        });
         let mut seen = HashSet::new();
         for video in dash.video {
             if video.width == 0 || video.height == 0 || seen.contains(&video.id) {
@@ -652,13 +733,18 @@ impl Source {
                 continue;
             };
             seen.insert(video.id);
-            let label = qualities
+            let description = qualities
                 .iter()
                 .position(|id| *id == video.id)
                 .and_then(|index| labels.get(index))
-                .filter(|label| !label.trim().is_empty())
-                .cloned()
-                .unwrap_or_else(|| format!("{}P", video.height));
+                .filter(|label| !label.trim().is_empty());
+            let label = match video.id {
+                126 => "杜比视界（仅基础层）".into(),
+                125 if description.is_none() => "HDR".into(),
+                _ => description
+                    .cloned()
+                    .unwrap_or_else(|| format!("{}P", video.height)),
+            };
             self.videos.push((label, url));
             self.video_tracks.push(track);
         }
@@ -758,6 +844,41 @@ mod tests {
     }
 
     #[test]
+    fn auto_hdr_keeps_sdr_and_uses_dolby_vision_only_on_request_or_as_last_resort() -> FixtureResult
+    {
+        let mut streams = dash();
+        streams.video.push(video(126, 12, 5000, "//v.invalid/dv"));
+        let sdr = Source::default().with_dash(Some(streams.clone()), &[], &[])?;
+        assert_eq!(sdr.quality_id(sdr.preferred_tracks(None, None).0), Some(80));
+        assert_eq!(
+            sdr.quality_id(sdr.preferred_tracks(Some(127), None).0),
+            Some(80)
+        );
+        let mut hdr = video(125, 12, 2000, "//v.invalid/hdr");
+        hdr.backup_urls.push("//v.invalid/hdr2".into());
+        streams
+            .video
+            .extend([hdr, video(125, 7, 3000, "//v.invalid/avc")]);
+        let mut source = Source::default().with_dash(Some(streams), &[], &[])?;
+        let (selected, _) = source.preferred_tracks(None, None);
+        assert_eq!(
+            source.videos[selected],
+            ("HDR".into(), "https://v.invalid/hdr".into())
+        );
+        let (regular, _) = source.preferred_tracks(Some(80), None);
+        assert_eq!(source.quality_id(regular), Some(80));
+        let (dolby, _) = source.preferred_tracks(Some(126), None);
+        assert_eq!(source.quality_id(dolby), Some(126));
+        assert_eq!(source.retry_video(dolby), Some(selected));
+        assert_eq!(source.retry_video(selected), Some(selected));
+        assert_eq!(source.videos[selected].1, "https://v.invalid/hdr2");
+        assert_eq!(source.retry_video(selected), Some(regular));
+        assert_eq!(source.retry_video(regular), None);
+        assert_eq!(source.preferred_tracks(Some(125), None).0, selected);
+        Ok(())
+    }
+
+    #[test]
     fn legacy_preferences_round_trip_as_available_ids_not_menu_indices() -> FixtureResult {
         let mut fixture: Value =
             serde_json::from_str(include_str!("../../bilibili/fixtures/playurl.json"))?;
@@ -829,7 +950,7 @@ mod tests {
             assert_eq!(source.quality_short_label(index), Some(short));
             assert_eq!(source.videos[index].0, full);
         }
-        for (kind, short) in [(REGULAR, "普通"), (DOLBY, "杜比全景声"), (FLAC, "Hi-Res")] {
+        for (kind, short) in [(REGULAR, "普通"), (DOLBY, "杜比音轨"), (FLAC, "Hi-Res")] {
             let (_, index) = source.preferred_tracks(None, Some(kind));
             assert_eq!(source.audio_short_label(index), Some(short));
         }
@@ -855,6 +976,65 @@ mod tests {
         assert_eq!(choose(&dash, "regular")?, Some("dolby"));
         dash.dolby = None;
         assert_eq!(choose(&dash, "flac")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn auto_audio_uses_available_lossless_then_regular_without_overriding_preferences()
+    -> FixtureResult {
+        let mut dash = audio_fixture()?;
+        let selected = |dash: &Dash, preferred| -> Result<_, String> {
+            let source = Source::default().with_dash(Some(dash.clone()), &[], &[])?;
+            let (_, audio) = source.preferred_tracks(None, preferred);
+            Ok(source.audio_kind(audio))
+        };
+        assert_eq!(selected(&dash, None)?, Some(FLAC));
+        assert_eq!(selected(&dash, Some(REGULAR))?, Some(REGULAR));
+        assert_eq!(selected(&dash, Some(DOLBY))?, Some(DOLBY));
+        dash.flac.as_mut().ok_or("missing FLAC")?.display = false;
+        assert_eq!(selected(&dash, None)?, Some(REGULAR));
+        dash.audio.clear();
+        assert_eq!(selected(&dash, None)?, Some(DOLBY));
+        dash.dolby = None;
+        assert_eq!(selected(&dash, None)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_audio_tries_its_backups_then_regular_without_consuming_video_urls() -> FixtureResult {
+        let mut dash = audio_fixture()?;
+        let flac = dash
+            .flac
+            .as_mut()
+            .and_then(|f| f.audio.as_mut())
+            .ok_or("missing FLAC")?;
+        flac.backup_urls = vec!["//a.invalid/f".into(), "//a.invalid/f2".into()];
+        let mut source = Source::default().with_dash(Some(dash), &[], &[])?;
+        let (video, flac) = source.preferred_tracks(None, Some(FLAC));
+        assert_eq!(source.retry_audio(flac), Some(flac));
+        assert_eq!(source.audios[flac].1, "https://a.invalid/f2");
+        let regular = source.retry_audio(flac).ok_or("missing fallback")?;
+        assert_eq!(source.audio_kind(regular), Some(REGULAR));
+        assert_eq!(source.retry_audio(regular), None);
+        assert_eq!(source.retry_audio(usize::MAX), None);
+        assert_eq!(source.preferred_tracks(None, Some(FLAC)), (video, flac));
+        assert_eq!(source.videos[video].1, "https://v.invalid/a");
+        assert!(source.next_video_cdn(video));
+        assert_eq!(source.videos[video].1, "https://v.invalid/b");
+        Ok(())
+    }
+
+    #[test]
+    fn audio_recovery_without_regular_terminates_after_dolby_backups() -> FixtureResult {
+        let mut dash = audio_fixture()?;
+        dash.audio.clear();
+        let mut source = Source::default().with_dash(Some(dash), &[], &[])?;
+        let (_, flac) = source.preferred_tracks(None, None);
+        let dolby = source.retry_audio(flac).ok_or("missing fallback")?;
+        assert_eq!(source.audio_kind(dolby), Some(DOLBY));
+        assert_eq!(source.retry_audio(dolby), Some(dolby));
+        assert_eq!(source.audios[dolby].1, "https://a.invalid/d2");
+        assert_eq!(source.retry_audio(dolby), None);
         Ok(())
     }
 
@@ -1234,6 +1414,31 @@ mod tests {
     }
 
     #[test]
+    fn live_retries_only_the_current_quality_on_backup_lines() -> Result<(), String> {
+        let mut source = live_source(
+            42,
+            LivePlayback {
+                current_qn: 400,
+                qualities: vec![LiveQuality {
+                    qn: 400,
+                    label: "蓝光".into(),
+                }],
+                urls: vec!["//a.invalid/main".into(), "https://b.invalid/backup".into()],
+            },
+        )?;
+        assert_eq!(source.preferred_tracks(Some(80), Some(FLAC)), (0, 0));
+        assert_eq!(source.videos.len(), 1);
+        assert_eq!(source.retry_video(1), None);
+        assert_eq!(source.retry_video(0), Some(0));
+        assert_eq!(
+            source.videos[0],
+            ("蓝光".into(), "https://b.invalid/backup".into())
+        );
+        assert_eq!(source.retry_video(0), None);
+        Ok(())
+    }
+
+    #[test]
     fn keeps_local_and_live_inputs_separate_and_errors_private() -> Result<(), String> {
         let file = concat!(env!("CARGO_MANIFEST_DIR"), "/src/source.rs");
         let local = local_source(file)?;
@@ -1243,8 +1448,23 @@ mod tests {
         assert!(local_source(env!("CARGO_MANIFEST_DIR")).is_err());
         let url = "https://live.invalid/stream?token=private";
         assert!(local_source(url).is_err_and(|error| !error.contains("private")));
-        assert!(live_source(123, file).is_err());
-        let live = live_source(123, url)?;
+        assert!(
+            live_source(
+                123,
+                LivePlayback {
+                    urls: vec![file.into()],
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        let live = live_source(
+            123,
+            LivePlayback {
+                urls: vec![url.into()],
+                ..Default::default()
+            },
+        )?;
         assert_eq!((live.aid, live.cid), (0, 0));
         assert_eq!(live.videos[0].1, url);
         assert!(live.audios.is_empty());

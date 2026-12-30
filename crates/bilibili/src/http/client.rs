@@ -255,6 +255,25 @@ impl Client {
         self.parse_ack(&body)
     }
 
+    pub(crate) async fn post_form_once(
+        &self,
+        url: &str,
+        origin: &str,
+        referer: &str,
+        params: &[(&str, String)],
+    ) -> Result<String, ApiError> {
+        let response = self
+            .send_with_limit(url, 1, || {
+                self.http
+                    .post(url)
+                    .header(ORIGIN, origin)
+                    .header(REFERER, referer)
+                    .form(params)
+            })
+            .await?;
+        self.body(url, response).await
+    }
+
     async fn ensure_buvid(&self) -> Result<(), ApiError> {
         if self.cookie_values().contains_key("buvid3") {
             return Ok(());
@@ -391,7 +410,7 @@ impl Client {
         Ok(envelope.data)
     }
 
-    fn check_code(&self, code: i64, message: String) -> Result<(), ApiError> {
+    pub(crate) fn check_code(&self, code: i64, message: String) -> Result<(), ApiError> {
         if code == 0 {
             return Ok(());
         }
@@ -406,6 +425,15 @@ impl Client {
     async fn send(
         &self,
         url: &str,
+        request: impl Fn() -> RequestBuilder + Send,
+    ) -> Result<Response, ApiError> {
+        self.send_with_limit(url, RETRY_LIMIT, request).await
+    }
+
+    async fn send_with_limit(
+        &self,
+        url: &str,
+        limit: usize,
         request: impl Fn() -> RequestBuilder + Send,
     ) -> Result<Response, ApiError> {
         if let Err(error) = self.ensure_buvid().await {
@@ -437,12 +465,10 @@ impl Client {
                     );
                     return Ok(response);
                 }
-                Ok(response)
-                    if retryable_status(response.status()) && attempt + 1 < RETRY_LIMIT =>
-                {
+                Ok(response) if retryable_status(response.status()) && attempt + 1 < limit => {
                     rigili_monitor::monitor!(
                         "http",
-                        "{url} {} in {:?}, retrying (attempt {}/{RETRY_LIMIT})",
+                        "{url} {} in {:?}, retrying (attempt {}/{limit})",
                         response.status(),
                         started.elapsed(),
                         attempt + 1
@@ -458,10 +484,10 @@ impl Client {
                     );
                     return Err(ApiError::Status(response.status()));
                 }
-                Err(error) if retryable_error(&error) && attempt + 1 < RETRY_LIMIT => {
+                Err(error) if retryable_error(&error) && attempt + 1 < limit => {
                     rigili_monitor::monitor!(
                         "http",
-                        "{url} failed in {:?}: {error}, retrying (attempt {}/{RETRY_LIMIT})",
+                        "{url} failed in {:?}: {error}, retrying (attempt {}/{limit})",
                         started.elapsed(),
                         attempt + 1
                     );
@@ -543,7 +569,7 @@ pub(crate) fn unix_timestamp() -> u64 {
         .unwrap_or(0)
 }
 
-fn login_required() -> ApiError {
+pub(crate) fn login_required() -> ApiError {
     ApiError::Bilibili {
         code: -101,
         message: "账号未登录".into(),

@@ -364,7 +364,7 @@ impl Details {
         }
     }
 
-    pub(crate) fn picking(&self) -> bool {
+    fn picking(&self) -> bool {
         self.picker.is_some()
     }
 

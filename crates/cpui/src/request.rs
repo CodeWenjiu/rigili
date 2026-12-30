@@ -4,6 +4,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     task::{Context, Poll, Wake, Waker},
 };
@@ -318,9 +319,86 @@ impl<T: Interrupted> Action<T> {
     }
 }
 
+pub(crate) struct Stream<T, R = ()> {
+    task: Job<R>,
+    inbox: mpsc::Receiver<T>,
+    capacity: usize,
+}
+
+pub(crate) struct Publisher<T> {
+    out: mpsc::SyncSender<T>,
+    redraw: cpui::Waker,
+}
+
+impl<T> Publisher<T> {
+    pub(crate) fn publish(&self, items: impl IntoIterator<Item = T>) -> bool {
+        let mut sent = false;
+        for item in items {
+            match self.out.try_send(item) {
+                Ok(()) => sent = true,
+                Err(mpsc::TrySendError::Full(_)) => break,
+                Err(mpsc::TrySendError::Disconnected(_)) => return false,
+            }
+        }
+        if sent {
+            self.redraw.wake();
+        }
+        true
+    }
+}
+
+impl<T, R: Send + 'static> Stream<T, R> {
+    pub(crate) fn new<F>(
+        ui: &Ui<'_>,
+        capacity: usize,
+        produce: impl FnOnce(Publisher<T>) -> F,
+    ) -> Self
+    where
+        F: Future<Output = R> + Send + 'static,
+    {
+        let (out, inbox) = mpsc::sync_channel(capacity);
+        let publisher = Publisher {
+            out,
+            redraw: ui.waker(),
+        };
+        Self {
+            task: Job::new(ui, produce(publisher)),
+            inbox,
+            capacity,
+        }
+    }
+
+    pub(crate) fn drain(&self) -> impl Iterator<Item = T> + '_ {
+        self.inbox.try_iter().take(self.capacity)
+    }
+
+    pub(crate) fn poll(&mut self) -> Option<R>
+    where
+        R: Interrupted,
+    {
+        self.task.poll()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(capacity: usize, task: Job<R>) -> (mpsc::SyncSender<T>, Self) {
+        let (sender, inbox) = mpsc::sync_channel(capacity);
+        (
+            sender,
+            Self {
+                task,
+                inbox,
+                capacity,
+            },
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
 
     use super::*;
     use tokio::sync::{Notify, oneshot};
@@ -498,5 +576,24 @@ mod tests {
         app.action.cancel();
         assert!(app.action.poll().is_none());
         Ok(())
+    }
+
+    #[test]
+    fn streams_bound_the_queue_and_wake_once_per_accepted_batch() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let wakes = calls.clone();
+        let (out, inbox) = mpsc::sync_channel(2);
+        let publisher = Publisher {
+            out,
+            redraw: cpui::Waker::new(move || {
+                wakes.fetch_add(1, Ordering::Relaxed);
+            }),
+        };
+        assert!(publisher.publish([1, 2, 3]));
+        assert!(publisher.publish([4]));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(inbox.try_iter().collect::<Vec<_>>(), [1, 2]);
+        drop(inbox);
+        assert!(!publisher.publish([5]));
     }
 }

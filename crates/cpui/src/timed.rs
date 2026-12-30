@@ -1,20 +1,25 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
-use cpui::{Align, CursorIcon, IconName, Rect, Side, Ui};
+use cpui::{Align, IconName, Rect, Side, Ui};
 use rigili_bilibili::{
     ApiError, Client, Danmaku, DanmakuMode, LiveDanmaku, SubtitleFile, SubtitleTrack,
 };
-use tokio::sync::mpsc;
+use rigili_player::{PlaybackPhase, PlayerStatus};
 
 use crate::tooltip::{self, Hint};
-use crate::{Job, Load, Target, preferences::Style, source::Source};
+use crate::{
+    Target,
+    preferences::Style,
+    request::{ApiAction, Job, Load, Resource, Stream},
+    source::Source,
+};
 
 const SEGMENT: f64 = 360.;
-const MAX_SCROLL_SECONDS: f64 = 30.;
+const PREFETCH_SECONDS: f64 = 15.;
 pub(crate) const FIXED_SECONDS: f64 = 4.;
-const MAX_LIVE: usize = 600;
+const LIVE_INBOX_CAPACITY: usize = 600;
 const MAX_CHARS: usize = 100;
 const COMPOSER_WIDTH: f32 = 480.;
 
@@ -36,6 +41,14 @@ impl Playback {
             _ => Self::None,
         }
     }
+
+    fn matches_source(self, source: &Source) -> bool {
+        match self {
+            Self::None => false,
+            Self::Live(room) => source.live.as_ref().is_some_and(|live| live.room == room),
+            Self::Video(aid, cid) => cid != 0 && (aid, cid) == (source.aid, source.cid),
+        }
+    }
 }
 
 pub(crate) struct Timed {
@@ -47,12 +60,6 @@ pub(crate) struct Timed {
     feed: Feed,
     composer: Composer,
     reactions: Reactions,
-}
-
-#[derive(Default)]
-pub(crate) struct BarResponse {
-    pub(crate) interacting: bool,
-    pub(crate) show_list: bool,
 }
 
 impl Default for Timed {
@@ -73,13 +80,12 @@ impl Default for Timed {
 impl Timed {
     #[cfg(test)]
     pub(crate) fn fixture(items: impl Into<Vec<Danmaku>>) -> Self {
-        Self {
-            feed: Feed {
-                items: items.into(),
-                ..Feed::default()
-            },
+        let mut timed = Self {
+            playback: Playback::Video(0, 1),
             ..Self::default()
-        }
+        };
+        timed.feed.insert(1, items.into());
+        timed
     }
 
     fn switch(&mut self, playback: Playback) {
@@ -94,27 +100,65 @@ impl Timed {
         }
     }
 
+    pub(crate) fn is_live(&self) -> bool {
+        matches!(self.playback, Playback::Live(_))
+    }
+
+    pub(crate) fn toggle_danmaku(&mut self) {
+        self.danmaku = !self.danmaku;
+        if !self.danmaku {
+            self.feed = Feed::default();
+        }
+    }
+
+    pub(crate) fn restart_live_clock(&mut self) {
+        if !self.is_live() {
+            return;
+        }
+        self.feed.generation = self.feed.generation.wrapping_add(1);
+        if let Some(live) = &mut self.feed.live {
+            live.last_time = None;
+            live.stream.drain().for_each(drop);
+        }
+        self.feed.messages = Messages::default();
+    }
+
     pub(crate) fn tick(
         &mut self,
         ui: &mut Ui<'_>,
         client: &Arc<Client>,
         source: &Source,
         target: &Target,
-        seconds: f64,
+        status: &PlayerStatus,
     ) {
+        let seconds = status.time_pos;
         self.switch(Playback::from_source(source, target));
+        if let Some(Err(error)) = self.composer.poll() {
+            let message = match error {
+                ApiError::Bilibili { message, .. } | ApiError::Live(message) if self.is_live() => {
+                    message
+                }
+                error => crate::library::failure(&error).into(),
+            };
+            ui.toast(message).danger();
+        }
+        let active = self.danmaku
+            && seconds.is_finite()
+            && matches!(
+                status.phase,
+                PlaybackPhase::Playing | PlaybackPhase::Buffering
+            );
         match self.playback {
             Playback::None => {}
             Playback::Live(room) => {
-                if !self.danmaku {
-                    self.feed.live = None;
-                    self.feed.items.clear();
-                } else if seconds.is_finite() {
-                    self.feed.tick_live(ui, client, room, seconds.max(0.));
+                if status.phase == PlaybackPhase::Ended {
+                    self.feed = Feed::default();
+                } else if active {
+                    self.feed
+                        .tick_live(ui, client, room, seconds.max(0.), self.scroll_seconds);
                 }
             }
             Playback::Video(aid, cid) => {
-                self.composer.poll();
                 if self.reactions.account.is_some() {
                     self.reactions.sync(client.account_uid().ok());
                     if let Some(Err(error)) = self.reactions.poll() {
@@ -122,14 +166,12 @@ impl Timed {
                     }
                 }
                 self.request_languages(ui, client, source);
-                self.languages.poll();
                 if let Load::Ready(languages) = &mut self.languages {
                     languages.tick(ui, client, self.subtitles);
                 }
-                if !self.danmaku {
-                    self.feed.pending = None;
-                } else if aid != 0 && seconds.is_finite() {
-                    self.feed.tick_video(ui, client, aid, cid, seconds.max(0.));
+                if active && aid != 0 {
+                    self.feed
+                        .tick_video(ui, client, aid, cid, status, self.scroll_seconds);
                 }
             }
         }
@@ -192,24 +234,23 @@ impl Timed {
     }
 
     fn request_languages(&mut self, ui: &Ui<'_>, client: &Arc<Client>, source: &Source) {
-        if !matches!(self.languages, Load::Idle) {
-            return;
-        }
-        if let Some(info) = &source.subtitles {
+        if matches!(self.languages, Load::Idle)
+            && let Some(info) = &source.subtitles
+        {
             self.languages = Load::Ready(Languages::new(info.tracks().cloned()));
-            return;
+        } else if !source.bvid.is_empty() {
+            self.languages.load(ui, client, |client| {
+                let bvid = source.bvid.clone();
+                let cid = source.cid;
+                let episode = source.episode;
+                async move {
+                    let info = client.player_info(&bvid, cid, episode).await?;
+                    Ok(Languages::new(info.subtitle.tracks().cloned()))
+                }
+            });
+        } else {
+            self.languages.poll();
         }
-        if source.bvid.is_empty() {
-            return;
-        }
-        let client = Arc::clone(client);
-        let bvid = source.bvid.clone();
-        let cid = source.cid;
-        let episode = source.episode;
-        self.languages = Load::Pending(Job::new(ui, async move {
-            let info = client.player_info(&bvid, cid, episode).await.ok()?;
-            Some(Languages::new(info.subtitle.tracks().cloned()))
-        }));
     }
 
     pub(crate) fn caption(&self, seconds: f64) -> Option<&str> {
@@ -227,33 +268,26 @@ impl Timed {
     }
 
     pub(crate) fn visible(&self, seconds: f64) -> (Batch, impl Iterator<Item = &Danmaku>) {
-        let items = &self.feed.items;
-        let end = if self.danmaku && seconds.is_finite() {
-            items.partition_point(|item| item.time <= seconds)
+        let messages = &self.feed.messages;
+        let now = if self.danmaku && seconds.is_finite() {
+            seconds
         } else {
-            0
+            f64::NEG_INFINITY
         };
+        let (scroll_end, scrolling) = visible_range(&messages.scrolling, now, self.scroll_seconds);
+        let (fixed_end, fixed) = visible_range(&messages.fixed, now, FIXED_SECONDS);
         let batch = Batch {
             generation: self.feed.generation,
-            end: self.feed.live.as_ref().map_or(0, |live| live.first) + end,
+            end: messages.discarded + scroll_end + fixed_end,
         };
-        let from = seconds - self.scroll_seconds.max(FIXED_SECONDS);
-        let start = items[..end].partition_point(|item| item.time <= from);
-        let messages = items[start..end].iter().filter(move |item| {
-            let duration = match item.mode {
-                DanmakuMode::Top | DanmakuMode::Bottom => FIXED_SECONDS,
-                _ => self.scroll_seconds,
-            };
-            item.time > seconds - duration
-        });
-        (batch, messages)
+        (batch, scrolling.chain(fixed))
     }
 
     pub(crate) fn focus_composer(&mut self, ui: &mut Ui<'_>, client: &Client) {
-        if !matches!(self.playback, Playback::Video(..)) || self.composer.post.is_some() {
+        if self.playback == Playback::None || self.composer.post.is_pending() {
             return;
         }
-        if client.account_uid().is_err() {
+        if !client.account_uid().is_ok_and(|id| id != 0) {
             ui.toast("请先登录再发送弹幕");
             return;
         }
@@ -261,7 +295,7 @@ impl Timed {
     }
 
     pub(crate) fn composing(&self) -> bool {
-        self.composer.focus_requested || self.composer.active || self.composer.post.is_some()
+        self.composer.focus_requested || self.composer.active || self.composer.post.is_pending()
     }
 
     pub(crate) fn composer_row(
@@ -271,6 +305,9 @@ impl Timed {
         source: &Source,
         seconds: f64,
     ) {
+        if !self.playback.matches_source(source) {
+            return;
+        }
         ui.row().w_fill().justify_center().children(|ui| {
             ui.row()
                 .w_fill()
@@ -278,7 +315,7 @@ impl Timed {
                 .items_center()
                 .gap(6)
                 .children(|ui| {
-                    self.composer.ui(ui, client, source, seconds, true);
+                    self.composer.ui(ui, client, self.playback, source, seconds);
                 });
         });
     }
@@ -288,13 +325,12 @@ impl Timed {
         ui: &mut Ui<'_>,
         style: &mut Style,
         composer: Option<(&Arc<Client>, &Source, f64)>,
-    ) -> BarResponse {
+    ) -> bool {
         if self.playback == Playback::None {
             ui.spacer();
-            return BarResponse::default();
+            return false;
         }
-        let composer = composer
-            .filter(|(_, source, _)| self.playback == Playback::Video(source.aid, source.cid));
+        let composer = composer.filter(|(_, source, _)| self.playback.matches_source(source));
         let align = if composer.is_some() {
             Align::Start
         } else {
@@ -315,7 +351,7 @@ impl Timed {
                     .justify_center()
                     .children(|ui| {
                         if OverlayIcon::Danmaku.button(ui, self.danmaku).clicked() {
-                            self.danmaku = !self.danmaku;
+                            self.toggle_danmaku();
                             ui.request_repaint();
                         }
                         let settings = tooltip::icon(ui, "弹幕设置", IconName::Settings);
@@ -327,42 +363,11 @@ impl Timed {
                                 .children(|ui| danmaku_settings(ui, style))
                         });
                         if let Some((client, source, seconds)) = composer {
-                            self.composer.ui(ui, client, source, seconds, true);
+                            self.composer.ui(ui, client, self.playback, source, seconds);
                         }
-                        BarResponse {
-                            interacting: popup.is_some(),
-                            show_list: popup == Some(true),
-                        }
+                        popup.is_some()
                     })
             })
-    }
-
-    pub(crate) fn ui(
-        &mut self,
-        ui: &mut Ui<'_>,
-        client: &Arc<Client>,
-        source: &Source,
-        seconds: f64,
-    ) -> Option<f64> {
-        let mut seek = None;
-        ui.key(("timed", self.playback), |ui| {
-            ui.column().w_fill().h_fill().p(12).gap(8).children(|ui| {
-                let live = match self.playback {
-                    Playback::Video(aid, cid) if (aid, cid) == (source.aid, source.cid) => false,
-                    Playback::Live(_) => true,
-                    _ => {
-                        ui.text("当前播放不支持在线字幕和弹幕").text_sm().muted();
-                        return;
-                    }
-                };
-                seek = self.feed.ui(ui, &mut self.danmaku, live, seconds);
-                if !live {
-                    ui.separator();
-                    self.composer.ui(ui, client, source, seconds, false);
-                }
-            });
-        });
-        seek
     }
 
     pub(crate) fn has_subtitles(&self) -> bool {
@@ -370,7 +375,7 @@ impl Timed {
     }
 
     pub(crate) fn subtitle_button(&mut self, ui: &mut Ui<'_>, style: &mut Style) -> bool {
-        if !self.has_subtitles() && !matches!(self.languages, Load::Pending(_) | Load::Failed) {
+        if !self.has_subtitles() && !matches!(self.languages, Load::Pending(_) | Load::Failed(_)) {
             return false;
         }
         let button = OverlayIcon::Subtitle.button(ui, self.subtitles);
@@ -381,9 +386,9 @@ impl Timed {
                 .w(240)
                 .children(|ui| match &mut self.languages {
                     Load::Ready(languages) => languages.ui(ui, &mut self.subtitles, style),
-                    Load::Failed => {
+                    Load::Failed(_) => {
                         if ui.button("重新获取字幕").small().ghost().clicked() {
-                            self.languages = Load::Idle;
+                            self.languages.invalidate();
                             ui.request_repaint();
                         }
                     }
@@ -396,7 +401,7 @@ impl Timed {
     }
 }
 
-fn danmaku_settings(ui: &mut Ui<'_>, style: &mut Style) -> bool {
+fn danmaku_settings(ui: &mut Ui<'_>, style: &mut Style) {
     let detailed = ui.local("detailed", || false);
     ui.with_theme(ui.theme().compact(), |ui| {
         ui.column()
@@ -411,27 +416,19 @@ fn danmaku_settings(ui: &mut Ui<'_>, style: &mut Style) -> bool {
             });
     });
     ui.separator();
-    let (toggle, show_list) = ui.row().w_fill().items_center().children(|ui| {
-        let toggle = ui
-            .button(if detailed {
-                "常用选项"
-            } else {
-                "精细调节"
-            })
-            .small()
-            .ghost()
-            .clicked();
-        ui.spacer();
-        (toggle, ui.button("弹幕列表").small().ghost().clicked())
-    });
-    if toggle {
+    if ui
+        .button(if detailed {
+            "常用选项"
+        } else {
+            "精细调节"
+        })
+        .small()
+        .ghost()
+        .clicked()
+    {
         ui.local_mut("detailed", || false, |value| *value = !detailed);
         ui.request_repaint();
     }
-    if show_list {
-        ui.close_popover();
-    }
-    show_list
 }
 
 enum OverlayIcon {
@@ -544,9 +541,9 @@ impl Languages {
             });
         if *enabled {
             match self.file {
-                Load::Failed => {
+                Load::Failed(_) => {
                     if ui.button("字幕加载失败，重试").small().ghost().clicked() {
-                        self.file = Load::Idle;
+                        self.file.invalidate();
                         ui.request_repaint();
                     }
                 }
@@ -574,22 +571,18 @@ impl Languages {
             && index != self.selected
         {
             self.selected = index;
-            self.file = Load::Idle;
+            self.file.invalidate();
         }
     }
 
     fn tick(&mut self, ui: &Ui<'_>, client: &Arc<Client>, enabled: bool) {
-        self.file.poll();
-        if enabled
-            && matches!(self.file, Load::Idle)
-            && let Some(track) = self.tracks.get(self.selected)
-        {
-            let client = Arc::clone(client);
-            let url = track.url();
-            self.file = Load::Pending(Job::new(
-                ui,
-                async move { client.subtitle(&url).await.ok() },
-            ));
+        if enabled && let Some(track) = self.tracks.get(self.selected) {
+            self.file.load(ui, client, |client| {
+                let url = track.url();
+                async move { client.subtitle(&url).await }
+            });
+        } else {
+            self.file.poll();
         }
     }
 }
@@ -610,7 +603,7 @@ fn subtitle_url_allowed(url: &str) -> bool {
         .any(|suffix| host.ends_with(suffix))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Batch {
     generation: u64,
     end: usize,
@@ -619,108 +612,205 @@ pub(crate) struct Batch {
 #[derive(Default)]
 struct Feed {
     generation: u64,
-    items: Vec<Danmaku>,
-    loaded: Vec<u32>,
-    failed: Vec<u32>,
-    pending: Option<(u32, Job<Option<Vec<Danmaku>>>)>,
+    messages: Messages,
+    fetched: Vec<u32>,
+    segment: Resource<u32, Vec<Danmaku>>,
+    position: (u64, u64, f64),
     live: Option<Live>,
+}
+
+#[derive(Default)]
+struct Messages {
+    scrolling: VecDeque<Danmaku>,
+    fixed: VecDeque<Danmaku>,
+    discarded: usize,
 }
 
 fn segment_at(seconds: f64) -> u32 {
     ((seconds / SEGMENT) as u32).saturating_add(1)
 }
 
-fn displayable(mode: DanmakuMode) -> bool {
-    matches!(
-        mode,
-        DanmakuMode::Scroll | DanmakuMode::Reverse | DanmakuMode::Top | DanmakuMode::Bottom
-    )
+fn lifetime(mode: DanmakuMode, scroll_seconds: f64) -> Option<f64> {
+    match mode {
+        DanmakuMode::Scroll | DanmakuMode::Reverse => Some(scroll_seconds),
+        DanmakuMode::Top | DanmakuMode::Bottom => Some(FIXED_SECONDS),
+        DanmakuMode::Advanced | DanmakuMode::Code => None,
+    }
+}
+
+fn visible_range(
+    items: &VecDeque<Danmaku>,
+    seconds: f64,
+    duration: f64,
+) -> (usize, impl Iterator<Item = &Danmaku>) {
+    let start = items.partition_point(|item| item.time <= seconds - duration);
+    let end = items.partition_point(|item| item.time <= seconds);
+    (end, items.range(start..end))
+}
+
+impl Messages {
+    fn queue(&mut self, mode: DanmakuMode) -> &mut VecDeque<Danmaku> {
+        match mode {
+            DanmakuMode::Top | DanmakuMode::Bottom => &mut self.fixed,
+            _ => &mut self.scrolling,
+        }
+    }
+
+    fn expire(&mut self, seconds: f64, scroll_seconds: f64) {
+        for (queue, duration) in [
+            (&mut self.scrolling, scroll_seconds),
+            (&mut self.fixed, FIXED_SECONDS),
+        ] {
+            while queue
+                .front()
+                .is_some_and(|item| item.time <= seconds - duration)
+            {
+                queue.pop_front();
+                self.discarded += 1;
+            }
+            if queue.capacity() > 4 * queue.len().max(64) {
+                queue.shrink_to(queue.len() * 2);
+            }
+        }
+    }
 }
 
 impl Feed {
-    fn window(&mut self, current: u32) {
-        let keep = |index: &u32| index.abs_diff(current) <= 1;
-        if self.loaded.iter().any(|i| !keep(i)) {
-            self.generation = self.generation.wrapping_add(1);
-            self.loaded.retain(keep);
-            self.items.retain(|item| keep(&segment_at(item.time)));
+    fn video_window(&mut self, status: &PlayerStatus, scroll_seconds: f64) -> [u32; 3] {
+        let (stream, seek, previous) = self.position;
+        let mut seconds = status.time_pos.max(0.);
+        if (stream, seek) != (status.stream_id, status.seek_id) && seconds < previous {
+            *self = Self {
+                generation: self.generation.wrapping_add(1),
+                ..Self::default()
+            };
+        } else {
+            seconds = seconds.max(previous);
         }
-        self.failed.retain(keep);
-        if self.pending.as_ref().is_some_and(|(i, _)| !keep(i)) {
-            self.pending = None;
+        self.position = (status.stream_id, status.seek_id, seconds);
+        self.messages.expire(seconds, scroll_seconds);
+        let current = segment_at(seconds);
+        let next_start = f64::from(current) * SEGMENT;
+        let window = [
+            current,
+            segment_at((seconds - scroll_seconds.max(FIXED_SECONDS)).max(0.)),
+            if status.duration > 0. && next_start >= status.duration {
+                current
+            } else {
+                segment_at(seconds + PREFETCH_SECONDS)
+            },
+        ];
+        self.fetched.retain(|i| window.contains(i));
+        if self.segment.key().is_some_and(|i| !window.contains(i)) {
+            self.segment.invalidate();
         }
+        window
     }
 
     fn insert(&mut self, index: u32, items: Vec<Danmaku>) {
         self.generation = self.generation.wrapping_add(1);
-        let start = self
-            .items
-            .partition_point(|item| segment_at(item.time) < index);
-        self.items.splice(start..start, items);
-        self.loaded.push(index);
-    }
-
-    fn next_segment(&self, seconds: f64) -> Option<u32> {
-        [
-            seconds,
-            (seconds - MAX_SCROLL_SECONDS).max(0.),
-            seconds + 15.,
-        ]
-        .into_iter()
-        .map(segment_at)
-        .find(|i| !self.loaded.contains(i) && !self.failed.contains(i))
-    }
-
-    fn tick_video(&mut self, ui: &Ui<'_>, client: &Arc<Client>, aid: u64, cid: u64, seconds: f64) {
-        let current = segment_at(seconds);
-        self.window(current);
-        if let Some((index, job)) = &mut self.pending {
-            let Some(result) = job.poll() else { return };
-            let index = *index;
-            self.pending = None;
-            match result {
-                Some(items) => self.insert(index, items),
-                None => self.failed.push(index),
+        if self.fetched.iter().any(|&other| other > index) {
+            for item in items.into_iter().rev() {
+                self.messages.queue(item.mode).push_front(item);
+            }
+        } else {
+            for item in items {
+                self.messages.queue(item.mode).push_back(item);
             }
         }
-        let Some(index) = self.next_segment(seconds) else {
-            return;
-        };
-        let client = Arc::clone(client);
-        let job = Job::new(ui, async move {
-            let mut items = client.danmaku_segment(cid, aid, index).await.ok()?;
-            items.retain(|item| segment_at(item.time) == index && displayable(item.mode));
-            items.sort_by(|a, b| a.time.total_cmp(&b.time));
-            Some(items)
-        });
-        self.pending = Some((index, job));
+        self.fetched.push(index);
     }
 
-    fn tick_live(&mut self, ui: &Ui<'_>, client: &Arc<Client>, room: u64, seconds: f64) {
+    fn tick_video(
+        &mut self,
+        ui: &Ui<'_>,
+        client: &Arc<Client>,
+        aid: u64,
+        cid: u64,
+        status: &PlayerStatus,
+        scroll_seconds: f64,
+    ) {
+        let window = self.video_window(status, scroll_seconds);
+        let seconds = self.position.2;
+        while let Some(index) = self
+            .segment
+            .key()
+            .copied()
+            .or_else(|| window.into_iter().find(|i| !self.fetched.contains(i)))
+        {
+            let segment = self
+                .segment
+                .load(ui, client, &index, |client, index| async move {
+                    let mut items = client.danmaku_segment(cid, aid, index).await?;
+                    items.retain(|item| {
+                        segment_at(item.time) == index
+                            && lifetime(item.mode, scroll_seconds)
+                                .is_some_and(|duration| item.time > seconds - duration)
+                    });
+                    items.sort_by(|a, b| a.time.total_cmp(&b.time));
+                    Ok(items)
+                });
+            let items = match segment {
+                Load::Ready(items) => std::mem::take(items),
+                Load::Failed(_) => Vec::new(),
+                _ => break,
+            };
+            self.segment.invalidate();
+            self.insert(index, items);
+            self.messages.expire(seconds, scroll_seconds);
+        }
+    }
+
+    fn tick_live(
+        &mut self,
+        ui: &Ui<'_>,
+        client: &Arc<Client>,
+        room: u64,
+        seconds: f64,
+        scroll_seconds: f64,
+    ) {
         let live = self
             .live
             .get_or_insert_with(|| Live::new(ui, Arc::clone(client), room));
-        live.first += Self::drain_live(&mut self.items, &mut live.inbox, seconds);
+        live.drain(&mut self.messages, seconds, scroll_seconds);
+    }
+}
+
+struct Live {
+    stream: Stream<(Instant, LiveDanmaku)>,
+    last_time: Option<f64>,
+}
+
+impl Live {
+    fn new(ui: &Ui<'_>, client: Arc<Client>, room: u64) -> Self {
+        let stream = Stream::new(ui, LIVE_INBOX_CAPACITY, |updates| async move {
+            let _ = client
+                .watch_live_danmaku(room, |batch| {
+                    let now = Instant::now();
+                    updates.publish(batch.into_iter().map(|item| (now, item)))
+                })
+                .await;
+        });
+        Self {
+            stream,
+            last_time: None,
+        }
     }
 
-    fn drain_live(
-        items: &mut Vec<Danmaku>,
-        inbox: &mut mpsc::Receiver<(Instant, LiveDanmaku)>,
-        seconds: f64,
-    ) -> usize {
-        let mut removed = 0;
-        if items.last().is_some_and(|item| item.time > seconds) {
-            removed = items.len();
-            items.clear();
+    fn drain(&mut self, messages: &mut Messages, seconds: f64, scroll_seconds: f64) {
+        messages.expire(seconds, scroll_seconds);
+        if self.last_time.is_some_and(|last| seconds <= last) {
+            return;
         }
-        for _ in 0..MAX_LIVE {
-            let Ok((received, item)) = inbox.try_recv() else {
-                break;
+        self.last_time = Some(seconds);
+        for (received, item) in self.stream.drain() {
+            let Some(duration) = lifetime(item.mode, scroll_seconds) else {
+                continue;
             };
-            if received.elapsed().as_secs_f64() >= MAX_SCROLL_SECONDS || !displayable(item.mode) {
+            if received.elapsed().as_secs_f64() >= duration {
                 continue;
             }
-            items.push(Danmaku {
+            messages.queue(item.mode).push_back(Danmaku {
                 id: 0,
                 time: seconds,
                 mode: item.mode,
@@ -730,142 +820,6 @@ impl Feed {
                 mid_hash: None,
                 text: item.text,
             });
-        }
-        let excess = items.len().saturating_sub(MAX_LIVE);
-        items.drain(..excess);
-        removed + excess
-    }
-
-    fn ui(&mut self, ui: &mut Ui<'_>, enabled: &mut bool, live: bool, seconds: f64) -> Option<f64> {
-        let mut locate = false;
-        ui.row()
-            .w_fill()
-            .flex_wrap()
-            .items_center()
-            .gap(6)
-            .children(|ui| {
-                ui.switch(enabled, if live { "直播弹幕" } else { "弹幕" })
-                    .response()
-                    .hint(ui, "切换弹幕  D");
-                ui.text(format_args!("{} 条", self.items.len()))
-                    .text_sm()
-                    .muted();
-                ui.spacer();
-                if !live && !self.items.is_empty() {
-                    locate = ui.button("定位当前").small().ghost().clicked();
-                }
-            });
-        if *enabled
-            && !self.failed.is_empty()
-            && ui
-                .button("部分弹幕加载失败，重试")
-                .small()
-                .outline()
-                .clicked()
-        {
-            self.failed.clear();
-            ui.request_repaint();
-        }
-        if self.items.is_empty() {
-            let label = if !*enabled {
-                "弹幕已关闭"
-            } else if live {
-                "等待直播弹幕…"
-            } else if self.pending.is_some() {
-                "正在加载弹幕…"
-            } else {
-                "暂无弹幕"
-            };
-            ui.text(label).text_sm().muted();
-            ui.spacer();
-            return None;
-        }
-        let current = (!live)
-            .then(|| self.items.partition_point(|item| item.time <= seconds))
-            .and_then(|end| end.checked_sub(1));
-        let mut seek = None;
-        let first = self.live.as_ref().map_or(0, |live| live.first);
-        let list = ui
-            .list(self.items.len())
-            .row_height(32)
-            .fill()
-            .scrollbar_gutter();
-        let list = if live { list.stick_to_end() } else { list };
-        let list = list
-            .row_key(|i| {
-                let item = &self.items[i];
-                (
-                    item.id,
-                    item.time.to_bits(),
-                    if item.id == 0 { first + i } else { 0 },
-                )
-            })
-            .show(|ui, i| {
-                let item = &self.items[i];
-                let theme = ui.theme();
-                let row = ui.row().w_fill().h(32).gap(8).px(6).items_center();
-                let row = if current == Some(i) {
-                    row.bg(theme.muted)
-                } else if live {
-                    row
-                } else {
-                    row.hover(|s| s.bg(theme.muted))
-                };
-                let (text, response) = row.children_with_response(|ui| {
-                    let time = item.time as u64;
-                    ui.text(format_args!("{:02}:{:02}", time / 60, time % 60))
-                        .text_sm()
-                        .tabular_nums(true)
-                        .muted();
-                    ui.text(&item.text).text_sm().truncate().w_fill().response()
-                });
-                text.hint_for(ui, &response, &item.text);
-                if !live && response.hovered() {
-                    ui.set_cursor(CursorIcon::Pointer);
-                }
-                if !live && response.clicked() {
-                    seek = Some(item.time);
-                }
-            });
-        if locate {
-            ui.scroll_to_row(&list, current.unwrap_or_default());
-        }
-        seek
-    }
-}
-
-struct Live {
-    _watch: Job<()>,
-    inbox: mpsc::Receiver<(Instant, LiveDanmaku)>,
-    first: usize,
-}
-
-impl Live {
-    fn new(ui: &Ui<'_>, client: Arc<Client>, room: u64) -> Self {
-        let (tx, inbox) = mpsc::channel(MAX_LIVE);
-        let waker = ui.waker();
-        let watch = Job::new(ui, async move {
-            // Drain the API's unbounded channel even when playback is hidden.
-            let (sender, mut batches) = mpsc::unbounded_channel::<Vec<LiveDanmaku>>();
-            tokio::select! {
-                _ = client.watch_live_danmaku(room, sender) => {}
-                _ = async {
-                    while let Some(batch) = batches.recv().await {
-                        let now = Instant::now();
-                        for item in batch {
-                            if tx.try_send((now, item)).is_err() {
-                                break;
-                            }
-                        }
-                        waker.wake();
-                    }
-                } => {}
-            }
-        });
-        Self {
-            _watch: watch,
-            inbox,
-            first: 0,
         }
     }
 }
@@ -916,62 +870,61 @@ struct Composer {
     draft: String,
     focus_requested: bool,
     active: bool,
-    post: Option<Job<bool>>,
+    post: ApiAction<()>,
     sent: Option<bool>,
 }
 
 impl Composer {
-    fn poll(&mut self) {
-        if let Some(ok) = self.post.as_mut().and_then(Job::poll) {
-            self.finish(ok);
-        }
-    }
-
-    fn finish(&mut self, ok: bool) {
-        self.post = None;
-        self.sent = Some(ok);
-        if ok {
+    fn poll(&mut self) -> Option<Result<(), ApiError>> {
+        let result = self.post.poll()?;
+        self.sent = Some(result.is_ok());
+        if result.is_ok() {
             self.draft.clear();
         }
+        Some(result)
     }
 
-    fn can_send(&self, count: usize, seconds: f64) -> bool {
+    fn can_send(&self, playback: Playback, count: usize, seconds: f64) -> bool {
         self.account.is_some()
-            && self.post.is_none()
+            && !self.post.is_pending()
             && (1..=MAX_CHARS).contains(&count)
-            && seconds.is_finite()
-            && seconds >= 0.
+            && match playback {
+                Playback::Video(_, cid) => cid != 0 && seconds.is_finite() && seconds >= 0.,
+                Playback::Live(room) => room != 0,
+                Playback::None => false,
+            }
     }
 
     fn ui(
         &mut self,
         ui: &mut Ui<'_>,
         client: &Arc<Client>,
+        playback: Playback,
         source: &Source,
         seconds: f64,
-        inline: bool,
     ) {
-        let focus = std::mem::take(&mut self.focus_requested) && self.post.is_none();
-        let account = client.account_uid().ok();
+        let focus = std::mem::take(&mut self.focus_requested) && !self.post.is_pending();
+        let account = client.account_uid().ok().filter(|id| *id != 0);
         if self.account != account {
             *self = Self {
                 account,
                 ..Self::default()
             };
         }
-        if account.is_none() {
-            if !inline {
-                ui.text("登录后可发送弹幕").text_sm().muted().truncate();
-            }
+        if account.is_none() && !matches!(playback, Playback::Live(_)) {
             return;
         }
-        let sending = self.post.is_some();
-        let (focused, submitted) = ui.key(("danmaku-input", account), |ui| {
+        let sending = self.post.is_pending();
+        let (focused, submitted) = ui.key(("danmaku-input", playback, account), |ui| {
             let input = ui
                 .text_input(&mut self.draft)
                 .w_fill()
-                .placeholder("发一条弹幕，回车发送")
-                .disabled(sending)
+                .placeholder(if account.is_none() {
+                    "登录后可发送直播弹幕"
+                } else {
+                    "发一条弹幕，回车发送"
+                })
+                .disabled(sending || account.is_none())
                 .response();
             if input.changed() {
                 self.sent = None;
@@ -986,45 +939,40 @@ impl Composer {
         });
         let message = self.draft.trim();
         let count = message.chars().count();
-        let valid = self.can_send(count, seconds);
-        let send = ui
-            .row()
-            .when(!inline, |row| row.w_fill().flex_wrap())
-            .items_center()
-            .gap(6)
-            .children(|ui| {
-                if !inline {
-                    ui.text(format_args!("{count}/{MAX_CHARS}"))
-                        .text_sm()
-                        .muted();
-                }
-                if let Some(ok) = self.sent {
-                    ui.text(if ok { "已发送" } else { "发送失败" }).text_sm();
-                }
-                if !inline {
-                    ui.spacer();
-                }
-                ui.button(if sending { "发送中…" } else { "发送" })
-                    .primary()
-                    .small()
-                    .loading(sending)
-                    .disabled(!valid)
-                    .response()
-            });
+        let valid = self.can_send(playback, count, seconds);
+        let send = ui.row().items_center().gap(6).children(|ui| {
+            if count > MAX_CHARS {
+                ui.text(format_args!("{count}/{MAX_CHARS}"))
+                    .text_sm()
+                    .muted();
+            }
+            if let Some(ok) = self.sent {
+                ui.text(if ok { "已发送" } else { "发送失败" }).text_sm();
+            }
+            ui.button(if sending { "发送中…" } else { "发送" })
+                .primary()
+                .small()
+                .loading(sending)
+                .disabled(!valid)
+                .response()
+        });
         self.active = focused || send.pressed();
         if (send.clicked() || submitted) && valid {
-            let client = Arc::clone(client);
-            let cid = source.cid;
             let bvid = source.bvid.clone();
             let message = message.replace(['\n', '\r'], " ");
             self.sent = None;
-            self.post = Some(Job::new(ui, async move {
-                client.account_uid().ok() == account
-                    && client
-                        .post_danmaku(cid, &bvid, &message, seconds)
-                        .await
-                        .is_ok()
-            }));
+            self.post.request(ui, client, |client| async move {
+                if Some(client.account_uid()?) != account {
+                    return Err(ApiError::InvalidResponse("登录状态已改变".into()));
+                }
+                match playback {
+                    Playback::Live(room) => client.post_live_danmaku(room, &message).await,
+                    Playback::Video(_, cid) => {
+                        client.post_danmaku(cid, &bvid, &message, seconds).await
+                    }
+                    Playback::None => Err(ApiError::InvalidResponse("当前播放不支持弹幕".into())),
+                }
+            });
             ui.request_repaint();
         }
     }
@@ -1040,11 +988,7 @@ mod tests {
         likes: u32,
         liked: bool,
     ) -> (Like, std::sync::mpsc::Sender<Result<(), ApiError>>) {
-        let (tx, result) = std::sync::mpsc::channel();
-        let job = Job {
-            result,
-            task: tokio::spawn(std::future::pending()),
-        };
+        let (tx, job) = Job::controlled();
         (
             Like {
                 id,
@@ -1275,34 +1219,151 @@ mod tests {
         assert_eq!(timed.caption(4.), None);
     }
 
+    fn position(seconds: f64, seek: u64) -> PlayerStatus {
+        PlayerStatus {
+            time_pos: seconds,
+            seek_id: seek,
+            ..PlayerStatus::default()
+        }
+    }
+
     #[test]
-    fn loads_current_first_preserves_cross_boundary_items_and_evicts_on_seek() {
+    fn segment_request_survives_a_boundary_but_leaves_with_its_playback_window() {
+        let mut feed = Feed {
+            segment: Resource::ready(1, vec![item(359.)]),
+            ..Feed::default()
+        };
+        feed.video_window(&position(361., 0), 8.);
+        assert_eq!(feed.segment.key(), Some(&1));
+        feed.video_window(&position(369., 0), 8.);
+        assert!(feed.segment.key().is_none());
+        assert!(feed.segment.value().is_none());
+    }
+
+    #[test]
+    fn loads_current_first_and_preserves_only_active_cross_boundary_messages() {
         let mut timed = Timed::default();
-        let feed = &mut timed.feed;
-        assert_eq!(feed.next_segment(360.), Some(2));
-        feed.insert(2, vec![item(360.), item(362.)]);
-        assert_eq!(feed.next_segment(361.), Some(1));
-        feed.insert(1, vec![item(353.), item(359.)]);
-        assert_eq!(feed.next_segment(361.), None);
-        assert_eq!(feed.next_segment(719.), Some(3));
-        feed.failed.push(3);
-        assert_eq!(feed.next_segment(719.), None);
+        assert_eq!(timed.feed.video_window(&position(360., 0), 8.), [2, 1, 2]);
+        timed.feed.insert(2, vec![item(360.), item(362.)]);
+        timed.feed.insert(1, vec![item(353.), item(359.)]);
+        timed.feed.video_window(&position(361., 0), 8.);
         assert_eq!(
             timed.visible(361.).1.map(|d| d.time).collect::<Vec<_>>(),
             [359., 360.]
         );
-        assert_eq!(timed.visible(353.).1.count(), 1);
-        timed.feed.window(8);
-        assert!(timed.feed.items.is_empty());
-        assert!(timed.feed.failed.is_empty());
-        assert_eq!(timed.feed.next_segment(361.), Some(2));
+        assert_eq!(timed.feed.messages.scrolling.len(), 3);
+        let batch = timed.visible(361.).0;
+        timed.feed.video_window(&position(368., 0), 8.);
+        assert_eq!(timed.feed.fetched, [2]);
+        assert_eq!(timed.feed.messages.scrolling.len(), 1);
+        assert_ne!(timed.visible(368.).0, batch);
+        assert_eq!(timed.feed.video_window(&position(705., 0), 8.), [2, 2, 3]);
+        assert!(timed.feed.messages.scrolling.is_empty());
+        timed.feed.insert(3, vec![item(720.)]);
+        timed.feed.video_window(&position(721., 0), 8.);
+        assert_eq!(timed.feed.fetched, [2, 3]);
+        assert_eq!(timed.visible(721.).1.count(), 1);
+    }
+
+    #[test]
+    fn only_rewind_invalidates_the_current_segment() {
+        let mut timed = Timed::fixture([item(10.), item(80.)]);
+        timed.feed.video_window(&position(20., 0), 8.);
+        assert_eq!(timed.feed.messages.scrolling.len(), 1);
+        timed.feed.video_window(&position(19.9, 0), 8.);
+        timed.feed.video_window(&position(70., 1), 8.);
+        assert_eq!(timed.feed.fetched, [1]);
+        let next = timed.feed.video_window(&position(10., 2), 8.);
+        assert_eq!(next[0], 1);
+        assert!(timed.feed.fetched.is_empty());
+        assert!(timed.feed.messages.scrolling.is_empty());
+        timed.feed.insert(1, vec![item(10.), item(80.)]);
+        assert_eq!(timed.visible(10.).1.count(), 1);
+        timed.feed.video_window(&position(3000., 3), 8.);
+        assert!(timed.feed.messages.scrolling.is_empty());
+        assert!(timed.feed.fetched.is_empty());
+    }
+
+    #[test]
+    fn two_hours_of_playback_keep_only_active_and_upcoming_messages() {
+        let mut timed = Timed::default();
+        let mut fetched = 0;
+        let mut peak = 0;
+        for second in 0..7200 {
+            let status = PlayerStatus {
+                duration: 7200.,
+                ..position(f64::from(second), 0)
+            };
+            let feed = &mut timed.feed;
+            for segment in feed.video_window(&status, 8.) {
+                if !feed.fetched.contains(&segment) {
+                    fetched += 1;
+                    let start = f64::from(segment - 1) * SEGMENT;
+                    feed.insert(
+                        segment,
+                        (0..3600)
+                            .map(|i| item(start + f64::from(i) / 10.))
+                            .collect(),
+                    );
+                }
+            }
+            let queue = &feed.messages.scrolling;
+            assert!(
+                queue
+                    .front()
+                    .is_none_or(|item| item.time > status.time_pos - 8.)
+            );
+            peak = peak.max(queue.len());
+        }
+        assert_eq!(fetched, 20);
+        assert_eq!(peak, 3829);
+        assert_eq!(timed.feed.messages.scrolling.len(), 89);
+        timed.composer.draft = "待发送".into();
+        timed.toggle_danmaku();
+        assert!(timed.feed.fetched.is_empty());
+        assert_eq!(timed.feed.messages.scrolling.capacity(), 0);
+        assert_eq!(timed.composer.draft, "待发送");
+    }
+
+    #[test]
+    fn expires_each_mode_at_its_own_deadline_and_keeps_future_messages() {
+        let mut timed = Timed::fixture([
+            item(1.),
+            Danmaku {
+                mode: DanmakuMode::Top,
+                ..item(2.)
+            },
+            Danmaku {
+                mode: DanmakuMode::Bottom,
+                ..item(3.)
+            },
+            Danmaku {
+                mode: DanmakuMode::Reverse,
+                ..item(4.)
+            },
+            item(300.),
+        ]);
+        let batch = timed.visible(5.).0;
+        timed.feed.video_window(&position(6., 0), 8.);
+        assert_eq!(timed.feed.messages.fixed.len(), 1);
+        assert_eq!(timed.feed.messages.scrolling.len(), 3);
+        assert_eq!(timed.visible(6.).0, batch);
+        timed.feed.video_window(&position(12., 0), 8.);
+        assert!(timed.feed.messages.fixed.is_empty());
+        assert_eq!(timed.feed.messages.scrolling.len(), 1);
+        assert_eq!(timed.feed.messages.scrolling[0].time, 300.);
+        assert_eq!(timed.feed.fetched, [1]);
     }
 
     #[test]
     fn changing_scroll_speed_does_not_shorten_fixed_messages() {
-        let mut timed = Timed::default();
-        timed.feed.items = vec![item(0.), item(0.)];
-        timed.feed.items[1].mode = DanmakuMode::Top;
+        let mut timed = Timed::fixture([
+            item(0.),
+            Danmaku {
+                mode: DanmakuMode::Top,
+                ..item(0.)
+            },
+        ]);
         timed.scroll_seconds = 2.;
         assert_eq!(
             timed.visible(3.).1.map(|d| d.mode).collect::<Vec<_>>(),
@@ -1314,17 +1375,17 @@ mod tests {
 
     #[test]
     fn density_never_shortens_the_visible_time_window() {
-        let mut timed = Timed::default();
-        timed.feed.items = (0..=500).map(|i| item(i as f64 / 500.)).collect();
+        let mut timed =
+            Timed::fixture((0..=500).map(|i| item(i as f64 / 500.)).collect::<Vec<_>>());
         assert_eq!(timed.visible(2.).1.count(), 501);
         assert_eq!(timed.visible(2.).1.next().map(|d| d.time), Some(0.));
         assert_eq!(timed.visible(8.).1.count(), 500);
         assert_eq!(timed.visible(9.).1.count(), 0);
         assert_eq!(timed.visible(f64::NAN).1.count(), 0);
-        timed.danmaku = false;
+        timed.toggle_danmaku();
         assert_eq!(timed.visible(2.).1.count(), 0);
-        assert!(!displayable(DanmakuMode::Advanced));
-        assert!(!displayable(DanmakuMode::Code));
+        assert!(lifetime(DanmakuMode::Advanced, 8.).is_none());
+        assert!(lifetime(DanmakuMode::Code, 8.).is_none());
     }
 
     #[test]
@@ -1342,16 +1403,18 @@ mod tests {
         let video = Playback::from_source(&source, &Target::Episode(3));
         timed.switch(video);
         timed.composer.draft = "待发送".into();
-        timed.languages = Load::Failed;
+        timed.languages = Load::Failed(ApiError::InvalidResponse(String::new()));
         timed.switch(video);
         assert_eq!(timed.composer.draft, "待发送");
         timed.switch(Playback::Video(1, 4));
         assert!(timed.composer.draft.is_empty());
         assert!(matches!(timed.languages, Load::Idle));
         timed.switch(Playback::Live(1));
-        timed.feed.items.push(item(8.));
+        timed.feed.messages.scrolling.push_back(item(8.));
+        timed.composer.draft = "直播间草稿".into();
         timed.switch(Playback::Live(2));
-        assert!(timed.feed.items.is_empty());
+        assert!(timed.feed.messages.scrolling.is_empty());
+        assert!(timed.composer.draft.is_empty());
         assert!(timed.subtitles && !timed.danmaku);
         assert!(matches!(
             Playback::from_source(&source, &Target::Local(String::new())),
@@ -1359,25 +1422,74 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn live_inbox_uses_playback_time_and_caps_history() {
-        let (tx, mut rx) = mpsc::channel(1);
+    fn live_fixture() -> (Live, std::sync::mpsc::SyncSender<(Instant, LiveDanmaku)>) {
+        let (tx, stream) = Stream::fixture(LIVE_INBOX_CAPACITY, Job::pending());
+        let live = Live {
+            stream,
+            last_time: None,
+        };
+        (live, tx)
+    }
+
+    #[tokio::test]
+    async fn live_discards_stale_input_and_limits_queued_messages_while_paused() {
+        let (mut live, tx) = live_fixture();
+        let mut messages = Messages::default();
         let message = LiveDanmaku {
             text: "直播".into(),
             mode: DanmakuMode::Top,
             font_size: 20,
             color: 12,
         };
-        assert!(tx.try_send((Instant::now(), message)).is_ok());
-        let mut items = vec![item(1.); MAX_LIVE];
-        assert_eq!(Feed::drain_live(&mut items, &mut rx, 9.), 1);
-        assert_eq!(items.len(), MAX_LIVE);
-        assert_eq!(
-            items.last().map(|d| (d.time, d.text.as_str(), d.color)),
-            Some((9., "直播", 12))
-        );
-        assert_eq!(Feed::drain_live(&mut items, &mut rx, 0.), MAX_LIVE);
-        assert!(items.is_empty());
+        let stale = Instant::now() - std::time::Duration::from_secs(5);
+        assert!(tx.try_send((stale, message.clone())).is_ok());
+        assert!(tx.try_send((Instant::now(), message.clone())).is_ok());
+        live.drain(&mut messages, 9., 8.);
+        assert_eq!(messages.fixed.len(), 1);
+        assert_eq!(messages.fixed[0].time, 9.);
+        for _ in 0..LIVE_INBOX_CAPACITY {
+            assert!(tx.try_send((Instant::now(), message.clone())).is_ok());
+            live.drain(&mut messages, 9., 8.);
+        }
+        assert_eq!(messages.fixed.len(), 1);
+        assert!(tx.try_send((Instant::now(), message)).is_err());
+        live.drain(&mut messages, 10., 8.);
+        assert_eq!(messages.fixed.len(), LIVE_INBOX_CAPACITY + 1);
+        live.drain(&mut messages, 13., 8.);
+        assert_eq!(messages.fixed.len(), LIVE_INBOX_CAPACITY);
+        live.drain(&mut messages, 14., 8.);
+        assert!(messages.fixed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn switching_live_quality_restarts_the_timeline_without_rejoining() {
+        let mut timed = Timed::default();
+        timed.switch(Playback::Live(12));
+        timed.composer.draft = "待发送".into();
+        timed.feed.messages.scrolling.push_back(item(4.));
+        let (live, tx) = live_fixture();
+        timed.feed.live = Some(live);
+        let message = |text: &str| {
+            (
+                Instant::now(),
+                LiveDanmaku {
+                    text: text.into(),
+                    mode: DanmakuMode::Scroll,
+                    font_size: 25,
+                    color: 0xffffff,
+                },
+            )
+        };
+        assert!(tx.try_send(message("旧消息")).is_ok());
+        let previous = timed.visible(4.).0;
+        timed.restart_live_clock();
+        assert!(timed.feed.messages.scrolling.is_empty());
+        assert!(timed.visible(0.).0 != previous);
+        assert_eq!(timed.composer.draft, "待发送");
+        assert!(tx.try_send(message("新消息")).is_ok());
+        let live = timed.feed.live.as_mut().expect("still subscribed");
+        live.drain(&mut timed.feed.messages, 0., 8.);
+        assert_eq!(timed.feed.messages.scrolling[0].text, "新消息");
     }
 
     #[test]
@@ -1439,20 +1551,108 @@ mod tests {
     }
 
     #[test]
-    fn validates_send_and_keeps_failed_drafts() {
+    fn live_composer_is_visible_when_logged_out_and_can_focus_after_login() -> anyhow::Result<()> {
+        struct LiveBar(Timed, Arc<Client>, bool, Source);
+        impl cpui::App for LiveBar {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if ui.shortcut_pressed(cpui::Shortcut::new('/')) {
+                    self.0.focus_composer(ui, &self.1);
+                }
+                if self.2 {
+                    self.0.bar(
+                        ui,
+                        &mut Style::default(),
+                        Some((&self.1, &self.3, f64::NAN)),
+                    );
+                } else {
+                    self.0.composer_row(ui, &self.1, &self.3, f64::NAN);
+                }
+            }
+        }
+        for (width, inline) in [(320., false), (960., true)] {
+            let source = crate::source::live_source(
+                42,
+                rigili_bilibili::LivePlayback {
+                    urls: vec!["https://live.invalid/stream".into()],
+                    ..Default::default()
+                },
+            )
+            .map_err(anyhow::Error::msg)?;
+            assert!(!Playback::Live(7).matches_source(&source));
+            let mut app = LiveBar(
+                Timed::default(),
+                Arc::new(Client::with_data_dir(None)?),
+                inline,
+                source,
+            );
+            app.0.switch(Playback::Live(42));
+            let mut ctx = cpui::Context::new(crate::theme());
+            let mut screen = cpui::Offscreen::new(width, 64., 1.)?;
+            ctx.frame(&mut screen, &mut app);
+            let tree = ctx.accessibility();
+            assert!(tree.nodes.iter().any(|(_, node)| {
+                node.placeholder() == Some("登录后可发送直播弹幕") && node.is_disabled()
+            }));
+            app.1.set_cookies([("DedeUserID".into(), "42".into())]);
+            ctx.input.push_shortcut(cpui::Shortcut::new('/'));
+            ctx.frame(&mut screen, &mut app);
+            ctx.input.text = "直播测试".into();
+            ctx.frame(&mut screen, &mut app);
+            ctx.frame(&mut screen, &mut app);
+            let tree = ctx.accessibility();
+            assert!(
+                tree.nodes.iter().any(|(id, node)| {
+                    *id == tree.focus && node.value() == Some("直播测试")
+                })
+            );
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, node)| { node.label() == Some("发送") && !node.is_disabled() })
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validates_live_and_video_danmaku_before_sending() {
         let mut composer = Composer {
             draft: "弹".repeat(MAX_CHARS),
             ..Composer::default()
         };
-        assert!(!composer.can_send(1, 0.));
+        let video = Playback::Video(1, 2);
+        let live = Playback::Live(1);
+        assert!(!composer.can_send(video, 1, 0.));
+        assert!(!composer.can_send(live, 1, 0.));
         composer.account = Some(1);
-        assert!(!composer.can_send(0, 0.));
-        assert!(!composer.can_send(MAX_CHARS + 1, 0.));
-        assert!(!composer.can_send(1, f64::NAN));
-        assert!(composer.can_send(composer.draft.chars().count(), 0.));
-        composer.finish(false);
-        assert!(!composer.draft.is_empty());
-        composer.finish(true);
-        assert!(composer.draft.is_empty());
+        for playback in [live, video] {
+            assert!(!composer.can_send(playback, 0, 0.));
+            assert!(!composer.can_send(playback, MAX_CHARS + 1, 0.));
+            assert!(composer.can_send(playback, composer.draft.chars().count(), 0.));
+        }
+        assert!(!composer.can_send(video, 1, f64::NAN));
+        assert!(composer.can_send(live, 1, f64::NAN));
+        assert!(!composer.can_send(Playback::Live(0), 1, 0.));
+        assert!(!composer.can_send(Playback::None, 1, 0.));
+    }
+
+    #[tokio::test]
+    async fn live_composer_waits_for_ack_and_keeps_failed_drafts() {
+        let mut timed = Timed::default();
+        timed.switch(Playback::Live(42));
+        timed.composer.account = Some(1);
+        timed.composer.draft = "待发送".into();
+        for ack in [Err(ApiError::InvalidResponse(String::new())), Ok(())] {
+            let ok = ack.is_ok();
+            let (tx, post) = ApiAction::controlled();
+            timed.composer.post = post;
+            assert!(!timed.composer.can_send(timed.playback, 3, 0.));
+            assert!(timed.composer.poll().is_none());
+            assert!(tx.send(ack).is_ok());
+            assert_eq!(timed.composer.poll().map(|v| v.is_ok()), Some(ok));
+            assert_eq!(timed.composer.sent, Some(ok));
+            assert_eq!(timed.composer.draft.is_empty(), ok);
+            assert!(!timed.composer.post.is_pending());
+        }
     }
 }

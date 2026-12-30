@@ -955,10 +955,6 @@ impl Comments {
         self.navigating || self.viewer.is_some()
     }
 
-    pub(crate) fn handles_back(&self) -> bool {
-        self.navigating() || self.thread.is_some()
-    }
-
     pub(crate) fn preview_open(&self, ui: &Ui<'_>) -> bool {
         self.viewer.is_some() && ui.is_dialog_open(("comment-picture", self.aid))
     }

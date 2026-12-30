@@ -14,6 +14,7 @@ pub(crate) const PAINT_TAG: u32 = 1;
 
 pub(crate) struct VideoResponse {
     pub(crate) fullscreen: bool,
+    pub(crate) toggle_playback: bool,
     pub(crate) like: Option<(u64, u32)>,
 }
 
@@ -104,6 +105,10 @@ impl Video {
         self.frame.is_some() || self.surface.as_ref().is_some_and(Surface::has_frame)
     }
 
+    pub(crate) fn accelerating(&self) -> bool {
+        self.hold.as_ref().is_some_and(|hold| hold.active)
+    }
+
     pub(crate) fn dragging_caption(&self) -> bool {
         matches!(self.gesture, CaptionGesture::Drag { .. })
     }
@@ -173,10 +178,12 @@ impl Video {
             && style.opacity > 0.
             && seconds.is_finite()
             && status.video_size.is_some()
-            && matches!(
-                status.phase,
-                PlaybackPhase::Playing | PlaybackPhase::Buffering
-            );
+            && match status.phase {
+                PlaybackPhase::Playing | PlaybackPhase::Buffering => true,
+                PlaybackPhase::Ended => !timed.is_live() && status.error.is_none(),
+                _ => false,
+            };
+        let was_animating = self.cpu_danmaku && self.danmaku.animating();
         if enabled {
             self.danmaku.advance(status, Instant::now());
         } else {
@@ -199,7 +206,7 @@ impl Video {
             && (self.surface.is_none() || caption.is_some() || self.cpu_danmaku))
             || caption_changed
             || self.style_key != style_key
-            || (self.cpu_danmaku && self.danmaku.animating())
+            || was_animating
         {
             self.revision = self.revision.wrapping_add(1);
         }
@@ -281,8 +288,10 @@ impl Video {
                 );
             }
         }
-        let pressed =
-            interactive && ui.shortcut_pressed(Shortcut::new(Key::Right)) && status.duration > 0.;
+        let pressed = interactive
+            && !timed.is_live()
+            && ui.shortcut_pressed(Shortcut::new(Key::Right))
+            && status.duration > 0.;
         let down = self.surface.as_ref().is_some_and(Surface::right_down);
         match right_key(
             &mut self.hold,
@@ -304,11 +313,9 @@ impl Video {
             50
         };
         ui.request_repaint_after(Duration::from_millis(delay));
-        if video_input && response.clicked() && !response.double_clicked() {
-            player.toggle_pause();
-        }
         VideoResponse {
             fullscreen: video_input && response.double_clicked(),
+            toggle_playback: video_input && response.clicked() && !response.double_clicked(),
             like,
         }
     }
@@ -582,27 +589,37 @@ mod tests {
 
     #[test]
     fn short_press_seeks_hold_restores_and_focus_loss_cancels() {
-        let mut hold = None;
+        let mut video = Video::default();
         let start = Instant::now();
         let mut key = |ms, press, down, focus| {
-            right_key(
-                &mut hold,
+            let effect = right_key(
+                &mut video.hold,
                 start + Duration::from_millis(ms),
                 press,
                 down,
                 focus,
                 1.5,
-            )
+            );
+            (effect, video.accelerating())
         };
-        assert_eq!(key(0, true, true, true), None);
-        assert_eq!(key(90, false, false, true), Some(Effect::Seek));
-        assert_eq!(key(100, true, true, true), None);
-        assert_eq!(key(349, true, true, true), None);
-        assert_eq!(key(350, false, true, true), Some(Effect::Speed(4.)));
-        assert_eq!(key(380, true, true, true), None);
-        assert_eq!(key(420, false, false, true), Some(Effect::Speed(1.5)));
-        assert_eq!(key(500, true, true, true), None);
-        assert_eq!(key(510, false, false, false), None);
+        assert_eq!(key(0, true, true, true), (None, false));
+        assert_eq!(key(90, false, false, true), (Some(Effect::Seek), false));
+        assert_eq!(key(100, true, true, true), (None, false));
+        assert_eq!(key(349, true, true, true), (None, false));
+        assert_eq!(key(350, false, true, true), (Some(Effect::Speed(4.)), true));
+        assert_eq!(key(380, true, true, true), (None, true));
+        assert_eq!(
+            key(420, false, false, true),
+            (Some(Effect::Speed(1.5)), false)
+        );
+        assert_eq!(key(500, true, true, true), (None, false));
+        assert_eq!(key(510, false, false, false), (None, false));
+        assert_eq!(key(600, true, true, true), (None, false));
+        assert_eq!(key(850, false, true, true), (Some(Effect::Speed(4.)), true));
+        assert_eq!(
+            key(860, false, true, false),
+            (Some(Effect::Speed(1.5)), false)
+        );
     }
 
     #[test]

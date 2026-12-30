@@ -5,19 +5,21 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use tokio::sync::mpsc::UnboundedSender;
-use tokio_tungstenite::connect_async;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::{WebSocketStream, connect_async};
 
-use crate::http::USER_AGENT;
-use crate::{ApiError, Client, DanmakuMode, LiveDanmaku, LivePlayUrl, LiveRoom};
+use crate::http::{USER_AGENT, login_required, unix_timestamp};
+use crate::{ApiError, Client, DanmakuMode, LiveDanmaku, LivePlayUrl, LivePlayback, LiveRoom};
 
 const LIST_URL: &str = "https://api.live.bilibili.com/room/v1/Area/getRoomList";
 const PLAY_URL: &str = "https://api.live.bilibili.com/room/v1/Room/playUrl";
 const ROOM_INFO_URL: &str = "https://api.live.bilibili.com/room/v1/Room/get_info";
 const DANMAKU_INFO_URL: &str = "https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo";
+const SEND_URL: &str = "https://api.live.bilibili.com/msg/send";
+const LIVE_ORIGIN: &str = "https://live.bilibili.com";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
@@ -43,49 +45,104 @@ impl Client {
         .await
     }
 
-    pub async fn live_play_url(&self, room_id: u64) -> Result<String, ApiError> {
-        let playurl: LivePlayUrl = self
-            .get_json(
-                PLAY_URL,
-                &[
-                    ("cid", room_id.to_string()),
-                    ("platform", "web".into()),
-                    ("qn", "10000".into()),
-                ],
-            )
-            .await?;
-
-        playurl
-            .durl
-            .into_iter()
-            .map(|stream| stream.url)
-            .find(|url| !url.is_empty())
-            .ok_or_else(|| ApiError::InvalidResponse("该直播间没有可用的播放地址".into()))
+    pub async fn live_playback(&self, room_id: u64, qn: u32) -> Result<LivePlayback, ApiError> {
+        self.get_json::<LivePlayUrl>(PLAY_URL, &play_params(room_id, qn))
+            .await?
+            .playback()
     }
 
-    /// Keeps a live room's real-time comments flowing into the sender until
-    /// the receiver is dropped or the client is torn down.
+    pub async fn post_live_danmaku(&self, room_id: u64, text: &str) -> Result<(), ApiError> {
+        if room_id == 0 || text.trim().is_empty() {
+            return Err(ApiError::InvalidResponse("直播间或弹幕内容无效".into()));
+        }
+        let cookies = self.cookie_values();
+        if cookies.get("SESSDATA").is_none_or(|value| value.is_empty()) {
+            return Err(login_required());
+        }
+        let csrf = cookies
+            .get("bili_jct")
+            .filter(|v| !v.is_empty())
+            .ok_or_else(login_required)?;
+        let form = danmaku_form(room_id, text.trim(), csrf, unix_timestamp());
+        let body = self
+            .post_form_once(
+                SEND_URL,
+                LIVE_ORIGIN,
+                &format!("{LIVE_ORIGIN}/{room_id}"),
+                &form,
+            )
+            .await?;
+        self.check_live_ack(&body)
+    }
+
+    fn check_live_ack(&self, body: &str) -> Result<(), ApiError> {
+        #[derive(Deserialize)]
+        struct Ack {
+            code: i64,
+            message: Option<String>,
+            msg: Option<String>,
+        }
+        let ack: Ack = serde_json::from_str(body)
+            .map_err(|_| ApiError::InvalidResponse("无法确认直播弹幕发送结果".into()))?;
+        if ack.code == 0 {
+            if [ack.message, ack.msg]
+                .into_iter()
+                .flatten()
+                .any(|s| !matches!(s.trim(), "" | "0" | "ok" | "success"))
+            {
+                return Err(ApiError::Live("直播弹幕未获确认".into()));
+            }
+            return Ok(());
+        }
+        let message = match ack.code {
+            -101 => "账号未登录",
+            -111 => "登录凭据已失效",
+            10031 => "发送过于频繁",
+            1003212 => "直播弹幕超过长度限制",
+            _ => "直播弹幕发送失败",
+        };
+        self.check_code(ack.code, message.into())
+    }
+
+    /// Delivers nonempty batches until the callback returns false or the future is dropped.
     pub async fn watch_live_danmaku(
         self: Arc<Self>,
         room_id: u64,
-        sender: UnboundedSender<Vec<LiveDanmaku>>,
+        on_message: impl Fn(Vec<LiveDanmaku>) -> bool + Send + Sync,
     ) -> Result<(), ApiError> {
         loop {
-            if sender.is_closed() {
-                return Ok(());
-            }
-            match stream_live_danmaku(&self, room_id, &sender).await {
+            match stream_live_danmaku(&self, room_id, &on_message).await {
                 Ok(()) => return Ok(()),
                 Err(error) => {
                     rigili_monitor::monitor!("live", "danmaku {room_id}: {error}, reconnecting")
                 }
             }
-            if sender.is_closed() {
-                return Ok(());
-            }
             tokio::time::sleep(RECONNECT_DELAY).await;
         }
     }
+}
+
+fn play_params(room_id: u64, qn: u32) -> [(&'static str, String); 3] {
+    let key = if matches!(qn, 2..=4) { "quality" } else { "qn" };
+    [
+        ("cid", room_id.to_string()),
+        ("platform", "web".into()),
+        (key, qn.to_string()),
+    ]
+}
+
+fn danmaku_form(room_id: u64, text: &str, csrf: &str, now: u64) -> [(&'static str, String); 9] {
+    [
+        ("roomid", room_id.to_string()),
+        ("msg", text.to_owned()),
+        ("rnd", now.to_string()),
+        ("color", "16777215".into()),
+        ("fontsize", "25".into()),
+        ("mode", "1".into()),
+        ("bubble", "0".into()),
+        ("csrf", csrf.to_owned()),
+        ("csrf_token", csrf.to_owned()),
+    ]
 }
 
 #[derive(Deserialize)]
@@ -115,7 +172,7 @@ struct LiveDanmakuHost {
 async fn stream_live_danmaku(
     client: &Arc<Client>,
     room_id: u64,
-    sender: &UnboundedSender<Vec<LiveDanmaku>>,
+    on_message: &(impl Fn(Vec<LiveDanmaku>) -> bool + Sync),
 ) -> Result<(), ApiError> {
     let real_id = match client
         .get_json::<LiveRoomData>(ROOM_INFO_URL, &[("room_id", room_id.to_string())])
@@ -150,7 +207,7 @@ async fn stream_live_danmaku(
         for url in host_urls(host) {
             match connect(&url, &cookies, real_id).await {
                 Ok(mut socket) => {
-                    return run_socket(&mut socket, &info.token, uid, &buvid, real_id, sender)
+                    return run_socket(&mut socket, &info.token, uid, &buvid, real_id, on_message)
                         .await;
                 }
                 Err(error) => {
@@ -176,8 +233,7 @@ fn host_urls(host: &LiveDanmakuHost) -> Vec<String> {
     urls
 }
 
-type Socket =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type Socket = WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn connect(
     url: &str,
@@ -189,10 +245,7 @@ async fn connect(
         .map_err(|error| ApiError::Live(error.to_string()))?;
     let headers = request.headers_mut();
     headers.insert("User-Agent", HeaderValue::from_static(USER_AGENT));
-    headers.insert(
-        "Origin",
-        HeaderValue::from_static("https://live.bilibili.com"),
-    );
+    headers.insert("Origin", HeaderValue::from_static(LIVE_ORIGIN));
     if let Ok(referer) = HeaderValue::from_str(&format!("https://live.bilibili.com/{room_id}")) {
         headers.insert("Referer", referer);
     }
@@ -215,12 +268,12 @@ async fn connect(
 }
 
 async fn run_socket(
-    socket: &mut Socket,
+    socket: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
     token: &str,
     uid: u64,
     buvid: &str,
     room_id: u64,
-    sender: &UnboundedSender<Vec<LiveDanmaku>>,
+    on_message: &(impl Fn(Vec<LiveDanmaku>) -> bool + Sync),
 ) -> Result<(), ApiError> {
     let auth = serde_json::json!({
         "uid": uid,
@@ -244,9 +297,6 @@ async fn run_socket(
     loop {
         tokio::select! {
             _ = heartbeat.tick() => {
-                if sender.is_closed() {
-                    return Ok(());
-                }
                 let packet = encode_packet(HEARTBEAT, b"");
                 socket
                     .send(Message::Binary(packet.into()))
@@ -257,26 +307,18 @@ async fn run_socket(
                 let message = message
                     .ok_or_else(|| ApiError::Live("弹幕连接已关闭".into()))?
                     .map_err(|error| ApiError::Live(error.to_string()))?;
+                let mut items = Vec::new();
                 match message {
-                    Message::Binary(bytes) => {
-                        let mut items = Vec::new();
-                        decode_packets(&bytes, &mut items);
-                        if !items.is_empty() && sender.send(items).is_err() {
-                            return Ok(());
-                        }
-                    }
-                    Message::Text(text) => {
-                        let mut items = Vec::new();
-                        parse_danmaku_json(text.as_str().as_bytes(), &mut items);
-                        if !items.is_empty() && sender.send(items).is_err() {
-                            return Ok(());
-                        }
-                    }
+                    Message::Binary(bytes) => decode_packets(&bytes, &mut items),
+                    Message::Text(text) => parse_danmaku_json(text.as_str().as_bytes(), &mut items),
                     Message::Ping(payload) => {
                         let _ = socket.send(Message::Pong(payload)).await;
                     }
                     Message::Close(_) => return Err(ApiError::Live("弹幕连接已关闭".into())),
                     _ => {}
+                }
+                if !items.is_empty() && !on_message(items) {
+                    return Ok(());
                 }
             }
         }
@@ -416,14 +458,207 @@ fn parse_danmaku_json(body: &[u8], out: &mut Vec<LiveDanmaku>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{LiveDanmakuHost, decode_packets, encode_packet, host_urls, parse_danmaku_json};
-    use crate::DanmakuMode;
+    use super::{
+        LiveDanmakuHost, danmaku_form, decode_packets, encode_packet, host_urls,
+        parse_danmaku_json, play_params,
+    };
+    use crate::{ApiError, Client, DanmakuMode, LivePlayUrl};
+
+    #[test]
+    fn switches_live_quality_using_the_protocol_reported_by_the_room() {
+        assert_eq!(
+            play_params(123, 10000),
+            [
+                ("cid", "123".into()),
+                ("platform", "web".into()),
+                ("qn", "10000".into()),
+            ]
+        );
+        assert_eq!(play_params(123, 250)[2], ("qn", "250".into()));
+        assert_eq!(play_params(123, 3)[2], ("quality", "3".into()));
+    }
+
+    #[test]
+    fn keeps_server_quality_and_alternates_separate_from_renditions() -> Result<(), ApiError> {
+        let play: LivePlayUrl = serde_json::from_str(
+            r#"{
+            "current_qn": "250", "current_quality": 3,
+            "accept_quality": ["10000", "400", 250, "400", "invalid"],
+            "quality_description": [{"qn":10000,"desc":" 原画 "},{"qn":"400","desc":"蓝光 60帧"},{"qn":30000,"desc":"不可用"}],
+            "durl": [{"url":"file:///secret"},{"url":""},{"url":"//a.invalid/live?sig=1%2F2"},
+                     {"url":"https://a.invalid/live?sig=1%2F2"},{"url":"https://b.invalid/live"}]
+        }"#,
+        )?;
+        let playback = play.playback()?;
+        assert_eq!(playback.current_qn, 250);
+        assert_eq!(
+            playback
+                .qualities
+                .iter()
+                .map(|q| (q.qn, q.label.as_str()))
+                .collect::<Vec<_>>(),
+            [(10000, "原画"), (400, "蓝光 60帧"), (250, "超清")]
+        );
+        assert_eq!(
+            playback.urls,
+            ["https://a.invalid/live?sig=1%2F2", "https://b.invalid/live"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn modern_live_tiers_take_precedence_over_legacy_aliases() -> Result<(), ApiError> {
+        let response: LivePlayUrl = serde_json::from_str(
+            r#"{
+            "current_qn":400, "current_quality":3, "accept_quality":["4","3","2"],
+            "quality_description":[{"qn":10000,"desc":"原画"},{"qn":400,"desc":"蓝光 60帧"},{"qn":250,"desc":"超清"},{"qn":150,"desc":"高清"}],
+            "durl":[{"url":"https://live.invalid/main"}]
+        }"#,
+        )?;
+        let playback = response.playback()?;
+        assert_eq!(playback.current_qn, 400);
+        assert_eq!(
+            playback.qualities.iter().map(|q| q.qn).collect::<Vec<_>>(),
+            [10000, 400, 250, 150]
+        );
+        assert_eq!(playback.qualities[1].label, "蓝光 60帧");
+        Ok(())
+    }
+
+    #[test]
+    fn live_playback_does_not_invent_a_requested_quality() -> Result<(), ApiError> {
+        let parse = |body| serde_json::from_str::<LivePlayUrl>(body)?.playback();
+        let mut playback = parse(
+            r#"{
+            "current_quality":3, "accept_quality":null,
+            "quality_description":[{"qn":4,"desc":"原画"},{"qn":2,"desc":"流畅"}],
+            "durl":[{"url":"https://live.invalid/main"}]
+        }"#,
+        )?;
+        assert_eq!(playback.current_qn, 3);
+        assert_eq!(playback.qualities.pop().expect("current").label, "高清");
+        let legacy = parse(
+            r#"{
+            "current_quality":4, "current_qn":10000, "accept_quality":["4","3","2"],
+            "durl":[{"url":"https://live.invalid/main"}]
+        }"#,
+        )?;
+        assert_eq!(legacy.current_qn, 4);
+        assert_eq!(legacy.qualities.len(), 3);
+        let playback = parse(r#"{"durl":[{"url":"https://live.invalid/main"}]}"#)?;
+        assert_eq!(playback.current_qn, 0);
+        assert!(playback.qualities.is_empty());
+        assert!(parse(r#"{"durl":null}"#).is_err());
+        assert!(parse(r#"{"durl":[{"url":null},{"url":"javascript:1"}]}"#).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn live_message_is_a_room_form_without_video_progress() {
+        let form = danmaku_form(123, "弹幕 & +", "fixture", 456);
+        let field = |key| {
+            form.iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(field("roomid"), Some("123"));
+        assert_eq!(field("rnd"), Some("456"));
+        assert_eq!(field("msg"), Some("弹幕 & +"));
+        assert_eq!(field("csrf"), Some("fixture"));
+        assert_eq!(field("csrf_token"), Some("fixture"));
+        assert_eq!(field("mode"), Some("1"));
+        assert_eq!(field("progress"), None);
+        assert_eq!(field("oid"), None);
+    }
+
+    #[tokio::test]
+    async fn live_message_requires_session_csrf_and_nonempty_text_before_dispatch()
+    -> Result<(), ApiError> {
+        for key in ["bili_jct", "SESSDATA"] {
+            let client = Client::with_data_dir(None)?;
+            client.set_cookies([(key.into(), "fixture".into())]);
+            let err = client
+                .post_live_danmaku(123, "test")
+                .await
+                .expect_err("missing credential");
+            assert!(err.is_login_required());
+        }
+        let client = Client::with_data_dir(None)?;
+        assert!(matches!(
+            client.post_live_danmaku(123, "  ").await,
+            Err(ApiError::InvalidResponse(_))
+        ));
+        assert!(matches!(
+            client.post_live_danmaku(0, "test").await,
+            Err(ApiError::InvalidResponse(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn live_ack_rejects_silent_denials_and_redacts_server_echoes() -> Result<(), ApiError> {
+        let client = Client::with_data_dir(None)?;
+        client.check_live_ack(r#"{"code":0,"message":"","msg":"","data":{"mode_info":{}}}"#)?;
+        for response in [
+            r#"{"code":0,"msg":"private"}"#,
+            r#"{"code":1003212,"message":"private"}"#,
+            r#"{"code":-400,"message":"private"}"#,
+            r#"{"code":"private"}"#,
+        ] {
+            let err = client.check_live_ack(response).expect_err("denied");
+            assert!(!err.to_string().contains("private"));
+        }
+        client.set_cookies([("SESSDATA".into(), "fixture".into())]);
+        assert!(
+            client
+                .check_live_ack(r#"{"code":-101}"#)
+                .expect_err("login")
+                .is_login_required()
+        );
+        assert!(!client.has_session());
+        Ok(())
+    }
 
     fn danmaku_json(mode: u64, size: u64, color: u64, text: &str) -> String {
         format!(
             r#"{{"cmd":"DANMU_MSG","info":[[0,{mode},{size},{color},0],"{}",[1,"name"],[]]}}"#,
             text
         )
+    }
+
+    #[tokio::test]
+    async fn live_callback_stops_the_socket_without_a_reconnect_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use futures_util::SinkExt;
+        use tokio_tungstenite::WebSocketStream;
+        use tokio_tungstenite::tungstenite::{Message, protocol::Role};
+
+        let (client, server) = tokio::io::duplex(4096);
+        let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        server
+            .send(Message::Text(r#"{"cmd":"SEND_GIFT"}"#.into()))
+            .await?;
+        let text = danmaku_json(1, 25, 0xffffff, "first");
+        server.send(Message::Text(text.into())).await?;
+        let binary = danmaku_json(5, 25, 0xffffff, "second");
+        server
+            .send(Message::Binary(encode_packet(5, binary.as_bytes()).into()))
+            .await?;
+        server.send(Message::Close(None)).await?;
+
+        let batches = AtomicUsize::new(0);
+        super::run_socket(&mut client, "", 0, "", 1, &|items| {
+            let index = batches.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].text, ["first", "second"][index]);
+            index == 0
+        })
+        .await?;
+        assert_eq!(batches.into_inner(), 2);
+        Ok(())
     }
 
     #[test]

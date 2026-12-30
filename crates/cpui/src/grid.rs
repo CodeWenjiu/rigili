@@ -3181,6 +3181,7 @@ mod tests {
         let clicked = ctx.frame(&mut screen, &mut app);
         assert_eq!(clicked.open_windows.len(), 1);
         assert_eq!(clicked.open_windows[0].0, app.windows.player);
+        assert!(clicked.open_windows[0].1.fullscreen);
         assert!(app.playback.has_tab());
         ctx.set_windows(Window::MAIN, &[Window::MAIN, app.windows.player]);
         ctx.input.pointer = None;
@@ -3199,6 +3200,7 @@ mod tests {
         other.input.push_shortcut(Shortcut::new('s'));
         let output = other.frame(&mut screen, &mut app);
         assert_eq!(output.open_windows[0].0, Window::MAIN);
+        assert!(!output.open_windows[0].1.fullscreen);
         assert!(!output.request_close && app.playback.has_tab());
         other.input.push_shortcut(Shortcut::new('w').ctrl());
         assert!(!other.frame(&mut screen, &mut app).request_close);
