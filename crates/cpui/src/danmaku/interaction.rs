@@ -451,8 +451,12 @@ mod tests {
     }
 
     #[test]
-    fn pinned_lane_stays_reserved_until_release() -> anyhow::Result<()> {
-        let mut app = Probe::new(vec![message(1, 0.), message(2, 5.), message(3, 10.)]);
+    fn pinned_lane_stays_reserved_only_for_the_same_group_until_release() -> anyhow::Result<()> {
+        let fixed = Danmaku {
+            mode: DanmakuMode::Top,
+            ..message(4, 8.)
+        };
+        let mut app = Probe::new(vec![message(1, 0.), message(2, 5.), fixed, message(3, 10.)]);
         let mut ctx = cpui::Context::new(crate::theme());
         let mut screen = cpui::Offscreen::new(664., 54., 1.)?;
         app.scene.seconds = 4.;
@@ -463,7 +467,8 @@ mod tests {
         app.scene.seconds = 9.;
         ctx.frame(&mut screen, &mut app);
         assert!(app.scene.pinned());
-        assert_eq!(app.scene.active.len(), 1);
+        assert_eq!(app.scene.active.len(), 2);
+        assert_eq!(app.scene.active[1].id, 4);
         ctx.input.pointer = None;
         ctx.frame(&mut screen, &mut app);
         app.scene.seconds = 10.;
@@ -474,7 +479,7 @@ mod tests {
                 .iter()
                 .map(|item| item.id)
                 .collect::<Vec<_>>(),
-            [1, 3]
+            [1, 4, 3]
         );
         Ok(())
     }

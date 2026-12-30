@@ -137,9 +137,9 @@ impl Layout {
         measure: impl FnOnce() -> f32,
     ) -> Option<Item> {
         let width = LazyCell::new(measure);
-        let duration = match item.mode {
-            DanmakuMode::Scroll | DanmakuMode::Reverse => self.duration,
-            DanmakuMode::Top | DanmakuMode::Bottom => FIXED_SECONDS,
+        let (duration, scrolling) = match item.mode {
+            DanmakuMode::Scroll | DanmakuMode::Reverse => (self.duration, true),
+            DanmakuMode::Top | DanmakuMode::Bottom => (FIXED_SECONDS, false),
             _ => return None,
         };
         let inset = (self.line - self.font * raster::LINE_HEIGHT) * 0.5;
@@ -155,7 +155,8 @@ impl Layout {
             })
             .find(|&top| {
                 !active.iter().any(|old| {
-                    (old.top - top).abs() < self.line - 0.01
+                    old.scrolling() == scrolling
+                        && (old.top - top).abs() < self.line - 0.01
                         && old.conflicts(item, self.width, || *width)
                 })
             })?;
@@ -207,6 +208,8 @@ impl Scene {
             self.source = Some(source);
             self.layout = None;
             self.clock.anchor(time, speed, playing, now);
+        } else if status.phase == PlaybackPhase::Ended {
+            self.clock.anchor(time, speed, false, now);
         } else if self.sample != status.sampled_at
             || self.clock.playing() != playing
             || self.clock.speed() != speed
@@ -497,6 +500,32 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_and_fixed_messages_share_a_row_but_reserve_it_within_their_group() {
+        use DanmakuMode::{Bottom, Reverse, Scroll, Top};
+
+        let layout = Layout::new(Rect::new(0., 0., 800., 26.), &Style::default());
+        for (first, second) in [
+            (Scroll, Top),
+            (Top, Reverse),
+            (Reverse, Bottom),
+            (Bottom, Scroll),
+        ] {
+            let messages = [
+                message(0., first, "first"),
+                message(0., second, "second"),
+                message(0., first, "extra first"),
+                message(0., second, "extra second"),
+            ];
+            let mut scene = Scene::default();
+            scene.arrange(layout, messages.iter(), |_, _| 100.);
+            assert_eq!(scene.active.len(), 2, "{first:?} and {second:?}");
+            assert_eq!(scene.active[0].mode, first);
+            assert_eq!(scene.active[1].mode, second);
+            assert_eq!(scene.active[0].top, scene.active[1].top);
+        }
+    }
+
+    #[test]
     fn saturated_lanes_do_not_shape_every_incoming_message() {
         let layout = Layout::new(Rect::new(0., 0., 800., 26.), &Style::default());
         let mut scene = Scene::default();
@@ -563,6 +592,40 @@ mod tests {
             previous = now;
         }
         assert!((previous - 11.92).abs() < 0.012);
+    }
+
+    #[test]
+    fn a_late_end_notification_freezes_at_media_time_until_seek() {
+        let start = Instant::now();
+        let mut status = PlayerStatus {
+            phase: PlaybackPhase::Playing,
+            time_pos: 59.9,
+            sampled_at: Some(start),
+            ..PlayerStatus::default()
+        };
+        let mut scene = Scene::default();
+        scene.advance(&status, start);
+        let layout = Layout::new(Rect::new(0., 0., 640., 360.), &Style::default());
+        let item = message(55., DanmakuMode::Scroll, "片尾弹幕");
+        scene.arrange(layout, std::iter::once(&item), |_, _| 80.);
+        assert!(scene.animating());
+        status.phase = PlaybackPhase::Ended;
+        status.paused = true;
+        status.time_pos = 60.;
+        status.sampled_at = Some(start + Duration::from_millis(100));
+        for delay in [5, 30] {
+            assert_eq!(
+                scene.advance(&status, start + Duration::from_secs(delay)),
+                60.
+            );
+            scene.expire();
+            assert!(scene.visible() && !scene.animating());
+        }
+        status.seek_id += 1;
+        status.phase = PlaybackPhase::Playing;
+        status.time_pos = 48.;
+        assert_eq!(scene.advance(&status, start + Duration::from_secs(31)), 48.);
+        assert!(scene.layout.is_none());
     }
 
     #[test]
