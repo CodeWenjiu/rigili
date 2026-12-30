@@ -4,6 +4,7 @@ use rigili_player::{
     Dmabuf, HdrCapabilities, NATIVE_SLOTS, NativeBufferId, NativeFrame, TransferKind,
     VideoColorInfo,
 };
+use wayland_backend::client::ObjectId;
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop,
     globals::{GlobalListContents, registry_queue_init},
@@ -105,12 +106,39 @@ struct ColorSupport {
     ar30: bool,
 }
 
+impl ColorSupport {
+    fn capabilities(&self, ready: bool) -> HdrCapabilities {
+        HdrCapabilities {
+            pq: ready && self.pq,
+            hlg: ready && self.hlg,
+            ab30: self.ab30,
+            ar30: self.ar30,
+        }
+    }
+
+    fn reject(&mut self, transfer: TransferKind) {
+        match transfer {
+            TransferKind::Pq => self.pq = false,
+            TransferKind::Hlg => self.hlg = false,
+            TransferKind::Sdr => {}
+        }
+    }
+}
+
 #[derive(Default)]
 struct OutputState {
     released: Vec<NativeBufferId>,
     failed: bool,
     color: ColorSupport,
-    image_desc_status: Option<bool>,
+    image_desc_status: Option<(ObjectId, bool)>,
+}
+
+impl OutputState {
+    fn description_ready(&self, desc: &WpImageDescriptionV1) -> bool {
+        self.image_desc_status
+            .as_ref()
+            .is_some_and(|(id, ready)| *ready && id == &desc.id())
+    }
 }
 
 impl WaylandOutput {
@@ -170,13 +198,7 @@ impl WaylandOutput {
     }
 
     pub(super) fn hdr_capabilities(&self) -> HdrCapabilities {
-        let ready = self.color_surface.is_some();
-        HdrCapabilities {
-            pq: ready && self.state.color.pq,
-            hlg: ready && self.state.color.hlg,
-            ab30: self.state.color.ab30,
-            ar30: self.state.color.ar30,
-        }
+        self.state.color.capabilities(self.color_surface.is_some())
     }
 
     pub(super) fn reset_stream(&mut self) {
@@ -199,10 +221,26 @@ impl WaylandOutput {
         Ok(std::mem::take(&mut self.state.released))
     }
 
-    pub(super) fn present(&mut self, frame: &NativeFrame) -> Result<(), String> {
+    pub(super) fn present(&mut self, frame: &NativeFrame) -> Result<bool, String> {
         let slot = frame.slot as usize;
         if slot >= NATIVE_SLOTS {
             return Err(format!("invalid native frame slot {slot}"));
+        }
+        // Already queued HDR frames can arrive after the compositor rejected this transfer.
+        let transfer = frame.color.transfer;
+        if transfer != TransferKind::Sdr && !self.hdr_capabilities().supports(transfer) {
+            return Ok(false);
+        }
+        if frame.color != self.applied_color {
+            self.apply_color_description(frame.color);
+            if transfer != TransferKind::Sdr && self.applied_color != frame.color {
+                self.state.color.reject(transfer);
+                rigili_monitor::monitor!(
+                    "player",
+                    "Wayland {transfer:?} description unavailable, switching to SDR tone mapping"
+                );
+                return Ok(false);
+            }
         }
         let size = (frame.width, frame.height);
         if self.buffers[slot].as_ref().is_none_or(|buffer| {
@@ -219,10 +257,6 @@ impl WaylandOutput {
             ));
         }
 
-        if frame.color != self.applied_color {
-            self.apply_color_description(frame.color);
-        }
-
         let buffer = &self.buffers[slot]
             .as_ref()
             .ok_or("missing wl_buffer")?
@@ -237,7 +271,7 @@ impl WaylandOutput {
         }
         self.surface.commit();
         let _ = self.connection.flush();
-        Ok(())
+        Ok(true)
     }
 
     fn apply_color_description(&mut self, color: VideoColorInfo) {
@@ -305,8 +339,7 @@ impl WaylandOutput {
 
         self.state.image_desc_status = None;
         let desc = creator.create(&qh, ());
-        let _ = self.queue.roundtrip(&mut self.state);
-        if self.state.image_desc_status == Some(true) {
+        if self.queue.roundtrip(&mut self.state).is_ok() && self.state.description_ready(&desc) {
             color_surface
                 .set_image_description(&desc, wp_color_manager_v1::RenderIntent::Perceptual);
             self.applied_color = color;
@@ -442,7 +475,7 @@ delegate_noop!(OutputState: ignore WpImageDescriptionCreatorParamsV1);
 impl Dispatch<WpImageDescriptionV1, ()> for OutputState {
     fn event(
         state: &mut Self,
-        _: &WpImageDescriptionV1,
+        desc: &WpImageDescriptionV1,
         event: wp_image_description_v1::Event,
         _: &(),
         _: &Connection,
@@ -451,10 +484,10 @@ impl Dispatch<WpImageDescriptionV1, ()> for OutputState {
         match event {
             wp_image_description_v1::Event::Ready { .. }
             | wp_image_description_v1::Event::Ready2 { .. } => {
-                state.image_desc_status = Some(true);
+                state.image_desc_status = Some((desc.id(), true));
             }
             wp_image_description_v1::Event::Failed { .. } => {
-                state.image_desc_status = Some(false);
+                state.image_desc_status = Some((desc.id(), false));
             }
             _ => {}
         }
@@ -464,6 +497,26 @@ impl Dispatch<WpImageDescriptionV1, ()> for OutputState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_transfer_stays_disabled_for_queued_frames_only_of_that_kind() {
+        for (rejected, other) in [
+            (TransferKind::Pq, TransferKind::Hlg),
+            (TransferKind::Hlg, TransferKind::Pq),
+        ] {
+            let mut color = ColorSupport {
+                pq: true,
+                hlg: true,
+                ar30: true,
+                ..Default::default()
+            };
+            assert!(!color.capabilities(false).supports(rejected));
+            assert!(color.capabilities(true).supports(rejected));
+            color.reject(rejected);
+            assert!(!color.capabilities(true).supports(rejected));
+            assert!(color.capabilities(true).supports(other));
+        }
+    }
 
     #[test]
     #[ignore = "requires a live Wayland compositor"]
@@ -509,7 +562,7 @@ mod tests {
                 queue
                     .roundtrip(&mut state)
                     .expect("image description roundtrip");
-                assert_eq!(state.image_desc_status, Some(true));
+                assert!(state.description_ready(&desc));
                 desc.destroy();
             }
             cm.destroy();

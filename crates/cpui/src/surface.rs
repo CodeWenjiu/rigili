@@ -343,11 +343,21 @@ impl Active {
             for frame in skipped {
                 player.native_frame_released(frame.buffer_id());
             }
-            if let Err(error) = self.output.present(latest) {
-                player.native_frame_released(latest.buffer_id());
-                return Err(error);
+            let caps = self.output.hdr_capabilities();
+            match self.output.present(latest) {
+                Ok(true) => self.has_frame = true,
+                Ok(false) => {
+                    player.native_frame_released(latest.buffer_id());
+                    let fallback = self.output.hdr_capabilities();
+                    if fallback != caps {
+                        player.set_hdr_capabilities(fallback);
+                    }
+                }
+                Err(error) => {
+                    player.native_frame_released(latest.buffer_id());
+                    return Err(error);
+                }
             }
-            self.has_frame = true;
         } else if previous != Some(bounds) {
             if previous.is_none() {
                 self.child.show_backdrop();
