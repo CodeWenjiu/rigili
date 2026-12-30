@@ -1,7 +1,10 @@
+use std::{collections::HashSet, path::Path};
+
 use cosmic_text::{
     Attrs, AttrsList, Color, Ellipsize, Family, FontSystem, Hinting, LayoutLine, ShapeBuffer,
     ShapeLine, Shaping, SwashCache, SwashContent, Wrap, fontdb,
 };
+use fontconfig::{CharSet, FC_FAMILY, Fontconfig, Pattern};
 
 use super::{atlas::ATLAS_WIDTH, common::outline_color_rgb};
 
@@ -35,28 +38,51 @@ pub(super) struct StripRasterizer {
     primary_family: String,
     ascent_ratio: f32,
     descent_ratio: f32,
-    fallbacks_loaded: bool,
+    fontconfig: Option<Fontconfig>,
+    fallback_queries: HashSet<char>,
     glyph_draws: usize,
 }
 
-fn load_primary_face(db: &mut fontdb::Database) -> Option<fontdb::ID> {
-    let font = fontconfig::Fontconfig::new()?
-        .find("sans-serif", None)
-        .ok()?;
-    db.load_font_file(font.path).ok()?;
+fn load_face(db: &mut fontdb::Database, path: &Path, index: i32) -> Option<fontdb::ID> {
     // Fontconfig packs a variable font's named instance into the upper bits.
-    let index = font.index.unwrap_or_default() as u32 & 0xffff;
-    db.faces()
-        .find(|face| face.index == index)
-        .map(|face| face.id)
+    let index = index as u32 & 0xffff;
+    if db.faces().any(|face| {
+        face.index == index
+            && matches!(&face.source,
+            fontdb::Source::File(file) | fontdb::Source::SharedFile(file, _) if file == path)
+    }) {
+        return None;
+    }
+    let mut collection = fontdb::Database::new();
+    collection.load_font_file(path).ok()?;
+    let face = collection.faces().find(|face| face.index == index)?;
+    Some(db.push_face_info(face.clone()))
+}
+
+fn load_fallback(db: &mut fontdb::Database, fc: &Fontconfig, ch: char) -> Option<fontdb::ID> {
+    let mut charset = CharSet::new(fc).ok()?;
+    charset.add_char(ch).ok()?;
+    let mut pattern = Pattern::new(fc).ok()?;
+    pattern.add_string(FC_FAMILY, c"sans-serif").ok()?;
+    pattern.add_charset(charset).ok()?;
+    let font = pattern.font_match().ok()?;
+    load_face(
+        db,
+        Path::new(font.filename().ok()?),
+        font.face_index().unwrap_or_default(),
+    )
 }
 
 impl StripRasterizer {
     pub(super) fn new() -> Self {
         let mut db = fontdb::Database::new();
-        let primary_face = load_primary_face(&mut db);
-        let fallbacks_loaded = primary_face.is_none();
+        let mut fontconfig = Fontconfig::new();
+        let primary_face = fontconfig.as_ref().and_then(|fc| {
+            let font = fc.find("sans-serif", None).ok()?;
+            load_face(&mut db, &font.path, font.index.unwrap_or_default())
+        });
         let primary_face = primary_face.or_else(|| {
+            fontconfig = None;
             db.load_system_fonts();
             db.query(&fontdb::Query {
                 families: &[Family::SansSerif],
@@ -100,13 +126,15 @@ impl StripRasterizer {
             primary_family,
             ascent_ratio,
             descent_ratio,
-            fallbacks_loaded,
+            fontconfig,
+            fallback_queries: HashSet::new(),
             glyph_draws: 0,
         }
     }
 
     pub(super) fn clear_glyph_cache(&mut self) {
         self.swash = SwashCache::new();
+        self.fallback_queries.clear();
         self.glyph_draws = 0;
     }
 
@@ -166,14 +194,8 @@ impl StripRasterizer {
         let physical_line_height = (font_size * LINE_HEIGHT * scale).round().max(1.0);
 
         self.shape_and_layout(line_text, &attrs_list, physical_font_size);
-        let has_missing = !self.fallbacks_loaded
-            && self
-                .layout_lines
-                .first()
-                .is_some_and(|line| line.glyphs.iter().any(|glyph| glyph.glyph_id == 0));
-        if has_missing {
-            self.font_system.db_mut().load_system_fonts();
-            self.fallbacks_loaded = true;
+        // One matching face often covers an entire run. Reshape before querying the next cluster.
+        while self.load_missing_face(line_text) {
             self.shape_and_layout(line_text, &attrs_list, physical_font_size);
         }
 
@@ -419,6 +441,21 @@ impl StripRasterizer {
         })
     }
 
+    fn load_missing_face(&mut self, text: &str) -> bool {
+        let (Some(fc), Some(line)) = (&self.fontconfig, self.layout_lines.first()) else {
+            return false;
+        };
+        line.glyphs
+            .iter()
+            .filter(|glyph| glyph.glyph_id == 0)
+            .filter_map(|glyph| text.get(glyph.start..glyph.end))
+            .flat_map(str::chars)
+            .any(|ch| {
+                self.fallback_queries.insert(ch)
+                    && load_fallback(self.font_system.db_mut(), fc, ch).is_some()
+            })
+    }
+
     fn shape_and_layout(&mut self, text: &str, attrs: &AttrsList, physical_font_size: f32) {
         self.shape_line
             .build(&mut self.font_system, text, attrs, Shaping::Advanced, 4);
@@ -534,6 +571,51 @@ fn blend_premultiplied_over(dst: &mut [u8], sr: u32, sg: u32, sb: u32, sa: u32) 
 #[cfg(test)]
 mod tests {
     use super::StripRasterizer;
+
+    #[test]
+    fn unknown_characters_do_not_load_every_font_or_repeat_lookups() {
+        let mut raster = StripRasterizer::new();
+        let before = raster.font_system.db().len();
+        for _ in 0..2 {
+            raster
+                .rasterize("\u{10ffff}\u{10ffff}", 18., 1., 0xffffff, false)
+                .expect("strip");
+            assert!(raster.font_system.db().len() <= before + 1);
+            if raster.fontconfig.is_some() {
+                assert_eq!(raster.fallback_queries.len(), 1);
+            }
+        }
+        raster.clear_glyph_cache();
+        assert!(raster.fallback_queries.is_empty());
+    }
+
+    #[test]
+    fn resolves_color_emoji_clusters_after_an_unknown_character() {
+        let mut raster = StripRasterizer::new();
+        if !raster.fontconfig.as_ref().is_some_and(|fc| {
+            fc.find("emoji", None)
+                .is_ok_and(|font| font.name == "Noto Color Emoji")
+        }) {
+            return;
+        }
+        raster
+            .rasterize("\u{10ffff}", 18., 1., 0xffffff, false)
+            .expect("missing glyph");
+        let strip = raster
+            .rasterize("👩‍💻", 18., 1.75, 0xffffff, false)
+            .expect("emoji");
+        assert!(
+            strip
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|&[r, g, b, _]| r != g || r != b)
+        );
+        let glyphs = &raster.layout_lines[0].glyphs;
+        assert_eq!(glyphs.len(), 1);
+        assert_ne!(glyphs[0].glyph_id, 0);
+    }
 
     #[test]
     fn default_outline_has_a_solid_core_and_a_soft_outer_edge() {

@@ -35,6 +35,7 @@ const MIN_FRAME_NS: u32 = 1_000_000_000 / 90;
 const OCCLUDED_POLL_INTERVAL: Duration = Duration::from_millis(40);
 const OCCLUDED_AFTER_FRAMES: u32 = 4;
 const SLOT_WAIT_INTERVAL: Duration = Duration::from_millis(4);
+const IDLE_RELEASE: Duration = Duration::from_secs(5);
 
 fn frame_interval(refresh_ns: u32) -> Duration {
     if !(1_000_000..=50_000_000).contains(&refresh_ns) {
@@ -395,7 +396,7 @@ fn run_worker(
     let presentation = globals.bind::<WpPresentation, _, _>(&qh, 1..=2, ()).ok();
     globals.destroy();
     let mut next_feedback_at = Instant::now();
-    let mut rasterizer = StripRasterizer::new();
+    let mut rasterizer = None::<StripRasterizer>;
     let mut cache = StripCache::new();
     let mut destination = (0, 0);
     let mut buffers: [Option<CachedBuffer>; SLOTS] = std::array::from_fn(|_| None);
@@ -430,7 +431,9 @@ fn run_worker(
                     cache = StripCache::new();
                     local_items.clear();
                     local_revision = u64::MAX;
-                    rasterizer.clear_glyph_cache();
+                    if let Some(rasterizer) = &mut rasterizer {
+                        rasterizer.clear_glyph_cache();
+                    }
                     wl_state.in_flight = [None; SLOTS];
                     wl_state.frame_pending = false;
                     full_damage_pending = true;
@@ -439,6 +442,17 @@ fn run_worker(
                         .state
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    continue;
+                }
+                if state.items.is_empty() && (!state.visible || !state.dirty) && rasterizer.is_some() {
+                    let remaining = IDLE_RELEASE.saturating_sub(last_commit_at.elapsed());
+                    if remaining.is_zero() {
+                        rasterizer = None;
+                        state.clear_surface = gpu.has_surface();
+                    } else {
+                        (state, _) = signal.wake.wait_timeout(state, remaining)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
                     continue;
                 }
                 if !state.visible || state.surface_size.0 == 0 || state.surface_size.1 == 0 {
@@ -559,8 +573,8 @@ fn run_worker(
 
         if cache
             .sync(&local_items, local_revision, scale, |item, atlas| {
-                let Some(strip) =
-                    rasterizer.rasterize(&item.text, item.font_size, scale, item.color, false)
+                let Some(strip) = rasterizer.get_or_insert_with(StripRasterizer::new)
+                    .rasterize(&item.text, item.font_size, scale, item.color, false)
                 else {
                     return Ok(None);
                 };
