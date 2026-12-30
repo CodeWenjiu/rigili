@@ -1,4 +1,4 @@
-use crate::{ApiError, Client, CommentPage, EmotePanel};
+use crate::{ApiError, Client, Comment, CommentPage, EmotePanel};
 
 const COMMENTS_URL: &str = "https://api.bilibili.com/x/v2/reply";
 const REPLIES_URL: &str = "https://api.bilibili.com/x/v2/reply/reply";
@@ -27,6 +27,20 @@ impl CommentSort {
 pub struct CommentReply {
     pub root: u64,
     pub parent: u64,
+}
+
+fn submitted_reply(mut data: serde_json::Value, target: CommentReply) -> Option<Comment> {
+    let mut reply: Comment = serde_json::from_value(data.get_mut("reply")?.take()).ok()?;
+    if reply.rpid == 0
+        || reply.rpid == target.root
+        || reply.rpid == target.parent
+        || (reply.parent != 0 && reply.parent != target.parent)
+        || reply.content.message.is_empty()
+    {
+        return None;
+    }
+    reply.parent = target.parent;
+    Some(reply)
 }
 
 impl Client {
@@ -79,7 +93,7 @@ impl Client {
         aid: u64,
         message: &str,
         reply: Option<CommentReply>,
-    ) -> Result<(), ApiError> {
+    ) -> Result<Option<Comment>, ApiError> {
         let mut form = vec![
             ("type", "1".to_owned()),
             ("oid", aid.to_string()),
@@ -91,7 +105,10 @@ impl Client {
             form.push(("parent", reply.parent.to_string()));
         }
         form.push(("csrf", self.csrf()?));
-        self.post_form_ack(ADD_URL, &form).await
+        let data = self.post_form_ack_data(ADD_URL, None, &form).await?;
+        Ok(data
+            .zip(reply)
+            .and_then(|(data, target)| submitted_reply(data, target)))
     }
 
     pub async fn like_comment(&self, aid: u64, rpid: u64, like: bool) -> Result<(), ApiError> {
@@ -107,4 +124,20 @@ impl Client {
         )
         .await
     }
+}
+
+#[test]
+fn submitted_reply_keeps_the_target_when_the_ack_omits_parent() {
+    let target = CommentReply {
+        root: 10,
+        parent: 12,
+    };
+    let mut data = serde_json::json!({
+        "reply": {"rpid": "13", "content": {"message": "第一条回复"}}
+    });
+    let reply = submitted_reply(data.clone(), target);
+    assert_eq!(reply.map(|r| (r.rpid, r.parent)), Some((13, 12)));
+    data["reply"]["parent"] = 11.into();
+    assert!(submitted_reply(data, target).is_none());
+    assert!(submitted_reply(serde_json::json!({"reply": null}), target).is_none());
 }

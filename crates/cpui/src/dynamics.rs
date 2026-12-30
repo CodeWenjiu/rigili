@@ -136,13 +136,7 @@ fn photo(ui: &mut Ui<'_>, covers: &mut Covers, url: &str, width: f32, count: usi
         .overflow_hidden()
         .bg_muted()
         .children(|ui| {
-            if let Some(bitmap) = covers.get(
-                ui,
-                url,
-                (width * ui.scale_factor() * ui.subtree_scale()).ceil() as u32,
-            ) {
-                ui.image(&bitmap).size(width, height);
-            }
+            covers.dynamic_photo(ui, url, width, height);
             if count > 1 {
                 ui.row()
                     .self_start()

@@ -1,3 +1,5 @@
+rigili_macro::mod_prv!(animation);
+
 use std::{
     collections::HashMap,
     io::Cursor,
@@ -5,12 +7,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cpui::{Bitmap, Ui};
-use image::{ImageDecoder, ImageFormat, ImageReader, Limits};
-use rigili_bilibili::{PublicImageClient, avatar_jpeg, banner_jpeg, scaled_png, thumbnail};
-use tokio::sync::Semaphore;
+use cpui::{Bitmap, Rect, Ui, Window};
+use image::{ColorType, ImageDecoder, ImageFormat, ImageReader, Limits};
+use rigili_bilibili::{
+    PublicImageClient, avatar_jpeg, banner_jpeg, scaled_gif, scaled_png, thumbnail,
+};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
-use crate::{Job, image_cache::EncodedCache};
+use crate::{image_cache::EncodedCache, request::Job};
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const ENCODED_RESERVE: usize = 4 * 1024 * 1024;
@@ -24,8 +28,6 @@ static DECODE: Semaphore = Semaphore::const_new(1);
 
 const PICTURE_TILE_EDGE: u32 = 320;
 const PICTURE_FIT_EDGE: u32 = 1024;
-const PICTURE_MAX_EDGE: u32 = 16_384;
-const PICTURE_MAX_PIXELS: u64 = 12 * 1024 * 1024;
 const HOT_PICTURE_BYTES: usize = 16 * 1024 * 1024;
 const BANNER_WIDTH: u32 = 1280;
 const BANNER_MAX_HEIGHT: u32 = 400;
@@ -43,7 +45,6 @@ enum Kind {
 enum PictureRequest {
     List,
     Preview,
-    Smaller,
 }
 
 pub(crate) struct Covers {
@@ -51,24 +52,31 @@ pub(crate) struct Covers {
     pending: Vec<Pending>,
     cache: Cache,
     encoded: EncodedCache,
+    inline_gifs: Vec<(Rect, String, u32, Kind)>,
 }
 
 struct Pending {
+    window: Window,
+    requested: Instant,
     url: String,
     width: u32,
     bytes: usize,
+    viewer: Option<Weak<str>>,
     job: Job<Option<Loaded>>,
 }
 
 struct Loaded {
     bitmap: Bitmap,
+    next: Option<Box<animation::Decoder>>,
     original: Option<(String, Arc<[u8]>)>,
     full: Option<Picture>,
+    _decode: Option<SemaphorePermit<'static>>,
 }
 
 struct Cache {
     ready: HashMap<String, Cover>,
     failed: HashMap<String, Instant>,
+    animating: bool,
     bytes: usize,
     full_bytes: usize,
     frame: Instant,
@@ -76,6 +84,7 @@ struct Cache {
 
 struct Cover {
     bitmap: Bitmap,
+    animation: Option<Box<animation::Animation>>,
     original: Original,
     viewer: Option<Weak<str>>,
     width: u32,
@@ -83,6 +92,23 @@ struct Cover {
 }
 
 impl Cover {
+    fn original_bytes(&self) -> usize {
+        match &self.original {
+            Original::Cached(full) => full.bytes(),
+            _ => 0,
+        }
+    }
+
+    fn advance(&mut self, now: Instant) {
+        let Some(animation) = &mut self.animation else {
+            return;
+        };
+        if let Some(frame) = animation.poll(now) {
+            self.bitmap = frame.bitmap;
+            self.original = frame.full.map_or(Original::Inline, Original::Cached);
+        }
+    }
+
     fn previewing(&self) -> bool {
         self.viewer
             .as_ref()
@@ -132,13 +158,20 @@ impl Covers {
             pending: Vec::new(),
             cache: Cache::new(),
             encoded: EncodedCache::default(),
+            inline_gifs: Vec::new(),
         })
     }
 
     pub(crate) fn clear(&mut self) {
         self.pending.clear();
+        self.inline_gifs.clear();
         self.cache = Cache::new();
         self.encoded = EncodedCache::default();
+    }
+
+    pub(crate) fn close_window(&mut self, window: Window) {
+        self.pending.retain(|load| load.window != window);
+        self.cache.release_animations(window, None);
     }
 
     #[cfg(test)]
@@ -178,8 +211,68 @@ impl Covers {
         );
     }
 
-    pub(crate) fn emote(&mut self, ui: &Ui<'_>, url: &str) -> Option<Bitmap> {
-        self.load(ui, url, 64, Kind::Emote)
+    pub(crate) fn emote(&mut self, ui: &mut Ui<'_>, url: &str, text: &str, size: f32) {
+        if gif_url(url) {
+            self.inline_gif(ui, url, (size, size), Some(text));
+        } else if let Some(image) = self.load(ui, url, 64, Kind::Emote) {
+            ui.image(&image).size(size, size).alt(text);
+        } else {
+            ui.text(text).w(size).truncate().selectable();
+        }
+    }
+
+    pub(crate) fn dynamic_photo(&mut self, ui: &mut Ui<'_>, url: &str, width: f32, height: f32) {
+        if gif_url(url) {
+            self.inline_gif(ui, url, (width, height), None);
+            return;
+        }
+        let pixels = (width * ui.scale_factor() * ui.subtree_scale()).ceil() as u32;
+        if let Some(bitmap) = self.get(ui, url, pixels) {
+            ui.image(&bitmap).size(width, height);
+        }
+    }
+
+    fn inline_gif(&mut self, ui: &mut Ui<'_>, url: &str, size: (f32, f32), emote: Option<&str>) {
+        let Some(src) = image_source(url) else {
+            return;
+        };
+        let (key, pixels, kind) = if emote.is_some() {
+            (format!("emote:{src}"), 64, Kind::Emote)
+        } else {
+            let pixels = (size.0 * ui.scale_factor() * ui.subtree_scale()).ceil() as u32;
+            (src.to_owned(), pixels, Kind::Thumbnail)
+        };
+        let (_, response) = ui
+            .column()
+            .size(size.0, size.1)
+            .children_with_response(|ui| {
+                if let Some(cover) = self.cache.ready.get(&key) {
+                    ui.image(&cover.bitmap)
+                        .size(size.0, size.1)
+                        .alt(emote.unwrap_or("动态配图"));
+                } else if let Some(text) = emote {
+                    ui.text(text).w(size.0).truncate().selectable();
+                }
+            });
+        self.inline_gifs
+            .push((response.rect(), src.to_owned(), pixels, kind));
+    }
+
+    pub(crate) fn load_visible_gifs(&mut self, ui: &mut Ui<'_>, list: &cpui::Response) {
+        if self.inline_gifs.is_empty() {
+            return;
+        }
+        let viewport = ui.scroll_viewport(list);
+        while let Some((rect, url, width, kind)) = self.inline_gifs.pop() {
+            if rect.w == 0. || rect.h == 0. {
+                ui.request_repaint();
+            } else if let Some(viewport) = viewport {
+                let visible = viewport.intersect(rect);
+                if visible.w > 0. && visible.h > 0. {
+                    self.load(ui, &url, width, kind);
+                }
+            }
+        }
     }
 
     pub(crate) fn profile(&mut self, ui: &Ui<'_>, url: &str, size: f32) -> Option<Bitmap> {
@@ -221,7 +314,15 @@ impl Covers {
             PICTURE_TILE_EDGE,
             Kind::Picture(PictureRequest::Preview),
         );
+        if let Some(load) = self.pending.iter_mut().find(|load| load.url == key) {
+            load.viewer = Some(Arc::downgrade(url));
+        }
         if let Some(cover) = self.cache.ready.get_mut(&key) {
+            if !cover.previewing()
+                && let Some(animation) = &mut cover.animation
+            {
+                animation.replay_if_finished(ui);
+            }
             cover.viewer = Some(Arc::downgrade(url));
             match &cover.original {
                 Original::Cached(full) => return Some(Ok(full.clone())),
@@ -234,12 +335,6 @@ impl Covers {
 
     pub(crate) fn retry_picture(&mut self, ui: &mut Ui<'_>, url: &str) {
         self.cache.failed.remove(&format!("picture:{url}"));
-        self.load(
-            ui,
-            url,
-            PICTURE_TILE_EDGE,
-            Kind::Picture(PictureRequest::Smaller),
-        );
         ui.request_repaint();
     }
 
@@ -296,6 +391,10 @@ impl Covers {
         let mut fallback = None;
         if let Some(cover) = self.cache.ready.get_mut(key) {
             cover.last_used = self.cache.frame;
+            if let Some(animation) = &mut cover.animation {
+                animation.window = ui.window();
+                animation.visible = true;
+            }
             match kind {
                 Kind::Picture(request) => {
                     if matches!(request, PictureRequest::List)
@@ -313,8 +412,12 @@ impl Covers {
             }
             fallback = Some(cover.bitmap.clone());
         }
+        if let Some(load) = self.pending.iter_mut().find(|load| load.url == key) {
+            load.window = ui.window();
+            load.requested = self.cache.frame;
+            return fallback;
+        }
         if self.pending.len() >= PublicImageClient::MAX_IN_FLIGHT
-            || self.pending.iter().any(|load| load.url == key)
             || self.cache.cooling_down(key, Instant::now())
         {
             return fallback;
@@ -340,7 +443,7 @@ impl Covers {
             .trim(MAX_BYTES - self.cache.bytes - reserved - bytes);
         let job = Job::new(ui, async move {
             let fetch = async {
-                if matches!(kind, Kind::Picture(_)) {
+                if matches!(kind, Kind::Picture(_)) || target.ends_with(".gif") {
                     client.fetch_picture(&target).await
                 } else {
                     client.fetch(&target).await
@@ -349,9 +452,12 @@ impl Covers {
             load_image(&target, cached, fetch, width, kind).await
         });
         self.pending.push(Pending {
+            window: ui.window(),
+            requested: self.cache.frame,
             url: key.to_owned(),
             width,
             bytes,
+            viewer: None,
             job,
         });
         fallback
@@ -361,18 +467,42 @@ impl Covers {
         self.pending.iter().map(|load| load.bytes).sum()
     }
 
-    fn finish(&mut self, key: String, width: u32, result: Option<Loaded>) {
+    fn finish(
+        &mut self,
+        window: Window,
+        key: String,
+        width: u32,
+        result: Option<Loaded>,
+        viewer: Option<Weak<str>>,
+    ) {
         if let Some(image) = result {
             let is_picture = key.starts_with("picture:");
             if let Some((target, data)) = image.original {
-                if is_picture {
+                if is_picture || image.next.is_some() {
                     self.encoded.insert_picture(target, data);
                 } else {
                     self.encoded.insert(target, data);
                 }
             }
-            if is_picture {
-                self.cache.finish_picture(key, image.bitmap, image.full);
+            if let Some(next) = image.next {
+                self.cache
+                    .finish(key.clone(), width, Some(image.bitmap), self.cache.frame);
+                if let Some(cover) = self.cache.ready.get_mut(&key) {
+                    self.cache.animating = true;
+                    cover.viewer = viewer;
+                    cover.animation = Some(Box::new(animation::Animation::new(
+                        window,
+                        next,
+                        self.cache.frame,
+                    )));
+                    if let Some(full) = image.full {
+                        self.cache.full_bytes += full.bytes();
+                        cover.original = Original::Cached(full);
+                    }
+                }
+            } else if is_picture {
+                self.cache
+                    .finish_picture(key, image.bitmap, image.full, viewer);
             } else {
                 self.cache
                     .finish(key, width, Some(image.bitmap), self.cache.frame);
@@ -386,15 +516,30 @@ impl Covers {
 
     pub(crate) fn poll(&mut self) {
         self.cache.frame = Instant::now();
+        if self.cache.animating {
+            for cover in self.cache.ready.values_mut() {
+                cover.advance(self.cache.frame);
+            }
+        }
         for index in (0..self.pending.len()).rev() {
             if let Some(result) = self.pending[index].job.poll() {
                 let load = self.pending.swap_remove(index);
-                self.finish(load.url, load.width, result);
+                self.finish(load.window, load.url, load.width, result, load.viewer);
             }
         }
     }
 
     pub(crate) fn finish_frame(&mut self, ui: &mut Ui<'_>) {
+        let pending = self.pending.len();
+        self.pending.retain(|load| {
+            load.window != ui.window()
+                || load.requested == self.cache.frame
+                || (!load.url.starts_with("picture:") && !gif_url(&load.url))
+        });
+        if self.pending.len() < pending {
+            ui.request_repaint();
+        }
+        self.cache.release_animations(ui.window(), Some(ui));
         self.cache.trim_originals();
         if let Some(delay) = self.cache.trim_cold() {
             ui.request_repaint_after(delay);
@@ -415,22 +560,34 @@ async fn load_image(
         None => fetch.await.ok()?.into(),
     };
     let permit = DECODE.acquire().await.ok()?;
-    let (bitmap, full, data) = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let (bitmap, full) = match kind {
-            Kind::Thumbnail => (decode(&data, width)?, None),
-            Kind::Avatar | Kind::Emote => (decode_bounded(&data, width, width)?, None),
-            Kind::Banner => (decode_bounded(&data, width, BANNER_MAX_HEIGHT)?, None),
-            Kind::Picture(_) => decode_picture(&data)?,
+    let (bitmap, full, next, data, permit) = tokio::task::spawn_blocking(move || {
+        let (bitmap, full, next) = match kind {
+            Kind::Picture(_) | Kind::Emote | Kind::Thumbnail if data.starts_with(b"GIF8") => {
+                let frame = animation::decode(data.clone(), kind, width)?;
+                (frame.bitmap, frame.full, frame.next)
+            }
+            Kind::Thumbnail => (decode(&data, width)?, None, None),
+            Kind::Avatar | Kind::Emote => (decode_bounded(&data, width, width)?, None, None),
+            Kind::Banner => (decode_bounded(&data, width, BANNER_MAX_HEIGHT)?, None, None),
+            Kind::Picture(_) => {
+                let (bitmap, full) = decode_picture(&data)?;
+                (bitmap, full, None)
+            }
         };
-        Some((bitmap, full, data))
+        // Keep decoded originals from piling up in completed jobs before the next UI frame.
+        let large = full.as_ref().is_some_and(|picture| {
+            picture.bytes() > HOT_PICTURE_BYTES / PublicImageClient::MAX_IN_FLIGHT
+        });
+        Some((bitmap, full, next, data, large.then_some(permit)))
     })
     .await
     .ok()??;
     Some(Loaded {
         bitmap,
+        next,
         original: downloaded.then(|| (target.to_owned(), data)),
         full,
+        _decode: permit,
     })
 }
 
@@ -439,6 +596,7 @@ impl Cache {
         Self {
             ready: HashMap::new(),
             failed: HashMap::new(),
+            animating: false,
             bytes: 0,
             full_bytes: 0,
             frame: Instant::now(),
@@ -458,7 +616,7 @@ impl Cache {
     fn oldest(&self) -> Option<(&str, Instant)> {
         self.ready
             .iter()
-            .filter(|(_, cover)| !cover.previewing())
+            .filter(|(_, cover)| !cover.previewing() && cover.animation.is_none())
             .min_by_key(|(_, cover)| cover.last_used)
             .map(|(key, cover)| (key.as_str(), cover.last_used))
     }
@@ -471,9 +629,32 @@ impl Cache {
 
     fn release(&mut self, cover: Cover) {
         self.bytes -= cover.bitmap.rgba().len();
-        if let Original::Cached(picture) = cover.original {
-            self.full_bytes -= picture.bytes();
+        self.full_bytes -= cover.original_bytes();
+    }
+
+    fn release_animations(&mut self, window: Window, ui: Option<&Ui<'_>>) {
+        if !self.animating {
+            return;
         }
+        self.animating = false;
+        self.ready.retain(|_, cover| {
+            let Some(animation) = &mut cover.animation else {
+                return true;
+            };
+            if animation.window != window {
+                self.animating = true;
+            } else if let Some(ui) = ui
+                && animation.visible
+            {
+                animation.schedule(ui);
+                self.animating = true;
+            } else {
+                self.bytes -= cover.bitmap.rgba().len();
+                self.full_bytes -= cover.original_bytes();
+                return false;
+            }
+            true
+        });
     }
 
     fn trim_originals(&mut self) {
@@ -482,7 +663,9 @@ impl Cache {
                 .ready
                 .iter_mut()
                 .filter(|(_, cover)| {
-                    !cover.previewing() && matches!(cover.original, Original::Cached(_))
+                    !cover.previewing()
+                        && cover.animation.is_none()
+                        && matches!(cover.original, Original::Cached(_))
                 })
                 .min_by_key(|(_, cover)| cover.last_used)
             else {
@@ -491,9 +674,6 @@ impl Cache {
             let Original::Cached(full) = &oldest.original else {
                 break;
             };
-            if full.bytes() == self.full_bytes {
-                break;
-            }
             self.full_bytes -= full.bytes();
             oldest.original = Original::Evicted;
         }
@@ -529,7 +709,13 @@ impl Cache {
         self.bytes + bytes <= MAX_BYTES && self.ready.len() + entries <= MAX_ENTRIES
     }
 
-    fn finish_picture(&mut self, key: String, tile: Bitmap, full: Option<Picture>) {
+    fn finish_picture(
+        &mut self,
+        key: String,
+        tile: Bitmap,
+        full: Option<Picture>,
+        viewer: Option<Weak<str>>,
+    ) {
         if full.is_none()
             || !self
                 .ready
@@ -541,8 +727,17 @@ impl Cache {
         if let Some(full) = full
             && let Some(cover) = self.ready.get_mut(&key)
         {
-            self.full_bytes += full.bytes();
-            cover.original = Original::Cached(full);
+            cover.last_used = self.frame;
+            if viewer.is_some() {
+                cover.viewer = viewer;
+            }
+            if full.bytes() > HOT_PICTURE_BYTES && !cover.previewing() {
+                cover.original = Original::Evicted;
+            } else {
+                self.full_bytes += full.bytes();
+                cover.original = Original::Cached(full);
+                self.trim_originals();
+            }
         }
     }
 
@@ -559,6 +754,7 @@ impl Cache {
         self.bytes += bitmap.rgba().len();
         let cover = Cover {
             bitmap,
+            animation: None,
             original: Original::Inline,
             viewer: None,
             width,
@@ -581,18 +777,18 @@ fn image_source(url: &str) -> Option<&str> {
     url.split(['?', '#']).next().filter(|url| !url.is_empty())
 }
 
+fn gif_url(url: &str) -> bool {
+    url.split(['@', '?', '#'])
+        .next()
+        .and_then(|path| path.rsplit_once('.'))
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("gif"))
+}
+
 fn image_url(url: &str, width: u32, kind: Kind) -> String {
     match kind {
+        Kind::Thumbnail | Kind::Emote if gif_url(url) => scaled_gif(url, width),
         Kind::Thumbnail => thumbnail(url, width),
         Kind::Emote => scaled_png(url, width),
-        Kind::Picture(PictureRequest::Smaller) => scaled_png(url, PICTURE_TILE_EDGE),
-        Kind::Picture(_)
-            if url
-                .rsplit_once('.')
-                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("gif")) =>
-        {
-            scaled_png(url, PICTURE_FIT_EDGE)
-        }
         Kind::Picture(_) => url.to_owned(),
         Kind::Avatar => avatar_jpeg(url, width),
         Kind::Banner => banner_jpeg(url, width),
@@ -604,55 +800,89 @@ fn rgba_bytes(width: u32) -> usize {
 }
 
 fn decode(bytes: &[u8], width: u32) -> Option<Bitmap> {
-    let pixels = read_image(bytes, width, width * 9 / 16)?;
-    let (w, h) = pixels.dimensions();
-    widescreen_bitmap(pixels.into_raw(), w, h)
+    widescreen_bitmap(decode_bounded(bytes, width, width * 9 / 16)?)
+}
+
+fn picture_decode_limits() -> Limits {
+    let mut limits = Limits::default();
+    if let Ok(info) = std::fs::read_to_string("/proc/meminfo")
+        && let Some(available) = info
+            .lines()
+            .find_map(|line| line.strip_prefix("MemAvailable:"))
+        && let Some(kib) = available
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+    {
+        // Leave room for codec scratch buffers and pixel conversion alongside the output.
+        limits.max_alloc = Some(kib.saturating_mul(1024) / 2);
+    }
+    limits
 }
 
 pub(crate) fn decode_picture(bytes: &[u8]) -> Option<(Bitmap, Option<Picture>)> {
-    let format = image_format(bytes)?;
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(PICTURE_MAX_EDGE);
-    limits.max_image_height = Some(PICTURE_MAX_EDGE);
-    limits.max_alloc = Some(PICTURE_MAX_PIXELS * 4);
+    let format = image::guess_format(bytes).ok()?;
+    let mut limits = picture_decode_limits();
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
-    reader.limits(limits);
+    reader.limits(limits.clone());
     let decoder = reader.into_decoder().ok()?;
     let (w, h) = decoder.dimensions();
-    if w == 0
-        || h == 0
-        || u64::from(w) * u64::from(h) > PICTURE_MAX_PIXELS
-        || decoder.total_bytes() > PICTURE_MAX_PIXELS * 4
-    {
+    if w == 0 || h == 0 {
         return None;
     }
-    let pixels = image::DynamicImage::from_decoder(decoder).ok()?;
-    let to_bitmap = |pixels: image::DynamicImage| {
-        Bitmap::from_rgba(
-            pixels.width(),
-            pixels.height(),
-            pixels.into_rgba8().into_raw(),
-        )
-    };
+    let rgba_bytes = u64::from(w).checked_mul(u64::from(h))?.checked_mul(4)?;
+    limits.reserve(rgba_bytes.max(decoder.total_bytes())).ok()?;
+    let original = decode_original(decoder)?;
     if w.max(h) <= PICTURE_TILE_EDGE {
-        return Some((to_bitmap(pixels)?, None));
+        return Some((original, None));
     }
-    let fitted =
-        (w.max(h) > PICTURE_FIT_EDGE).then(|| pixels.thumbnail(PICTURE_FIT_EDGE, PICTURE_FIT_EDGE));
-    let tile = fitted
-        .as_ref()
-        .unwrap_or(&pixels)
-        .thumbnail(PICTURE_TILE_EDGE, PICTURE_TILE_EDGE);
-    let picture = Picture {
-        original: to_bitmap(pixels)?,
-        fitted: fitted.and_then(to_bitmap),
+    let fitted = if w.max(h) > PICTURE_FIT_EDGE {
+        Some(picture_thumbnail(&original, PICTURE_FIT_EDGE)?)
+    } else {
+        None
     };
-    Some((to_bitmap(tile)?, Some(picture)))
+    let tile = picture_thumbnail(fitted.as_ref().unwrap_or(&original), PICTURE_TILE_EDGE)?;
+    Some((tile, Some(Picture { original, fitted })))
 }
 
-fn decode_bounded(bytes: &[u8], width: u32, height: u32) -> Option<Bitmap> {
-    let pixels = read_image(bytes, width, height)?;
-    Bitmap::from_rgba(pixels.width(), pixels.height(), pixels.into_raw())
+fn decode_original(decoder: impl ImageDecoder) -> Option<Bitmap> {
+    let (w, h) = decoder.dimensions();
+    let color = decoder.color_type();
+    if !matches!(
+        color,
+        ColorType::Rgb8 | ColorType::Rgba8 | ColorType::L8 | ColorType::La8
+    ) {
+        let pixels = image::DynamicImage::from_decoder(decoder).ok()?;
+        return Bitmap::from_rgba(w, h, pixels.into_rgba8().into_raw());
+    }
+    let count = (w as usize).checked_mul(h as usize)?;
+    let len = std::alloc::Layout::array::<[u8; 4]>(count).ok()?.size();
+    let mut pixels: Arc<[u8]> = std::iter::repeat_n(0, len).collect();
+    let bytes = Arc::get_mut(&mut pixels)?;
+    let channels = color.bytes_per_pixel() as usize;
+    decoder.read_image(&mut bytes[..count * channels]).ok()?;
+    if channels < 4 {
+        // Expand backwards so unread source pixels stay intact.
+        for i in (0..count).rev() {
+            let rgba = match &bytes[i * channels..][..channels] {
+                [r, g, b] => [*r, *g, *b, 255],
+                [l, a] => [*l, *l, *l, *a],
+                [l] => [*l, *l, *l, 255],
+                _ => return None,
+            };
+            bytes[i * 4..][..4].copy_from_slice(&rgba);
+        }
+    }
+    Bitmap::from_rgba(w, h, pixels)
+}
+
+fn picture_thumbnail(bitmap: &Bitmap, edge: u32) -> Option<Bitmap> {
+    let (w, h) = bitmap.size();
+    let pixels = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(w, h, bitmap.rgba())?;
+    let scale = f64::from(edge) / f64::from(w.max(h));
+    let scaled = |size| ((f64::from(size) * scale).round() as u32).max(1);
+    let tile = image::imageops::thumbnail(&pixels, scaled(w), scaled(h));
+    Bitmap::from_rgba(tile.width(), tile.height(), tile.into_raw())
 }
 
 fn image_format(bytes: &[u8]) -> Option<ImageFormat> {
@@ -666,7 +896,7 @@ fn image_format(bytes: &[u8]) -> Option<ImageFormat> {
     Some(format)
 }
 
-fn read_image(bytes: &[u8], width: u32, height: u32) -> Option<image::RgbaImage> {
+fn decode_bounded(bytes: &[u8], width: u32, height: u32) -> Option<Bitmap> {
     let format = image_format(bytes)?;
     let mut limits = Limits::default();
     limits.max_image_width = Some(width);
@@ -674,27 +904,29 @@ fn read_image(bytes: &[u8], width: u32, height: u32) -> Option<image::RgbaImage>
     limits.max_alloc = Some(2 * 1024 * 1024);
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     reader.limits(limits);
-    Some(reader.decode().ok()?.into_rgba8())
+    let decoder = reader.into_decoder().ok()?;
+    if decoder.total_bytes() > 2 * 1024 * 1024 {
+        return None;
+    }
+    decode_original(decoder)
 }
 
-// CPUI stretches bitmaps to the image bounds. Both decoders supply bounded, packed 4-byte pixels.
-pub(crate) fn widescreen_bitmap(
-    data: impl AsRef<[u8]> + Into<Arc<[u8]>>,
-    w: u32,
-    h: u32,
-) -> Option<Bitmap> {
+// CPUI stretches bitmaps to the image bounds.
+pub(crate) fn widescreen_bitmap(bitmap: Bitmap) -> Option<Bitmap> {
+    let (w, h) = bitmap.size();
     let width = w.min((h * 16 + 4) / 9).max(1);
     let height = h.min((w * 9 + 8) / 16).max(1);
     if (width, height) == (w, h) || h == w * 9 / 16 {
-        return Bitmap::from_rgba(w, h, data);
+        return Some(bitmap);
     }
     let left = (w - width) / 2;
     let top = (h - height) / 2;
     let stride = (width * 4) as usize;
-    let mut cropped = Vec::with_capacity(stride * height as usize);
-    for row in top..top + height {
+    let mut cropped: Arc<[u8]> = std::iter::repeat_n(0, stride * height as usize).collect();
+    for (row, dst) in (top..top + height).zip(Arc::get_mut(&mut cropped)?.chunks_exact_mut(stride))
+    {
         let start = ((row * w + left) * 4) as usize;
-        cropped.extend_from_slice(&data.as_ref()[start..start + stride]);
+        dst.copy_from_slice(&bitmap.rgba()[start..start + stride]);
     }
     Bitmap::from_rgba(width, height, cropped)
 }
@@ -703,6 +935,210 @@ pub(crate) fn widescreen_bitmap(
 mod tests {
     use super::*;
     use image::{DynamicImage, Rgba, RgbaImage};
+
+    fn moving_gif(width: u16, height: u16, repeat: gif::Repeat) -> anyhow::Result<Arc<[u8]>> {
+        let mut encoder = gif::Encoder::new(Vec::new(), width, height, &[255, 0, 0, 0, 0, 255])?;
+        encoder.set_repeat(repeat)?;
+        for index in [0, 1] {
+            encoder.write_frame(&gif::Frame {
+                width,
+                height,
+                delay: 3,
+                buffer: vec![index; usize::from(width) * usize::from(height)].into(),
+                ..Default::default()
+            })?;
+        }
+        Ok(encoder.into_inner()?.into())
+    }
+
+    async fn wait_for_color(covers: &mut Covers, key: &str, color: u32) -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                covers.poll();
+                let pixel = covers.cache.ready[key].bitmap.rgba();
+                if u32::from_be_bytes([0, pixel[0], pixel[1], pixel[2]]) == color {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn comment_tile_and_preview_advance_together_and_release_offscreen() -> anyhow::Result<()>
+    {
+        const SRC: &str = "https://example.invalid/picture.gif";
+        struct Gallery {
+            covers: Covers,
+            list: bool,
+            viewer: Option<Arc<str>>,
+        }
+        impl cpui::App for Gallery {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.row().gap(0).children(|ui| {
+                    if self.list {
+                        self.covers.request_picture(ui, SRC);
+                        if let Some(Ok(tile)) = self.covers.picture(SRC) {
+                            ui.image(tile).size(40, 20);
+                        }
+                    }
+                    if let Some(src) = &self.viewer
+                        && let Some(Ok(image)) = self.covers.preview_picture(ui, src)
+                    {
+                        ui.image(&image.original).size(40, 20);
+                    }
+                });
+                self.covers.finish_frame(ui);
+            }
+        }
+        let mut app = Gallery {
+            covers: Covers::new()?,
+            list: true,
+            viewer: None,
+        };
+        let bytes = moving_gif(400, 200, gif::Repeat::Infinite)?;
+        app.covers.encoded.insert_picture(SRC.into(), bytes.clone());
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(80., 20., 1.)?;
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.covers.pending.len(), 1);
+        app.covers.pending[0].job.wait().await;
+        app.covers.poll();
+        ctx.frame(&mut screen, &mut app);
+        app.viewer = Some(Arc::from(SRC));
+        let key = format!("picture:{SRC}");
+        for color in [0xff0000, 0x0000ff, 0xff0000] {
+            wait_for_color(&mut app.covers, &key, color).await?;
+            ctx.frame(&mut screen, &mut app);
+            let pixels = &screen.snapshot().pixels;
+            for x in [20, 60] {
+                assert_eq!(pixels[10 * 80 + x] & 0xffffff, color);
+            }
+            assert!(app.covers.pending.is_empty());
+            assert_eq!(app.covers.cache.bytes, 320 * 160 * 4);
+            assert_eq!(app.covers.cache.full_bytes, 400 * 200 * 4);
+            assert!(
+                app.covers
+                    .encoded
+                    .get(SRC)
+                    .is_some_and(|b| Arc::ptr_eq(&b, &bytes))
+            );
+        }
+        app.list = false;
+        ctx.frame(&mut screen, &mut app);
+        app.covers.close_window(Window::named("other"));
+        assert!(app.covers.cache.ready[&key].animation.is_some());
+        app.viewer = None;
+        ctx.frame(&mut screen, &mut app);
+        assert!(app.covers.cache.ready.is_empty());
+        assert_eq!(app.covers.cache.bytes + app.covers.cache.full_bytes, 0);
+        assert!(app.covers.encoded.get(SRC).is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn preview_replays_a_finished_gif_without_a_second_download() -> anyhow::Result<()> {
+        const SRC: &str = "https://example.invalid/once.gif";
+        struct Gallery(Covers, Option<Arc<str>>);
+        impl cpui::App for Gallery {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                self.0.request_picture(ui, SRC);
+                if let Some(src) = &self.1 {
+                    self.0.preview_picture(ui, src);
+                }
+                self.0.finish_frame(ui);
+            }
+        }
+        let mut app = Gallery(Covers::new()?, None);
+        let key = format!("picture:{SRC}");
+        let bytes = moving_gif(20, 10, gif::Repeat::Finite(0))?;
+        app.0.encoded.insert_picture(SRC.into(), bytes);
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(80., 20., 1.)?;
+        ctx.frame(&mut screen, &mut app);
+        app.0.pending[0].job.wait().await;
+        app.0.poll();
+        ctx.frame(&mut screen, &mut app);
+        wait_for_color(&mut app.0, &key, 0x0000ff).await?;
+        app.0.encoded.trim(0);
+        app.1 = Some(Arc::from(SRC));
+        ctx.frame(&mut screen, &mut app);
+        wait_for_color(&mut app.0, &key, 0xff0000).await?;
+        assert!(app.0.pending.is_empty());
+        app.0.close_window(Window::MAIN);
+        assert!(app.0.cache.ready.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_visible_emotes_and_dynamic_photos_request_animation() -> anyhow::Result<()> {
+        const URL: &str = "//i0.hdslb.com/bfs/anim.GIF@100w.png";
+        struct Images(Covers, bool);
+        impl cpui::App for Images {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let list = ui.list(5).fill().row_height(60).show(|ui, row| {
+                    if (row == 0) == self.1 {
+                        ui.row().h(60).children(|ui| {
+                            self.0.emote(ui, URL, "[动图]", 20.);
+                            self.0.dynamic_photo(ui, URL, 80., 45.);
+                        });
+                    } else {
+                        ui.column().h(60).children(|_| ());
+                    }
+                });
+                self.0.load_visible_gifs(ui, &list);
+                self.0.finish_frame(ui);
+            }
+        }
+        let mut app = Images(Covers::new()?, true);
+        for (width, kind) in [(64, Kind::Emote), (160, Kind::Thumbnail)] {
+            let src = image_url(URL, width, kind);
+            assert_eq!(
+                src,
+                format!("https://i0.hdslb.com/bfs/anim.GIF@{width}w.gif")
+            );
+            app.0
+                .encoded
+                .insert_picture(src, moving_gif(32, 32, gif::Repeat::Infinite)?);
+        }
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(200., 50., 1.)?;
+        for _ in 0..3 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        assert_eq!(app.0.pending.len(), 2);
+        for pending in &mut app.0.pending {
+            pending.job.wait().await;
+        }
+        app.0.poll();
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.0.cache.ready.len(), 2);
+        assert!(
+            app.0
+                .cache
+                .ready
+                .values()
+                .all(|cover| cover.animation.is_some())
+        );
+        app.1 = false;
+        for _ in 0..3 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        assert!(app.0.pending.is_empty());
+        assert!(app.0.cache.ready.is_empty());
+        app.1 = true;
+        for _ in 0..3 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        assert_eq!(app.0.pending.len(), 2);
+        app.0.cache.frame += Duration::from_millis(1);
+        app.1 = false;
+        ctx.frame(&mut screen, &mut app);
+        assert!(app.0.pending.is_empty());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn evicted_images_decode_again_without_downloading_or_reencoding() -> anyhow::Result<()> {
@@ -717,7 +1153,7 @@ mod tests {
             let bytes = encoded.into_inner();
             let target = image_url(src, 160, kind);
             let first = load_image(&target, None, async { Ok(bytes.clone()) }, 160, kind).await;
-            covers.finish(src.into(), 160, first);
+            covers.finish(Window::MAIN, src.into(), 160, first, None);
             let pixels = covers.cache.ready[src].bitmap.rgba().to_vec();
             covers.cache.frame += Duration::from_secs(1);
             assert!(covers.cache.make_room(MAX_BYTES, 1));
@@ -732,7 +1168,7 @@ mod tests {
                 kind,
             )
             .await;
-            covers.finish(src.into(), 160, hit);
+            covers.finish(Window::MAIN, src.into(), 160, hit, None);
             assert_eq!(covers.cache.ready[src].bitmap.rgba(), pixels);
             assert_eq!(
                 covers.encoded.get(&image_url(src, 320, kind)).is_some(),
@@ -782,7 +1218,7 @@ mod tests {
         let key = format!("picture:{SRC}");
         covers
             .cache
-            .finish_picture(key.clone(), tile.clone(), Some(full.clone()));
+            .finish_picture(key.clone(), tile.clone(), Some(full.clone()), None);
         assert!(covers.cache.full_bytes > WARM_BYTES);
         let mut app = Gallery {
             comments,
@@ -838,7 +1274,7 @@ mod tests {
         let mut screen = cpui::Offscreen::new(80., 80., 1.)?;
         ctx.frame(&mut screen, &mut app);
         assert_eq!(app.0.pending.len(), 1);
-        (&mut app.0.pending[0].job.task).await?;
+        app.0.pending[0].job.wait().await;
         app.0.poll();
         let key = format!("picture:{SRC}");
         let cover = &app.0.cache.ready[&key];
@@ -858,9 +1294,12 @@ mod tests {
         app.0.cache.frame += Duration::from_millis(1);
         let large = Bitmap::from_rgba(2048, 2048, vec![0; HOT_PICTURE_BYTES])
             .ok_or_else(|| anyhow::anyhow!("invalid image"))?;
-        app.0
-            .cache
-            .finish_picture("other".into(), tile.clone(), Some(Picture::new(large)));
+        app.0.cache.finish_picture(
+            "other".into(),
+            tile.clone(),
+            Some(Picture::new(large)),
+            None,
+        );
         app.0.cache.trim_originals();
         assert!(matches!(
             app.0.cache.ready[&key].original,
@@ -869,7 +1308,7 @@ mod tests {
         ctx.frame(&mut screen, &mut app);
         assert_eq!(app.0.pending.len(), 1);
         assert!(app.0.picture(SRC).is_some_and(|image| image.is_ok()));
-        (&mut app.0.pending[0].job.task).await?;
+        app.0.pending[0].job.wait().await;
         app.0.poll();
         let restored = &app.0.cache.ready[&key];
         assert_eq!(restored.bitmap.rgba().as_ptr(), tile.rgba().as_ptr());
@@ -880,19 +1319,177 @@ mod tests {
     }
 
     #[test]
-    fn picture_limits_and_small_retry_preserve_the_original_request() -> anyhow::Result<()> {
-        let src = "https://i0.hdslb.com/bfs/picture.png";
-        for request in [PictureRequest::List, PictureRequest::Preview] {
-            assert_eq!(image_url(src, 320, Kind::Picture(request)), src);
+    fn comment_pictures_use_the_original_url_and_dimensions() -> anyhow::Result<()> {
+        for ext in ["png", "jpg", "webp", "gif"] {
+            let src = format!("https://i0.hdslb.com/bfs/picture.{ext}");
+            for request in [PictureRequest::List, PictureRequest::Preview] {
+                assert_eq!(image_url(&src, 320, Kind::Picture(request)), src);
+            }
         }
-        assert_eq!(
-            image_url(src, 320, Kind::Picture(PictureRequest::Smaller)),
-            format!("{src}@320w.png")
-        );
-        let mut bytes = Cursor::new(Vec::new());
-        DynamicImage::new_luma8(1, PICTURE_MAX_EDGE + 1).write_to(&mut bytes, ImageFormat::Png)?;
-        assert!(decode_picture(bytes.get_ref()).is_none());
+        let frame = animation::decode(
+            moving_gif(1400, 12, gif::Repeat::Infinite)?,
+            Kind::Picture(PictureRequest::List),
+            320,
+        )
+        .ok_or_else(|| anyhow::anyhow!("GIF rejected"))?;
+        assert_eq!(frame.full.map(|p| p.original.size()), Some((1400, 12)));
         assert!(decode_picture(b"broken").is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn large_picture_keeps_its_last_row_in_the_preview() -> anyhow::Result<()> {
+        use image::{
+            ImageEncoder,
+            codecs::png::{CompressionType, FilterType, PngEncoder},
+        };
+        let (w, h) = (768, 16_385);
+        let mut pixels = vec![0; w * h];
+        pixels[w * h - 1] = 123;
+        let mut png = Vec::new();
+        PngEncoder::new_with_quality(
+            &mut png,
+            CompressionType::Uncompressed,
+            FilterType::NoFilter,
+        )
+        .write_image(&pixels, w as u32, h as u32, ColorType::L8.into())?;
+        assert!(png.len() > 8 * 1024 * 1024);
+        let mut covers = Covers::new()?;
+        let src: Arc<str> = Arc::from("https://example.invalid/long.png");
+        let key = format!("picture:{src}");
+        let loaded = load_image(
+            &src,
+            None,
+            async { Ok(png) },
+            PICTURE_TILE_EDGE,
+            Kind::Picture(PictureRequest::Preview),
+        )
+        .await;
+        covers.finish(
+            Window::MAIN,
+            key.clone(),
+            PICTURE_TILE_EDGE,
+            loaded,
+            Some(Arc::downgrade(&src)),
+        );
+        let cover = covers
+            .cache
+            .ready
+            .get(&key)
+            .ok_or_else(|| anyhow::anyhow!("PNG rejected"))?;
+        let Original::Cached(full) = &cover.original else {
+            anyhow::bail!("lost original during preview")
+        };
+        assert_eq!(cover.bitmap.size(), (15, 320));
+        assert_eq!(full.original.size(), (w as u32, h as u32));
+        assert!(full.original.rgba().ends_with(&[123, 123, 123, 255]));
+        drop(src);
+        covers.cache.trim_originals();
+        assert_eq!(covers.cache.full_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_rgba_decode_preserves_pixels_and_alpha() -> anyhow::Result<()> {
+        use image::ImageEncoder;
+        for (ty, pixels) in [
+            (ColorType::L8, &[1, 7, 37, 255][..]),
+            (ColorType::La8, &[5, 127, 42, 36, 10, 11, 83, 99][..]),
+            (ColorType::Rgb8, &[3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8][..]),
+            (
+                ColorType::Rgba8,
+                &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15][..],
+            ),
+            (ColorType::L16, &[0, 0, 255, 255, 1, 1, 10, 10][..]),
+        ] {
+            let mut png = Vec::new();
+            image::codecs::png::PngEncoder::new(&mut png).write_image(pixels, 2, 2, ty.into())?;
+            let (bitmap, full) =
+                decode_picture(&png).ok_or_else(|| anyhow::anyhow!("failed to decode {ty:?}"))?;
+            assert!(full.is_none());
+            assert_eq!(
+                bitmap.rgba(),
+                image::load_from_memory(&png)?.to_rgba8().as_raw()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oversize_picture_is_only_resident_while_previewing() -> anyhow::Result<()> {
+        use image::{
+            ImageEncoder,
+            codecs::png::{CompressionType, FilterType, PngEncoder},
+        };
+        const SRC: &str = "https://example.invalid/picture.png";
+        struct Gallery {
+            covers: Covers,
+            viewer: Option<Arc<str>>,
+        }
+        impl cpui::App for Gallery {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                self.covers.request_picture(ui, SRC);
+                if let Some(viewer) = &self.viewer {
+                    self.covers.preview_picture(ui, viewer);
+                }
+                self.covers.finish_frame(ui);
+            }
+        }
+        let mut app = Gallery {
+            covers: Covers::new()?,
+            viewer: None,
+        };
+        let mut png = Vec::new();
+        PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::NoFilter)
+            .write_image(
+                &vec![0; 2048 * 2048 * 4],
+                2048,
+                2048,
+                ColorType::Rgba8.into(),
+            )?;
+        let source: Arc<[u8]> = png.into();
+        app.covers
+            .encoded
+            .insert_picture(SRC.into(), source.clone());
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(80., 80., 1.)?;
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.covers.pending.len(), 1);
+        app.covers.pending[0].job.wait().await;
+        app.covers.poll();
+        let key = format!("picture:{SRC}");
+        let tile = app.covers.cache.ready[&key].bitmap.clone();
+        assert_eq!(app.covers.cache.bytes, 320 * 320 * 4);
+        assert_eq!(app.covers.cache.full_bytes, 0);
+        assert!(matches!(
+            app.covers.cache.ready[&key].original,
+            Original::Evicted
+        ));
+        app.viewer = Some(Arc::from(SRC));
+        ctx.frame(&mut screen, &mut app);
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.covers.pending.len(), 1);
+        assert!(app.covers.picture(SRC).is_some_and(|tile| tile.is_ok()));
+        app.covers.pending[0].job.wait().await;
+        app.covers.poll();
+        ctx.frame(&mut screen, &mut app);
+        assert!(app.covers.pending.is_empty());
+        assert_eq!(app.covers.cache.full_bytes, (2048 * 2048 + 1024 * 1024) * 4);
+        assert!(matches!(&app.covers.cache.ready[&key].original,
+            Original::Cached(full) if full.original.size() == (2048, 2048)));
+        app.viewer = None;
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.covers.cache.full_bytes, 0);
+        assert_eq!(
+            app.covers.cache.ready[&key].bitmap.rgba().as_ptr(),
+            tile.rgba().as_ptr()
+        );
+        assert!(
+            app.covers
+                .encoded
+                .get(SRC)
+                .is_some_and(|bytes| Arc::ptr_eq(&bytes, &source))
+        );
         Ok(())
     }
 
@@ -900,7 +1497,7 @@ mod tests {
     async fn failed_decodes_never_enter_either_tier() -> anyhow::Result<()> {
         let mut covers = Covers::new()?;
         let result = load_image("bad", None, async { Ok(vec![0; 12]) }, 160, Kind::Thumbnail).await;
-        covers.finish("bad".into(), 160, result);
+        covers.finish(Window::MAIN, "bad".into(), 160, result, None);
         assert!(covers.cache.ready.is_empty());
         assert!(covers.encoded.get("bad").is_none());
         assert!(covers.cache.cooling_down("bad", Instant::now()));
@@ -1004,7 +1601,7 @@ mod tests {
 
         let mut covers = Covers::new()?;
         let pixels = vec![0; rgba_bytes(221)];
-        let bitmap = widescreen_bitmap(pixels, 221, 124);
+        let bitmap = Bitmap::from_rgba(221, 124, pixels).and_then(widescreen_bitmap);
         covers
             .cache
             .finish("image".into(), 221, bitmap, Instant::now());

@@ -208,7 +208,7 @@ fn cover_bitmap(frame: VideoFrame) -> Option<Bitmap> {
     {
         return None;
     }
-    crate::covers::widescreen_bitmap(frame.data, w, h)
+    crate::covers::widescreen_bitmap(Bitmap::from_rgba(w, h, frame.data)?)
 }
 
 #[cfg(test)]

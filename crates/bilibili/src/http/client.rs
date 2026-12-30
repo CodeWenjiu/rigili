@@ -230,6 +230,17 @@ impl Client {
         referer: Option<&str>,
         params: &[(&str, String)],
     ) -> Result<(), ApiError> {
+        self.post_form_ack_data(url, referer, params)
+            .await
+            .map(drop)
+    }
+
+    pub(crate) async fn post_form_ack_data(
+        &self,
+        url: &str,
+        referer: Option<&str>,
+        params: &[(&str, String)],
+    ) -> Result<Option<serde_json::Value>, ApiError> {
         let response = self
             .send(url, || {
                 let request = self.http.post(url);
@@ -360,7 +371,7 @@ impl Client {
         Ok(data.or(result).unwrap_or_default())
     }
 
-    fn parse_ack(&self, body: &str) -> Result<(), ApiError> {
+    fn parse_ack(&self, body: &str) -> Result<Option<serde_json::Value>, ApiError> {
         let envelope: Envelope<serde_json::Value> = serde_json::from_str(body)?;
         if envelope.code == -401
             && let Some(decisions) = envelope
@@ -376,7 +387,8 @@ impl Client {
                 .collect::<Vec<_>>();
             rigili_monitor::monitor!("http", "risk control: {decisions:?}");
         }
-        self.check_code(envelope.code, envelope.message)
+        self.check_code(envelope.code, envelope.message)?;
+        Ok(envelope.data)
     }
 
     fn check_code(&self, code: i64, message: String) -> Result<(), ApiError> {
@@ -846,9 +858,14 @@ mod tests {
     #[test]
     fn accepts_acknowledgements_without_data() {
         let client = Client::with_data_dir(None).expect("client");
-        client
+        let empty = client
             .parse_ack(r#"{"code":0,"message":"0"}"#)
             .expect("acknowledgement");
+        assert!(empty.is_none());
+        let data = client
+            .parse_ack(r#"{"code":0,"data":{"reply":{"rpid":42}}}"#)
+            .expect("acknowledgement with reply");
+        assert_eq!(data, Some(serde_json::json!({"reply": {"rpid": 42}})));
 
         let error = client
             .parse_ack(r#"{"code":-400,"message":"请求错误"}"#)

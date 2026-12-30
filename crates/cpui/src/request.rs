@@ -286,6 +286,10 @@ impl<T: Send + 'static> Action<T> {
             .get_or_insert_with(|| Job::new(ui, start(Arc::clone(client))));
     }
 
+    pub(crate) fn start(&mut self, ui: &Ui<'_>, future: impl Future<Output = T> + Send + 'static) {
+        self.0.get_or_insert_with(|| Job::new(ui, future));
+    }
+
     pub(crate) fn is_pending(&self) -> bool {
         self.0.is_some()
     }

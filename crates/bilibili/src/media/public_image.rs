@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::TryReserveError, time::Duration};
 
 use reqwest::{Client, Url, header::REFERER, redirect::Policy};
 use tokio::sync::Semaphore;
@@ -6,10 +6,9 @@ use tokio::sync::Semaphore;
 use crate::{ApiError, http::USER_AGENT};
 
 const MAX_BYTES: usize = 512 * 1024;
-const MAX_PICTURE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 2;
 
-/// Cookie-free, size-limited downloads from the public cover CDN.
+/// Cookie-free downloads from the public image CDN.
 pub struct PublicImageClient {
     http: Client,
     slots: Semaphore,
@@ -47,17 +46,17 @@ impl PublicImageClient {
         })
     }
 
-    /// Accepts an HTTPS image URL, for example the result of [`crate::thumbnail`].
+    /// Downloads a size-limited image, for example the result of [`crate::thumbnail`].
     pub async fn fetch(&self, url: &str) -> Result<Vec<u8>, ApiError> {
-        self.fetch_limited(url, MAX_BYTES).await
+        self.download(url, Some(MAX_BYTES)).await
     }
 
-    /// Downloads an original comment image of up to 8 MiB from the public CDN.
+    /// Downloads an original comment image from the public CDN.
     pub async fn fetch_picture(&self, url: &str) -> Result<Vec<u8>, ApiError> {
-        self.fetch_limited(url, MAX_PICTURE_BYTES).await
+        self.download(url, None).await
     }
 
-    async fn fetch_limited(&self, url: &str, limit: usize) -> Result<Vec<u8>, ApiError> {
+    async fn download(&self, url: &str, limit: Option<usize>) -> Result<Vec<u8>, ApiError> {
         let url = Url::parse(url)
             .ok()
             .filter(allowed)
@@ -66,20 +65,18 @@ impl PublicImageClient {
             .slots
             .try_acquire()
             .map_err(|_| ApiError::InvalidResponse("图片请求已达并发上限".into()))?;
-        let mut response = self
+        let mut request = self
             .http
             .get(url)
-            .header(REFERER, "https://www.bilibili.com/")
-            .send()
-            .await?;
+            .header(REFERER, "https://www.bilibili.com/");
+        if limit.is_none() {
+            request = request.timeout(Duration::from_secs(30));
+        }
+        let mut response = request.send().await?;
         if !response.status().is_success() {
             return Err(ApiError::Status(response.status()));
         }
-        let length = response.content_length().unwrap_or(0);
-        if length > limit as u64 {
-            return Err(too_large());
-        }
-        let mut bytes = Vec::with_capacity(length as usize);
+        let mut bytes = response_buffer(response.content_length(), limit)?;
         while let Some(chunk) = response.chunk().await? {
             append_chunk(&mut bytes, &chunk, limit)?;
         }
@@ -102,10 +99,28 @@ fn too_large() -> ApiError {
     ApiError::InvalidResponse("图片超过大小限制".into())
 }
 
-fn append_chunk(bytes: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<(), ApiError> {
-    if bytes.len().saturating_add(chunk.len()) > limit {
+fn allocation_failed(_: TryReserveError) -> ApiError {
+    ApiError::InvalidResponse("无法为图片分配内存".into())
+}
+
+fn response_buffer(length: Option<u64>, limit: Option<usize>) -> Result<Vec<u8>, ApiError> {
+    let mut bytes = Vec::new();
+    if let (Some(length), Some(limit)) = (length, limit) {
+        if length > limit as u64 {
+            return Err(too_large());
+        }
+        bytes
+            .try_reserve_exact(length as usize)
+            .map_err(allocation_failed)?;
+    }
+    Ok(bytes)
+}
+
+fn append_chunk(bytes: &mut Vec<u8>, chunk: &[u8], limit: Option<usize>) -> Result<(), ApiError> {
+    if limit.is_some_and(|max| bytes.len().saturating_add(chunk.len()) > max) {
         return Err(too_large());
     }
+    bytes.try_reserve(chunk.len()).map_err(allocation_failed)?;
     bytes.extend_from_slice(chunk);
     Ok(())
 }
@@ -134,15 +149,25 @@ mod tests {
     }
 
     #[test]
-    fn enforces_both_limits_across_chunks_without_content_length() -> Result<(), ApiError> {
-        for limit in [MAX_BYTES, MAX_PICTURE_BYTES] {
-            let mut bytes = Vec::with_capacity(limit);
-            bytes.resize(limit - 1, 0);
-            assert!(append_chunk(&mut bytes, &[1, 2], limit).is_err());
-            append_chunk(&mut bytes, &[1], limit)?;
-            assert!(append_chunk(&mut bytes, &[2], limit).is_err());
-            assert_eq!(bytes.len(), limit);
-        }
+    fn limits_cover_headers_and_chunks_without_content_length() -> Result<(), ApiError> {
+        let limit = Some(MAX_BYTES);
+        assert!(response_buffer(Some(u64::MAX), limit).is_err());
+        let mut bytes = response_buffer(None, limit)?;
+        bytes.resize(MAX_BYTES - 1, 0);
+        assert!(append_chunk(&mut bytes, &[1, 2], limit).is_err());
+        append_chunk(&mut bytes, &[1], limit)?;
+        assert!(append_chunk(&mut bytes, &[2], limit).is_err());
+        assert_eq!(bytes.len(), MAX_BYTES);
+        Ok(())
+    }
+
+    #[test]
+    fn original_pictures_grow_past_eight_mib_without_trusting_the_header() -> Result<(), ApiError> {
+        let mut bytes = response_buffer(Some(u64::MAX), None)?;
+        assert_eq!(bytes.capacity(), 0);
+        bytes.resize(8 * 1024 * 1024, 0);
+        append_chunk(&mut bytes, &[1, 2], None)?;
+        assert!(bytes.ends_with(&[1, 2]));
         Ok(())
     }
 }

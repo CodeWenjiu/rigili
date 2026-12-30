@@ -497,6 +497,7 @@ impl Grid {
             } else {
                 ui.list(count).fill().row_height(layout.height).show(render)
             };
+            frame.covers.load_visible_gifs(ui, &list);
             let CardFrame {
                 mut interaction,
                 mut next_hover,
