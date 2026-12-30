@@ -77,19 +77,19 @@ pub struct UgcSeason {
 }
 
 impl UgcSeason {
-    pub fn episodes(&self) -> Vec<&UgcSeasonEpisode> {
+    pub fn iter_episodes(&self) -> impl Iterator<Item = &UgcSeasonEpisode> {
         self.sections
             .iter()
             .flat_map(|section| section.episodes.iter())
             .filter(|episode| !episode.bvid.is_empty())
-            .collect()
+    }
+
+    pub fn episodes(&self) -> Vec<&UgcSeasonEpisode> {
+        self.iter_episodes().collect()
     }
 
     pub fn has_episodes(&self) -> bool {
-        self.sections
-            .iter()
-            .flat_map(|section| section.episodes.iter())
-            .any(|episode| !episode.bvid.is_empty())
+        self.iter_episodes().next().is_some()
     }
 
     pub fn current_episode_index(
@@ -98,15 +98,16 @@ impl UgcSeason {
         aid: u64,
         selected_cid: Option<u64>,
     ) -> Option<usize> {
-        let episodes = self.episodes();
-        if let Some(cid) = selected_cid
-            && let Some(index) = episodes
-                .iter()
-                .position(|ep| ep.cid == cid && ep.matches_video(bvid, aid))
-        {
-            return Some(index);
+        let mut first = None;
+        for (index, ep) in self.iter_episodes().enumerate() {
+            if ep.matches_video(bvid, aid) {
+                if selected_cid.is_none_or(|cid| cid == ep.cid) {
+                    return Some(index);
+                }
+                first.get_or_insert(index);
+            }
         }
-        episodes.iter().position(|ep| ep.matches_video(bvid, aid))
+        first
     }
 
     pub fn adjacent_episode(
@@ -116,10 +117,9 @@ impl UgcSeason {
         selected_cid: Option<u64>,
         delta: isize,
     ) -> Option<&UgcSeasonEpisode> {
-        let episodes = self.episodes();
         let current = self.current_episode_index(bvid, aid, selected_cid)?;
         let next = current.checked_add_signed(delta)?;
-        episodes.get(next).copied()
+        self.iter_episodes().nth(next)
     }
 }
 

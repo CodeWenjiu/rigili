@@ -14,7 +14,7 @@ use crate::{
     Action, Job, Target,
     comments::Comments,
     details::Details,
-    info::{Group, Selection},
+    info::{Group, Rows, Selection},
     preferences::{Preferences, Style},
     queue::{Queue, Sound},
     source::{self, Source},
@@ -189,7 +189,7 @@ struct PanelHeader {
     later: Option<crate::watch_later::Button>,
     refreshing: bool,
     can_refresh: bool,
-    has_parts: bool,
+    group: Option<Group>,
     has_related: bool,
 }
 
@@ -261,13 +261,14 @@ impl PanelHeader {
                             if response.hovered() {
                                 ui.set_cursor(cpui::CursorIcon::Pointer);
                             }
-                            if next == Panel::Details && (self.has_parts || self.has_related) {
+                            if next == Panel::Details && (self.group.is_some() || self.has_related)
+                            {
                                 crate::back::context_menu(ui, &response, |ui| {
-                                    if self.has_parts && ui.menu_item("选集").clicked() {
-                                        action = Some(HeaderAction::Jump(Selection::Group(
-                                            Group::Parts,
-                                            None,
-                                        )));
+                                    if let Some(group) = self.group
+                                        && ui.menu_item("选集").clicked()
+                                    {
+                                        action =
+                                            Some(HeaderAction::Jump(Selection::Group(group, None)));
                                     }
                                     if self.has_related && ui.menu_item("相关推荐").clicked() {
                                         action = Some(HeaderAction::Jump(Selection::Related(0)));
@@ -691,8 +692,7 @@ impl Playback {
     pub(crate) fn open(&mut self, target: Target, new_tab: bool) {
         let previous = self.remember_sound();
         let metadata = self.source.as_ref().or(self.pending.as_ref());
-        let restore_part =
-            !metadata.is_some_and(|s| s.parts.iter().any(|(_, part)| part == &target));
+        let restore_part = !metadata.is_some_and(|s| Rows::new(s).contains(&target));
         if self
             .queue
             .open_or_select(target, new_tab, self.seconds(), metadata)
@@ -763,6 +763,14 @@ impl Playback {
         }
     }
 
+    fn remembered_part(&self, target: &Target) -> Option<u64> {
+        match target {
+            Target::History { bvid, .. } => self.preferences.last_cid(bvid),
+            Target::Video { bvid, .. } if self.restore_part => self.preferences.last_cid(bvid),
+            _ => None,
+        }
+    }
+
     fn resolve(&mut self, ui: &mut Ui<'_>, client: &Arc<Client>) {
         if self.source.is_some() || self.error.is_some() {
             return;
@@ -772,10 +780,7 @@ impl Playback {
                 return;
             };
             let client = client.clone();
-            let last = match &target {
-                Target::Video { bvid, .. } if self.restore_part => self.preferences.last_cid(bvid),
-                _ => None,
-            };
+            let last = self.remembered_part(&target);
             let part = self
                 .pending
                 .as_ref()
@@ -1006,6 +1011,7 @@ impl Playback {
             .zip(self.source.as_ref())
             .zip(status.as_ref());
         let metadata = self.source.as_ref().or(self.pending.as_ref());
+        let group = metadata.and_then(|source| Rows::new(source).group());
         let mut panel = if live {
             expanded = self.live_panel.is_some()
                 ^ (interactive && ui.shortcut_pressed(Shortcut::new('p')));
@@ -1096,7 +1102,7 @@ impl Playback {
                     let empty = Source::default();
                     let source = metadata.unwrap_or(&empty);
                     let pending_video = metadata.is_none()
-                        && matches!(self.queue.current(), Some(Target::Video { .. }));
+                        && self.queue.current().and_then(Target::video_ids).is_some();
                     let later_button = if pending_video {
                         Some(crate::watch_later::Button::Loading)
                     } else if !live && !source.bvid.is_empty() {
@@ -1113,7 +1119,7 @@ impl Playback {
                         future: self.queue.future_len(),
                         live,
                         later: later_button,
-                        has_parts: source.parts.len() > 1,
+                        group,
                         has_related: !source.related().is_empty(),
                         can_refresh: pending_video
                             || (!source.bvid.is_empty()
@@ -1312,11 +1318,14 @@ impl Playback {
                                 &mut self.preferences.controls.style,
                             );
                         }
-                        if !live && source.parts.len() > 1 && icon(ui, "选集", IconName::List) {
+                        if !live
+                            && let Some(group) = group
+                            && icon(ui, "选集", IconName::List)
+                        {
                             expanded = true;
                             panel = Panel::Details;
                             if let Some((browser, _)) = self.queue.info() {
-                                browser.jump(Selection::Group(Group::Parts, None));
+                                browser.jump(Selection::Group(group, None));
                             }
                         }
                         let (label, name) = if self.fullscreen {
@@ -2723,6 +2732,38 @@ mod tests {
         assert_eq!(app.playback.queue.current(), Some(&Target::Episode(3)));
         assert!(app.playback.error.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn retrying_history_keeps_the_local_fallback_until_the_part_is_resolved() {
+        let mut playback = Playback::default();
+        let history = Target::History {
+            bvid: "BV1".into(),
+            cid: 99,
+        };
+        let source = Source {
+            bvid: "BV1".into(),
+            cid: 2,
+            duration: 60.,
+            ..Source::default()
+        };
+        playback.preferences.remember(
+            &source,
+            &PlayerStatus {
+                phase: PlaybackPhase::Playing,
+                time_pos: 12.,
+                ..Default::default()
+            },
+            true,
+        );
+        playback.open(history.clone(), false);
+        assert_eq!(playback.remembered_part(&history), Some(2));
+        playback.reload();
+        assert_eq!(playback.remembered_part(&history), Some(2));
+        assert_eq!(
+            playback.remembered_part(&source::video_target("BV1".into(), 1)),
+            None
+        );
     }
 
     #[tokio::test]

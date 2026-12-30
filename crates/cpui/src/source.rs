@@ -1,11 +1,13 @@
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
 use rigili_bilibili::{
-    Client, Dash, DashAudio, EpisodeId, PgcEpisode, PgcPlayUrl, PgcSeason, PlayerInfo,
-    RecommendVideo, SubtitleInfo, VideoDetail, normalize_url,
+    ApiError, Client, Dash, DashAudio, EpisodeId, PgcEpisode,
+    PgcPlayUrl, PgcSeason, PlayUrl, PlayerInfo, RecommendVideo, SubtitleInfo, VideoDetail,
+    VideoInfo, normalize_url,
 };
 
 use crate::Target;
@@ -44,18 +46,22 @@ pub(crate) async fn resolve(
     on_metadata: impl FnOnce(&Source),
 ) -> Result<Source, String> {
     match target {
-        Target::Video { bvid, cid, start } if !bvid.trim().is_empty() => {
+        Target::Video { bvid, .. } | Target::History { bvid, .. } if !bvid.trim().is_empty() => {
+            let start = match target {
+                Target::Video { start, .. } => *start,
+                _ => None,
+            };
             let detail = client
                 .video_detail(bvid)
                 .await
                 .map_err(|_| "无法获取视频信息")?;
             if let Some(ep_id) = redirect_episode(&detail.view.redirect_url)? {
-                return resolve_pgc(client, &Target::Episode(ep_id), *start, Some(detail)).await;
+                return resolve_pgc(client, &Target::Episode(ep_id), start, Some(detail)).await;
             }
             let last_cid = last_cid.filter(|_| start.is_none());
-            let source = video_source(detail, bvid, *cid, last_cid)?;
+            let source = video_source(detail, target, last_cid)?;
             on_metadata(&source);
-            source.resolve_part(client, *start).await
+            source.resolve_part(client, start).await
         }
         Target::Season(id) | Target::Episode(id) if *id != 0 => {
             resolve_pgc(client, target, None, None).await
@@ -122,8 +128,26 @@ pub(crate) fn video_target(bvid: String, cid: u64) -> Target {
     }
 }
 
+pub(crate) fn part_label(page: &rigili_bilibili::VideoPage) -> Cow<'_, str> {
+    match page.part.trim() {
+        "" => Cow::Owned(format!("P{}", page.page)),
+        name => Cow::Borrowed(name),
+    }
+}
+
 fn valid_related(video: &RecommendVideo, current: &str) -> bool {
     video.cid != 0 && !video.bvid.trim().is_empty() && video.bvid != current
+}
+
+async fn playback_url<F: Future<Output = Result<PlayUrl, ApiError>>>(
+    mut request: impl FnMut() -> F,
+) -> Result<PlayUrl, ApiError> {
+    let play = request().await?;
+    if play.dash.is_some() {
+        return Ok(play);
+    }
+    rigili_monitor::monitor!("playback", "playurl returned no DASH data, retrying once");
+    request().await
 }
 
 impl Source {
@@ -174,7 +198,7 @@ impl Source {
         start: Option<f64>,
     ) -> Result<Self, String> {
         let (play, info) = tokio::join!(
-            client.playurl(&self.bvid, self.cid),
+            playback_url(|| client.playurl(&self.bvid, self.cid)),
             client.player_info(&self.bvid, self.cid, None)
         );
         let play = play.map_err(|_| "无法获取视频播放地址")?;
@@ -200,11 +224,10 @@ impl Source {
                 .iter()
                 .filter(|page| page.cid != 0)
                 .map(|page| {
-                    let label = match page.part.trim() {
-                        "" => format!("P{}", page.page),
-                        name => format!("P{} · {name}", page.page),
-                    };
-                    (label, video_target(self.bvid.clone(), page.cid))
+                    (
+                        part_label(page).into_owned(),
+                        video_target(self.bvid.clone(), page.cid),
+                    )
                 })
                 .collect();
         }
@@ -255,30 +278,30 @@ impl Source {
     }
 }
 
+pub(crate) fn default_cid(view: &VideoInfo, history: Option<u64>, last: Option<u64>) -> u64 {
+    [history, last, Some(view.cid)]
+        .into_iter()
+        .flatten()
+        .find(|&cid| cid != 0 && (cid == view.cid || view.pages.iter().any(|p| p.cid == cid)))
+        .or_else(|| view.pages.iter().find(|p| p.cid != 0).map(|p| p.cid))
+        .unwrap_or_default()
+}
+
 fn video_source(
     mut detail: VideoDetail,
-    bvid: &str,
-    requested: u64,
+    target: &Target,
     last_cid: Option<u64>,
 ) -> Result<Source, String> {
+    let (bvid, requested) = target.video_ids().ok_or("无效的播放目标")?;
     if detail.view.bvid.is_empty() {
         bvid.clone_into(&mut detail.view.bvid);
     }
     let view = &detail.view;
     let bvid = &view.bvid;
-    let remembered =
-        last_cid.filter(|&last| last != 0 && view.pages.iter().any(|page| page.cid == last));
-    let cid = if requested != 0 && requested != view.cid {
-        requested
-    } else if let Some(last) = remembered {
-        last
-    } else if view.cid != 0 {
-        view.cid
-    } else {
-        view.pages
-            .iter()
-            .find(|page| page.cid != 0)
-            .map_or(0, |page| page.cid)
+    let cid = match target {
+        Target::History { .. } => default_cid(view, Some(requested), last_cid),
+        _ if requested != 0 && requested != view.cid => requested,
+        _ => default_cid(view, None, last_cid),
     };
     let page = view.pages.iter().find(|page| page.cid == cid);
     if cid == 0 || (page.is_none() && cid != view.cid && !view.pages.is_empty()) {
@@ -656,9 +679,7 @@ impl Source {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rigili_bilibili::{
-        DashVideo, PgcProgress, PgcUserStatus, PlayUrl, RecommendVideo, VideoInfo, VideoPage,
-    };
+    use rigili_bilibili::{DashVideo, PgcProgress, PgcUserStatus, RecommendVideo, VideoPage};
     use serde_json::{Value, json};
 
     type FixtureResult = Result<(), Box<dyn std::error::Error>>;
@@ -861,6 +882,40 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn only_missing_dash_gets_one_more_playback_request() -> FixtureResult {
+        let mut fixture: Value =
+            serde_json::from_str(include_str!("../../bilibili/fixtures/playurl.json"))?;
+        let ready: PlayUrl = serde_json::from_value(fixture["data"].take())?;
+        let missing: PlayUrl = serde_json::from_value(json!({"dash": null}))?;
+        for (first, second, calls, playable) in [
+            (&ready, &missing, 1, true),
+            (&missing, &ready, 2, true),
+            (&missing, &missing, 2, false),
+        ] {
+            let mut attempts = 0;
+            let play = playback_url(|| {
+                attempts += 1;
+                std::future::ready(Ok(if attempts == 1 { first } else { second }.clone()))
+            })
+            .await?;
+            assert_eq!(attempts, calls);
+            assert_eq!(play.dash.is_some(), playable);
+        }
+        let mut attempts = 0;
+        let denied = playback_url(|| {
+            attempts += 1;
+            std::future::ready(Err(ApiError::Bilibili {
+                code: -101,
+                message: "未登录".into(),
+            }))
+        })
+        .await;
+        assert!(denied.is_err_and(|error| error.is_login_required()));
+        assert_eq!(attempts, 1);
+        Ok(())
+    }
+
     #[test]
     fn remembered_part_only_applies_to_default_opens() -> FixtureResult {
         let mut fixture: Value =
@@ -871,7 +926,13 @@ mod tests {
         };
         let first = detail.view.cid;
         let second = detail.view.pages[1].cid;
-        let open = |cid, last| video_source(detail.clone(), &detail.view.bvid, cid, last);
+        let open = |cid, last| {
+            video_source(
+                detail.clone(),
+                &video_target(detail.view.bvid.clone(), cid),
+                last,
+            )
+        };
         let source = open(0, Some(second))?;
         assert_eq!((source.cid, source.duration), (second, 2881.));
         assert_eq!(open(first, Some(second))?.cid, second);
@@ -880,6 +941,64 @@ mod tests {
         assert_eq!(open(0, Some(99))?.cid, first);
         assert!(open(99, Some(second)).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn history_checks_the_current_parts_before_requesting_streams() -> FixtureResult {
+        let mut fixture: Value =
+            serde_json::from_str(include_str!("../../bilibili/fixtures/view.json"))?;
+        let mut detail = VideoDetail {
+            view: serde_json::from_value(fixture["data"].take())?,
+            ..Default::default()
+        };
+        let bvid = detail.view.bvid.clone();
+        let first = detail.view.cid;
+        let second = detail.view.pages[1].cid;
+        let history = |cid| Target::History {
+            bvid: bvid.clone(),
+            cid,
+        };
+        let uploads = video_target(bvid.clone(), 0);
+        let resumed = video_source(detail.clone(), &history(second), Some(first))?;
+        assert_eq!((resumed.cid, resumed.duration), (second, 2881.));
+        assert_eq!(
+            video_source(detail.clone(), &history(first), Some(second))?.cid,
+            first
+        );
+        for last in [None, Some(second), Some(99)] {
+            let expected = video_source(detail.clone(), &uploads, last)?;
+            for cid in [0, 99] {
+                let actual = video_source(detail.clone(), &history(cid), last)?;
+                assert_eq!(
+                    (actual.cid, actual.duration),
+                    (expected.cid, expected.duration)
+                );
+            }
+        }
+        detail.view.pages.clear();
+        let changed = video_source(detail.clone(), &history(second), Some(second))?;
+        assert_eq!(
+            (changed.cid, changed.duration),
+            (first, detail.view.duration as f64)
+        );
+        detail.view.cid = 0;
+        assert!(video_source(detail, &history(second), Some(second)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn part_numbers_only_fill_blank_titles() {
+        let mut page = VideoPage {
+            cid: 22,
+            page: 2,
+            part: " 神秘p2 ".into(),
+            duration: 22,
+        };
+        assert_eq!(part_label(&page), "神秘p2");
+        page.part = "P2 手记".into();
+        assert_eq!(part_label(&page), "P2 手记");
+        page.part = "  ".into();
+        assert_eq!(part_label(&page), "P2");
     }
 
     #[test]
@@ -913,10 +1032,12 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert_eq!(video_source(detail.clone(), "BV1", 0, None)?.cid, 11);
-        assert!(video_source(detail.clone(), "BV1", 99, None).is_err());
-        let source = video_source(detail, "BV1", 22, None)?;
+        let target = |cid| video_target("BV1".into(), cid);
+        assert_eq!(video_source(detail.clone(), &target(0), None)?.cid, 11);
+        assert!(video_source(detail.clone(), &target(99), None).is_err());
+        let source = video_source(detail, &target(22), None)?;
         assert_eq!((source.aid, source.cid, source.duration), (8, 22, 100.));
+        assert_eq!(source.parts[1].0, "B");
         assert_eq!(source.parts[1].1, video_target("BV1".into(), 22));
         assert_eq!(source.related()[0].bvid, "BV2");
         assert_eq!(source.related()[0].cid, 33);
@@ -938,7 +1059,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let mut source = video_source(detail.clone(), "BV1", 0, None)?;
+        let mut source = video_source(detail.clone(), &video_target("BV1".into(), 0), None)?;
         assert_eq!(source.author(), Some(30));
         assert_eq!(source.comment_count(), 24);
         assert_eq!(source.related().len(), 1);

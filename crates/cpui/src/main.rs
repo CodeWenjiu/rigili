@@ -115,6 +115,10 @@ enum Target {
         cid: u64,
         start: Option<f64>,
     },
+    History {
+        bvid: String,
+        cid: u64,
+    },
     Live(u64),
     Season(u64),
     Episode(u64),
@@ -122,6 +126,15 @@ enum Target {
     Folder(u64),
     Article(u64),
     Local(String),
+}
+
+impl Target {
+    fn video_ids(&self) -> Option<(&str, u64)> {
+        match self {
+            Self::Video { bvid, cid, .. } | Self::History { bvid, cid } => Some((bvid, *cid)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -846,7 +859,7 @@ fn help(ui: &mut Ui<'_>, player: bool) {
         ("打开 UP 主空间 / 展开简介", "A / E"),
         ("点赞 / 三连（最多投 2 枚硬币）", "U / 长按 U 2 秒"),
         ("发弹幕（聚焦评论区时写评论）", "/"),
-        ("进入选集、合集或回复 / 返回上一级", "L / H"),
+        ("逐层进入合集、分 P 或回复 / 返回上一级", "L / H"),
         ("展开评论 / 点赞 / 看图", "E / U / O"),
         ("收起 / 展开播放列表分支", "H / L"),
         ("删除选中的分支", "Delete"),

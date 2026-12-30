@@ -3,16 +3,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cpui::{CursorIcon, IconName, Ui};
 use rigili_bilibili::{
-    ArchiveRelation, Client, FavFolder, Owner, VideoDetail, VideoInfo, WatchReport,
+    ApiError, ArchiveRelation, Client, FavFolder, Owner, RecommendVideo, VideoDetail, VideoInfo,
+    WatchReport,
 };
 use rigili_player::{PlaybackPhase, PlayerStatus};
 
-use crate::info::{Group, Rows, Selection};
+use crate::info::{Browser, Group, Rows, Selection};
 use crate::player::{SIDEBAR_FOCUS_WIDTH, sidebar_card, sidebar_expand};
 use crate::queue::{Queue, sync_scroll};
+use crate::request::{ApiAction, Load};
 use crate::source::{Source, video_target};
 use crate::tooltip::{self, Hint};
-use crate::{Covers, Job, Load, Target};
+use crate::{Covers, Target};
 
 const RELATED_PAGE_SIZE: u32 = 10;
 
@@ -22,9 +24,9 @@ pub(crate) struct Details {
     bvid: String,
     account: Option<u64>,
     top: Option<(usize, f32)>,
-    refresh: Option<Job<Option<VideoDetail>>>,
+    refresh: ApiAction<VideoDetail>,
     refresh_failed: bool,
-    more: Option<Job<Option<Vec<rigili_bilibili::RecommendVideo>>>>,
+    more: ApiAction<Vec<RecommendVideo>>,
     more_failed: bool,
     tags: Load<Vec<String>>,
     relation: Load<ArchiveRelation>,
@@ -34,9 +36,9 @@ pub(crate) struct Details {
     pending_like: bool,
     keyboard: LikePress,
     pointer: LikePress,
-    triple: Option<Job<Option<ArchiveRelation>>>,
+    triple: ApiAction<ArchiveRelation>,
     pub(crate) expanded_description: bool,
-    action: Option<Job<Option<Action>>>,
+    action: ApiAction<Action>,
     message: Option<&'static str>,
     history: History,
 }
@@ -96,14 +98,24 @@ impl LikePress {
     }
 }
 
-async fn triple(client: &Client, account: u64, aid: u64, bvid: &str) -> Option<ArchiveRelation> {
-    let current = || client.account_uid().ok() == Some(account);
-    if !current() {
-        return None;
+fn ensure_account(client: &Client, account: u64) -> Result<(), ApiError> {
+    if client.account_uid()? != account {
+        return Err(ApiError::InvalidResponse("登录状态已改变".into()));
     }
-    let mut state = client.archive_relation(aid).await.ok()?;
+    Ok(())
+}
+
+async fn triple(
+    client: &Client,
+    account: u64,
+    aid: u64,
+    bvid: &str,
+) -> Result<ArchiveRelation, ApiError> {
+    let current = || client.account_uid().ok() == Some(account);
+    ensure_account(client, account)?;
+    let mut state = client.archive_relation(aid).await?;
     if !state.like && current() {
-        client.set_like(aid, true).await.ok()?;
+        client.set_like(aid, true).await?;
         state.like = true;
     }
     if !state.favorite
@@ -122,7 +134,7 @@ async fn triple(client: &Client, account: u64, aid: u64, bvid: &str) -> Option<A
     if coins > 0 && current() && client.add_coin(aid, bvid, coins, false).await.is_ok() {
         state.coin += coins;
     }
-    Some(state)
+    Ok(state)
 }
 
 impl Details {
@@ -157,29 +169,26 @@ impl Details {
         if source.bvid.trim().is_empty() {
             return;
         }
-        self.tags.poll();
-        if let Some(result) = self.more.as_mut().and_then(Job::poll) {
-            self.more = None;
-            self.more_failed = result.is_none();
-            if let Some(items) = result {
+        if let Some(result) = self.more.poll() {
+            self.more_failed = result.is_err();
+            if let Ok(items) = result {
                 source.append_related(items, RELATED_PAGE_SIZE);
             }
         }
-        if let Some(result) = self.refresh.as_mut().and_then(Job::poll) {
-            self.refresh = None;
-            self.refresh_failed = !result
-                .zip(queue.info())
-                .is_some_and(|(detail, (browser, _))| browser.refresh(source, detail));
+        if let Some(result) = self.refresh.poll() {
+            self.refresh_failed = match (result, queue.info()) {
+                (Ok(detail), Some((browser, _))) => !browser.refresh(source, detail),
+                _ => true,
+            };
         }
-        if source.detail.is_none() && self.refresh.is_none() && !self.refresh_failed {
-            let client = Arc::clone(client);
+        if source.detail.is_none() && !self.refresh.is_pending() && !self.refresh_failed {
             let bvid = self.bvid.clone();
-            self.refresh = Some(Job::new(ui, async move {
-                client.view(&bvid).await.ok().map(|view| VideoDetail {
-                    view,
+            self.refresh.request(ui, client, |client| async move {
+                Ok(VideoDetail {
+                    view: client.view(&bvid).await?,
                     ..Default::default()
                 })
-            }));
+            });
         }
         let (Some(account), Some(target)) = (self.account, queue.current()) else {
             return;
@@ -188,25 +197,20 @@ impl Details {
             self.history
                 .tick(ui, client, source, target, status, account);
         }
-        self.relation.poll();
-        self.following.poll();
-
-        self.folders.poll();
-        if let Some(result) = self.action.as_mut().and_then(Job::poll) {
-            self.action = None;
+        if let Some(result) = self.action.poll() {
             self.message = match result {
-                Some(action) => {
+                Ok(action) => {
                     self.apply(action);
                     None
                 }
-                None => Some("操作失败，请检查登录状态后重试"),
+                Err(_) => Some("操作失败，请检查登录状态后重试"),
             };
         }
-        if let Some(result) = self.triple.as_mut().and_then(Job::poll) {
-            self.triple = None;
+        if let Some(result) = self.triple.poll() {
             self.finish_triple(result);
         }
-        if self.pending_like && !matches!(self.relation, Load::Pending(_)) {
+        self.relation.poll();
+        if self.pending_like && !self.relation.is_pending() {
             self.pending_like = false;
             if matches!(self.relation, Load::Ready(_)) {
                 self.like(ui, client, source.aid);
@@ -217,30 +221,28 @@ impl Details {
     }
 
     pub(crate) fn refreshing(&self) -> bool {
-        self.refresh.is_some()
+        self.refresh.is_pending()
     }
 
     pub(crate) fn refresh(&mut self, ui: &Ui<'_>, client: &Arc<Client>) {
-        if self.refresh.is_some() || self.bvid.is_empty() {
+        if self.refresh.is_pending() || self.bvid.is_empty() {
             return;
         }
         self.refresh_failed = false;
-        self.more = None;
+        self.more.cancel();
         self.more_failed = false;
-        self.tags = Load::Idle;
-        let client = Arc::clone(client);
+        self.tags.invalidate();
         let bvid = self.bvid.clone();
-        self.refresh = Some(Job::new(ui, async move {
-            client.video_detail(&bvid).await.ok()
-        }));
+        self.refresh.request(ui, client, |client| async move {
+            client.video_detail(&bvid).await
+        });
     }
 
     fn load_relation(&mut self, ui: &Ui<'_>, client: &Arc<Client>) {
-        let client = Arc::clone(client);
         let aid = self.aid;
-        self.relation = Load::Pending(Job::new(ui, async move {
-            client.archive_relation(aid).await.ok()
-        }));
+        self.relation.load(ui, client, |client| async move {
+            client.archive_relation(aid).await
+        });
     }
 
     pub(crate) fn cancel_press(&mut self) {
@@ -269,23 +271,22 @@ impl Details {
         match intent {
             Some(LikeIntent::Toggle) => self.like(ui, client, self.aid),
             Some(LikeIntent::Triple) => {
-                let client = Arc::clone(client);
                 let aid = self.aid;
                 let bvid = self.bvid.clone();
                 self.message = None;
                 self.picker = None;
-                self.triple = Some(Job::new(ui, async move {
+                self.triple.request(ui, client, |client| async move {
                     triple(&client, account, aid, &bvid).await
-                }));
+                });
             }
             None => {}
         }
     }
 
-    fn finish_triple(&mut self, result: Option<ArchiveRelation>) {
-        let Some(state) = result else {
+    fn finish_triple(&mut self, result: Result<ArchiveRelation, ApiError>) {
+        let Ok(state) = result else {
             self.message = Some("三连失败，请检查登录状态后重试");
-            self.relation = Load::Idle;
+            self.relation.invalidate();
             return;
         };
         self.message = Some(if state.like && state.favorite && state.coin >= 2 {
@@ -294,7 +295,7 @@ impl Details {
             "三连未全部完成，请检查投币和收藏状态"
         });
         self.relation = Load::Ready(state);
-        self.folders = Load::Idle;
+        self.folders.invalidate();
     }
 
     fn like(&mut self, ui: &Ui<'_>, client: &Arc<Client>, aid: u64) {
@@ -304,7 +305,8 @@ impl Details {
         if let Some(relation) = self.relation.value() {
             self.submit(ui, client, Action::Like(!relation.like));
         } else {
-            if !matches!(self.relation, Load::Pending(_)) {
+            if !self.relation.is_pending() {
+                self.relation.invalidate();
                 self.load_relation(ui, client);
             }
             self.pending_like = true;
@@ -312,7 +314,7 @@ impl Details {
     }
 
     fn busy(&self) -> bool {
-        self.pending_like || self.action.is_some() || self.triple.is_some()
+        self.pending_like || self.action.is_pending() || self.triple.is_pending()
     }
 
     fn submit(&mut self, ui: &Ui<'_>, client: &Arc<Client>, action: Action) {
@@ -320,23 +322,19 @@ impl Details {
         if self.busy() || self.aid == 0 {
             return;
         }
-        let client = Arc::clone(client);
         let aid = self.aid;
         let bvid = self.bvid.clone();
         self.message = None;
-        self.action = Some(Job::new(ui, async move {
-            if client.account_uid().ok() != Some(account) {
-                return None;
-            }
+        self.action.request(ui, client, |client| async move {
+            ensure_account(&client, account)?;
             match action {
                 Action::Like(on) => client.set_like(aid, on).await,
                 Action::Coin(count) => client.add_coin(aid, &bvid, count, false).await,
                 Action::Favorite(id, on) => client.set_favorite(aid, id, on).await,
                 Action::Follow(mid, on) => client.modify_relation(mid, on).await,
-            }
-            .ok()?;
-            Some(action)
-        }));
+            }?;
+            Ok(action)
+        });
     }
 
     fn apply(&mut self, action: Action) {
@@ -424,24 +422,18 @@ impl Details {
                                     clicked
                                 }
                                 Selection::Group(group, _) => {
-                                    let entered = match selection {
-                                        Some(Selection::Group(selected, index))
-                                            if selected == group =>
-                                        {
-                                            index
-                                        }
-                                        _ => None,
-                                    };
                                     let focus = EpisodeFocus {
-                                        selected,
-                                        entered,
+                                        selection,
                                         outline,
                                         reveal,
                                     };
-                                    let clicked = episode_list(ui, source, &rows, group, focus);
+                                    let clicked = ui.key(source.cid, |ui| {
+                                        episode_list(ui, source, &rows, group, browser, focus)
+                                    });
                                     ui.separator();
                                     clicked
                                 }
+                                Selection::Part(..) => unreachable!("分 P 在合集内显示"),
                                 Selection::Related(index) => {
                                     let video = &source.related()[index];
                                     let target = video_target(video.bvid.clone(), video.cid);
@@ -469,21 +461,19 @@ impl Details {
                     selection.map(|s| rows.index(s)),
                 );
                 if let Some(page) = source.next_related
-                    && self.more.is_none()
+                    && !self.more.is_pending()
                     && !self.more_failed
-                    && self.refresh.is_none()
+                    && !self.refresh.is_pending()
                     && let Some(scroll) = ui.scroll_metrics(&list)
                     && scroll.offset > 0.
                     && scroll.max_offset() - scroll.offset <= 160. * ui.theme().text_scale
                 {
-                    let client = Arc::clone(client);
-                    self.more = Some(Job::new(ui, async move {
+                    self.more.request(ui, client, |client| async move {
                         client
                             .recommend(page, RELATED_PAGE_SIZE)
                             .await
-                            .ok()
                             .map(|r| r.item)
-                    }));
+                    });
                 }
             },
         );
@@ -492,7 +482,7 @@ impl Details {
 
     fn footer(&mut self, ui: &mut Ui<'_>) {
         ui.column().w_fill().pb(24).items_center().children(|ui| {
-            if self.more.is_some() {
+            if self.more.is_pending() {
                 ui.text("正在加载推荐…").text_size(12).muted();
             } else if self.more_failed {
                 ui.text("推荐加载失败").text_size(12).muted();
@@ -566,23 +556,19 @@ impl Details {
     }
 
     fn tags(&mut self, ui: &mut Ui<'_>, client: &Arc<Client>, bvid: &str) -> Option<String> {
-        if matches!(self.tags, Load::Idle) {
-            let client = Arc::clone(client);
+        self.tags.load(ui, client, |client| {
             let bvid = bvid.to_owned();
-            self.tags = Load::Pending(Job::new(ui, async move {
+            async move {
                 let mut seen = std::collections::HashSet::new();
-                Some(
-                    client
-                        .video_tags(&bvid)
-                        .await
-                        .ok()?
-                        .into_iter()
-                        .map(|tag| tag.tag_name.trim().to_owned())
-                        .filter(|tag| !tag.is_empty() && seen.insert(tag.clone()))
-                        .collect(),
-                )
-            }));
-        }
+                Ok(client
+                    .video_tags(&bvid)
+                    .await?
+                    .into_iter()
+                    .map(|tag| tag.tag_name.trim().to_owned())
+                    .filter(|tag| !tag.is_empty() && seen.insert(tag.clone()))
+                    .collect())
+            }
+        });
         let mut search = None;
         match &self.tags {
             Load::Ready(tags) if !tags.is_empty() => {
@@ -601,14 +587,14 @@ impl Details {
             Load::Pending(_) => {
                 ui.text("正在加载相关词条…").text_size(12).muted();
             }
-            Load::Failed
+            Load::Failed(_)
                 if ui
                     .button("相关词条加载失败，点击重试")
                     .small()
                     .ghost()
                     .clicked() =>
             {
-                self.tags = Load::Idle;
+                self.tags.invalidate();
                 ui.request_repaint();
             }
             _ => {}
@@ -617,15 +603,14 @@ impl Details {
     }
 
     fn follow_button(&mut self, ui: &mut Ui<'_>, client: &Arc<Client>, mid: u64) {
-        if self.account.is_some() && matches!(self.following, Load::Idle) {
-            let client = Arc::clone(client);
-            self.following = Load::Pending(Job::new(ui, async move {
-                Some(client.relation_status(mid).await.ok()?.is_followed())
-            }));
+        if self.account.is_some() {
+            self.following.load(ui, client, |client| async move {
+                Ok(client.relation_status(mid).await?.is_followed())
+            });
         }
-        if matches!(self.following, Load::Failed) {
+        if matches!(self.following, Load::Failed(_)) {
             if ui.button("重试关注状态").small().ghost().clicked() {
-                self.following = Load::Idle;
+                self.following.invalidate();
                 ui.request_repaint();
             }
             return;
@@ -641,7 +626,7 @@ impl Details {
             ui.button("关注").icon(IconName::Plus).small().primary()
         };
         let button = button
-            .disabled(self.busy() || matches!(self.following, Load::Pending(_)))
+            .disabled(self.busy() || self.following.is_pending())
             .response();
         if on {
             button.hint(ui, "取消关注");
@@ -656,7 +641,7 @@ impl Details {
     }
 
     fn actions(&mut self, ui: &mut Ui<'_>, client: &Arc<Client>, view: Option<&VideoInfo>) {
-        if self.account.is_some() && self.aid != 0 && matches!(self.relation, Load::Idle) {
+        if self.account.is_some() && self.aid != 0 {
             self.load_relation(ui, client);
         }
 
@@ -758,9 +743,10 @@ impl Details {
             Some(Picker::Folders) => self.folder_picker(ui, client),
             None => {}
         }
-        if matches!(self.relation, Load::Failed)
+        if matches!(self.relation, Load::Failed(_))
             && action_button(ui, "互动状态加载失败，重试", busy)
         {
+            self.relation.invalidate();
             self.load_relation(ui, client);
         }
 
@@ -790,20 +776,15 @@ impl Details {
 
     fn folder_picker(&mut self, ui: &mut Ui<'_>, client: &Arc<Client>) {
         let Some(mid) = self.account else { return };
-        if matches!(self.folders, Load::Idle) {
-            let client = Arc::clone(client);
-            let aid = self.aid;
-            self.folders = Load::Pending(Job::new(ui, async move {
-                let folders = client.fav_folders_with_state(mid, aid).await.ok()?;
-                Some(
-                    folders
-                        .into_items()
-                        .into_iter()
-                        .filter(|f| f.id != 0 && f.is_valid())
-                        .collect(),
-                )
-            }));
-        }
+        let aid = self.aid;
+        self.folders.load(ui, client, |client| async move {
+            let folders = client.fav_folders_with_state(mid, aid).await?;
+            Ok(folders
+                .into_items()
+                .into_iter()
+                .filter(|f| f.id != 0 && f.is_valid())
+                .collect())
+        });
         let mut change = None;
         match &self.folders {
             Load::Ready(folders) if folders.is_empty() => {
@@ -829,9 +810,9 @@ impl Details {
                     });
                 }
             }
-            Load::Failed => {
+            Load::Failed(_) => {
                 if action_button(ui, "收藏夹加载失败，重试", false) {
-                    self.folders = Load::Idle;
+                    self.folders.invalidate();
                     ui.request_repaint();
                 }
             }
@@ -937,8 +918,7 @@ fn copy_link(ui: &mut Ui<'_>, bvid: &str) {
 }
 
 struct EpisodeFocus {
-    selected: Option<cpui::Color>,
-    entered: Option<usize>,
+    selection: Option<Selection>,
     outline: cpui::Color,
     reveal: bool,
 }
@@ -946,26 +926,71 @@ struct EpisodeFocus {
 enum SeasonRow<'a> {
     Heading(&'a str),
     Episode(usize, &'a rigili_bilibili::UgcSeasonEpisode),
+    Part(usize, usize, &'a rigili_bilibili::VideoPage),
 }
 
-fn season_rows(season: &rigili_bilibili::UgcSeason) -> (Vec<SeasonRow<'_>>, usize) {
-    let mut rows = Vec::new();
+fn episode_position(
+    entries: &[SeasonRow<'_>],
+    current: Option<usize>,
+    selected: Option<Selection>,
+    cid: u64,
+) -> Option<usize> {
+    if entries.is_empty() {
+        return match selected {
+            Some(Selection::Group(Group::Parts, index)) => index,
+            _ => current,
+        };
+    }
+    let mut parent = None;
+    for (row, entry) in entries.iter().enumerate() {
+        match *entry {
+            SeasonRow::Heading(_) => {}
+            SeasonRow::Episode(i, _) => {
+                if selected == Some(Selection::Group(Group::Season, Some(i))) {
+                    return Some(row);
+                }
+                if current == Some(i) {
+                    parent = Some(row);
+                }
+            }
+            SeasonRow::Part(i, part, page) => {
+                if selected == Some(Selection::Part(i, part))
+                    || (selected.is_none() && current == Some(i) && page.cid == cid)
+                {
+                    return Some(row);
+                }
+            }
+        }
+    }
+    parent
+}
+
+fn season_rows<'a>(rows: &Rows<'a>, expanded: Option<usize>) -> (Vec<SeasonRow<'a>>, usize) {
+    let mut entries = Vec::new();
     let mut count = 0;
-    let sections = season
-        .sections
-        .iter()
+    let sections = rows
+        .season
+        .into_iter()
+        .flat_map(|s| &s.sections)
         .filter(|s| s.episodes.iter().any(|ep| !ep.bvid.is_empty()));
     let headings = sections.clone().nth(1).is_some();
     for section in sections {
         if headings && !section.title.is_empty() {
-            rows.push(SeasonRow::Heading(&section.title));
+            entries.push(SeasonRow::Heading(&section.title));
         }
-        for episode in section.episodes.iter().filter(|ep| !ep.bvid.is_empty()) {
-            rows.push(SeasonRow::Episode(count, episode));
+        for ep in section.episodes.iter().filter(|ep| !ep.bvid.is_empty()) {
+            entries.push(SeasonRow::Episode(count, ep));
+            if expanded == Some(count) && rows.pages(ep).nth(1).is_some() {
+                entries.extend(
+                    rows.pages(ep)
+                        .enumerate()
+                        .map(|(part, page)| SeasonRow::Part(count, part, page)),
+                );
+            }
             count += 1;
         }
     }
-    (rows, count)
+    (entries, count)
 }
 
 fn episode_list(
@@ -973,10 +998,12 @@ fn episode_list(
     source: &Source,
     rows: &Rows<'_>,
     group: Group,
+    browser: &mut Browser,
     focus: EpisodeFocus,
 ) -> Option<crate::Action> {
     let t = ui.theme();
     let current = rows.current(group);
+    let expanded = browser.expanded(current);
     let (heading, entries, count, unit) = match group {
         Group::Parts => ("选集".to_owned(), Vec::new(), source.parts.len(), "P"),
         Group::Season => {
@@ -986,7 +1013,7 @@ fn episode_list(
             } else {
                 format!("合集 · {}", season.title)
             };
-            let (entries, count) = season_rows(season);
+            let (entries, count) = season_rows(rows, expanded);
             (heading, entries, count, "集")
         }
     };
@@ -995,13 +1022,15 @@ fn episode_list(
     } else {
         entries.len()
     };
+    let selected = focus.selection == Some(Selection::Group(group, None));
+    let entered = focus
+        .selection
+        .filter(|s| matches!(s, Selection::Group(_, Some(_)) | Selection::Part(..)));
     let mut action = None;
     ui.column().w_fill().py(8).children(|ui| {
-        sidebar_card(ui, focus.selected)
+        sidebar_card(ui, selected.then_some(focus.outline))
             .gap(8)
-            .when(focus.entered.is_some(), |c| {
-                c.border(1, t.accent.alpha(0.35))
-            })
+            .when(entered.is_some(), |c| c.border(1, t.accent.alpha(0.35)))
             .children(|ui| {
                 ui.row().w_fill().items_center().gap(8).children(|ui| {
                     ui.text(&heading)
@@ -1023,108 +1052,160 @@ fn episode_list(
                     .row_height(row_height)
                     .scrollbar_gutter()
                     .show(|ui, row| {
-                        if let Some(clicked) = episode_row(
-                            ui,
-                            source,
-                            entries.get(row),
-                            row,
-                            current,
-                            &focus,
-                            row_height,
-                        ) {
+                        let entry = match entries.get(row) {
+                            Some(SeasonRow::Heading(title)) => {
+                                ui.row().fill().items_center().px(8).children(|ui| {
+                                    ui.text(title).w_fill().text_size(12).muted().truncate();
+                                });
+                                return;
+                            }
+                            Some(SeasonRow::Episode(i, ep)) => {
+                                let count = rows.pages(ep).count();
+                                EpisodeRow {
+                                    item: Selection::Group(group, Some(*i)),
+                                    label: ep.display_title().into(),
+                                    duration: ep.duration(),
+                                    playing: current == Some(*i),
+                                    branch: (count > 1).then_some((
+                                        *i,
+                                        expanded == Some(*i),
+                                        count,
+                                    )),
+                                }
+                            }
+                            Some(SeasonRow::Part(i, part, page)) => EpisodeRow {
+                                item: Selection::Part(*i, *part),
+                                label: crate::source::part_label(page),
+                                duration: page.duration,
+                                playing: current == Some(*i) && source.cid == page.cid,
+                                branch: None,
+                            },
+                            None => EpisodeRow::standalone(source, row, current),
+                        };
+                        if let Some(clicked) = entry.show(ui, rows, browser, &focus, row_height) {
                             action = Some(clicked);
                         }
                     });
                 if (focus.reveal || ui.scroll_metrics(&list).is_none())
-                    && let Some(index) = focus.entered.or(current)
+                    && let Some(index) = episode_position(
+                        &entries,
+                        current,
+                        entered.filter(|_| focus.reveal),
+                        source.cid,
+                    )
                 {
-                    let row = entries
-                        .iter()
-                        .position(|row| matches!(row, SeasonRow::Episode(i,_) if *i == index))
-                        .unwrap_or(index);
-                    ui.scroll_to_row(&list, row);
+                    ui.scroll_to_row(&list, index);
                 }
             });
     });
     action
 }
 
-fn episode_row(
-    ui: &mut Ui<'_>,
-    source: &Source,
-    season: Option<&SeasonRow<'_>>,
-    row: usize,
-    current: Option<usize>,
-    focus: &EpisodeFocus,
-    row_height: f32,
-) -> Option<crate::Action> {
-    let (index, label, target, duration) = match season {
-        Some(SeasonRow::Heading(title)) => {
-            ui.row().fill().items_center().px(8).children(|ui| {
-                ui.text(title).w_fill().text_size(12).muted().truncate();
+struct EpisodeRow<'a> {
+    item: Selection,
+    label: std::borrow::Cow<'a, str>,
+    duration: u64,
+    playing: bool,
+    branch: Option<(usize, bool, usize)>,
+}
+
+impl<'a> EpisodeRow<'a> {
+    fn standalone(source: &'a Source, row: usize, current: Option<usize>) -> Self {
+        let (label, target) = &source.parts[row];
+        let duration = source
+            .detail
+            .as_ref()
+            .and_then(|d| d.view.pages.get(row))
+            .filter(|page| matches!(target, Target::Video { cid, .. } if *cid == page.cid))
+            .map_or(0, |page| page.duration);
+        Self {
+            item: Selection::Group(Group::Parts, Some(row)),
+            label: label.as_str().into(),
+            duration,
+            playing: current == Some(row),
+            branch: None,
+        }
+    }
+
+    fn show(
+        &self,
+        ui: &mut Ui<'_>,
+        rows: &Rows<'_>,
+        browser: &mut Browser,
+        focus: &EpisodeFocus,
+        height: f32,
+    ) -> Option<crate::Action> {
+        let t = ui.theme();
+        let nested = matches!(self.item, Selection::Part(..));
+        let (toggle, response) = ui
+            .row()
+            .w_fill()
+            .h(height - 4.)
+            .items_center()
+            .gap(6)
+            .pl(if nested { 32 } else { 8 })
+            .pr(8)
+            .rounded(6)
+            .when(self.playing && self.branch.is_none(), |s| {
+                s.bg(t.accent.alpha(0.1))
+            })
+            .when(focus.selection == Some(self.item), |s| {
+                s.border(SIDEBAR_FOCUS_WIDTH, focus.outline)
+            })
+            .hover(|s| s.bg(t.surface))
+            .children_with_response(|ui| {
+                let toggle = self.branch.is_some_and(|(_, open, _)| {
+                    let (label, icon) = if open {
+                        ("收起分 P", IconName::ChevronDown)
+                    } else {
+                        ("展开分 P", IconName::ChevronRight)
+                    };
+                    tooltip::small_button(ui, label, icon, |b| b.response()).clicked()
+                });
+                ui.text(self.label.as_ref())
+                    .text_size(if nested { 13 } else { 14 })
+                    .text_color(if self.playing { t.accent } else { t.foreground })
+                    .w_fill()
+                    .truncate();
+                if let Some((i, _, count)) = self.branch {
+                    let progress = rows
+                        .current_part(i)
+                        .map_or_else(|| format!("{count}P"), |p| format!("P{}/{count}", p + 1));
+                    ui.text(progress).text_size(12).muted();
+                }
+                if self.duration > 0 {
+                    ui.text(crate::feed::format_duration(self.duration))
+                        .text_size(12)
+                        .muted();
+                }
+                toggle
             });
+        if response.hovered() {
+            ui.set_cursor(CursorIcon::Pointer);
+            response.hint(ui, self.label.as_ref());
+        }
+        if response.middle_clicked() || (response.clicked() && ui.input().shift) {
+            return Some(crate::Action::NewTab(rows.item(self.item)?.1));
+        }
+        if let Some((i, open, _)) = self.branch
+            && (toggle || (response.clicked() && self.playing))
+        {
+            browser.toggle_parts(i, !open);
+            ui.request_repaint();
             return None;
         }
-        Some(SeasonRow::Episode(index, ep)) => (
-            *index,
-            ep.display_title(),
-            video_target(ep.bvid.clone(), ep.cid),
-            ep.duration(),
-        ),
-        None => {
-            let (label, target) = source.parts.get(row)?;
-            let duration = source
-                .detail
-                .as_ref()
-                .and_then(|d| d.view.pages.get(row))
-                .filter(|page| matches!(target, Target::Video { cid, .. } if *cid == page.cid))
-                .map_or(0, |page| page.duration);
-            (row, label.as_str(), target.clone(), duration)
+        if response.clicked() && !self.playing {
+            return Some(crate::Action::Open(rows.item(self.item)?.1));
         }
-    };
-    let t = ui.theme();
-    let playing = current == Some(index);
-    let (_, response) = ui
-        .row()
-        .w_fill()
-        .h(row_height - 4.)
-        .items_center()
-        .gap(8)
-        .px(8)
-        .rounded(6)
-        .when(playing, |s| s.bg(t.accent.alpha(0.1)))
-        .when(focus.entered == Some(index), |s| {
-            s.border(SIDEBAR_FOCUS_WIDTH, focus.outline)
-        })
-        .hover(|s| s.bg(t.surface))
-        .children_with_response(|ui| {
-            ui.text(label)
-                .text_size(14)
-                .text_color(if playing { t.accent } else { t.foreground })
-                .w_fill()
-                .truncate();
-            if duration > 0 {
-                ui.text(crate::feed::format_duration(duration))
-                    .text_size(12)
-                    .muted();
+        crate::back::context_menu(ui, &response, |ui| {
+            if ui.menu_item("加入播放列表").clicked() {
+                let (label, target) = rows.item(self.item)?;
+                return Some(crate::Action::Queue(label, target));
             }
-        });
-    if response.hovered() {
-        ui.set_cursor(CursorIcon::Pointer);
-        response.hint(ui, label);
+            None
+        })
+        .flatten()
     }
-    if response.middle_clicked() || (response.clicked() && ui.input().shift) {
-        return Some(crate::Action::NewTab(target));
-    }
-    if response.clicked() && !playing {
-        return Some(crate::Action::Open(target));
-    }
-    crate::back::context_menu(ui, &response, |ui| {
-        ui.menu_item("加入播放列表")
-            .clicked()
-            .then(|| crate::Action::Queue(label.to_owned(), target))
-    })
-    .flatten()
 }
 
 fn related_video(
@@ -1460,7 +1541,7 @@ fn action_button(ui: &mut Ui<'_>, label: &str, disabled: bool) -> bool {
 struct History {
     started_at: Option<u64>,
     progress: Progress,
-    sending: Option<Job<Option<u64>>>,
+    sending: ApiAction<u64>,
 }
 
 fn can_report(source: &Source, target: &Target) -> bool {
@@ -1491,15 +1572,12 @@ impl History {
         if !can_report(source, target) {
             return;
         }
-        if let Some(result) = self.sending.as_mut().and_then(Job::poll) {
-            self.sending = None;
-            if let Some(played) = result {
-                self.progress.last = played;
-            }
+        if let Some(Ok(played)) = self.sending.poll() {
+            self.progress.last = played;
         }
         let report = self
             .progress
-            .sample(status, Instant::now(), self.sending.is_some());
+            .sample(status, Instant::now(), self.sending.is_pending());
         if self.progress.playing_at.is_some() {
             self.started_at.get_or_insert_with(|| {
                 SystemTime::now()
@@ -1516,14 +1594,11 @@ impl History {
         report.bvid = source.bvid.clone();
         report.cid = source.cid;
         report.episode = source.episode;
-        let client = Arc::clone(client);
-        self.sending = Some(Job::new(ui, async move {
-            if client.account_uid().ok() != Some(account) {
-                return None;
-            }
-            client.report_history(&report).await.ok()?;
-            Some(report.played)
-        }));
+        self.sending.request(ui, client, |client| async move {
+            ensure_account(&client, account)?;
+            client.report_history(&report).await?;
+            Ok(report.played)
+        });
     }
 }
 
@@ -1741,6 +1816,29 @@ mod tests {
     }
 
     #[test]
+    fn failed_detail_requests_stay_failed_across_redraws() -> anyhow::Result<()> {
+        let mut app = intro_fixture()?;
+        let failure = || ApiError::InvalidResponse("fixture".into());
+        app.details.expanded_description = true;
+        app.details.picker = Some(Picker::Folders);
+        app.details.relation = Load::Failed(failure());
+        app.details.following = Load::Failed(failure());
+        app.details.tags = Load::Failed(failure());
+        app.details.folders = Load::Failed(failure());
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(340., 800., 1.)?;
+        for _ in 0..2 {
+            ctx.frame(&mut screen, &mut app);
+            assert!(matches!(app.details.relation, Load::Failed(_)));
+            assert!(matches!(app.details.following, Load::Failed(_)));
+            assert!(matches!(app.details.tags, Load::Failed(_)));
+            assert!(matches!(app.details.folders, Load::Failed(_)));
+            assert!(!app.details.busy());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn change_part_resets_history_and_popups_but_keeps_archive_state() -> anyhow::Result<()> {
         let mut app = intro_fixture()?;
         let details = &mut app.details;
@@ -1761,7 +1859,9 @@ mod tests {
         assert!(details.expanded_description);
         assert!(details.relation.value().is_some());
         assert_eq!(details.top, Some((2, 15.)));
+        ensure_account(&app.client, 42)?;
         app.client.set_cookies([("DedeUserID".into(), "84".into())]);
+        assert!(ensure_account(&app.client, 42).is_err());
         details.sync_identity(&app.client, &app.source);
         assert_eq!(details.account, Some(84));
         assert!(details.relation.value().is_none());
@@ -1981,20 +2081,11 @@ mod tests {
         ctx.frame(&mut screen, &mut app);
         for (key, selected, visible) in [
             ('i', Selection::Intro, "展开简介"),
-            ('j', Selection::Group(Group::Parts, None), "选集"),
-            (
-                'l',
-                Selection::Group(Group::Parts, Some(41)),
-                "P42 · 分集 42",
-            ),
-            (
-                'k',
-                Selection::Group(Group::Parts, Some(40)),
-                "P41 · 分集 41",
-            ),
-            ('h', Selection::Group(Group::Parts, None), "选集"),
             ('j', Selection::Group(Group::Season, None), "合集 · 系列"),
             ('l', Selection::Group(Group::Season, Some(1)), "第二期"),
+            ('l', Selection::Part(1, 41), "分集 42"),
+            ('k', Selection::Part(1, 40), "分集 41"),
+            ('h', Selection::Group(Group::Season, Some(1)), "第二期"),
             ('k', Selection::Group(Group::Season, Some(0)), "第一期"),
             ('b', Selection::Group(Group::Season, None), "进阶"),
             ('j', Selection::Related(0), "新视频"),
@@ -2019,7 +2110,7 @@ mod tests {
             if key == 'k' {
                 ctx.input.push_shortcut(cpui::Shortcut::new('o'));
                 ctx.frame(&mut screen, &mut app);
-                let expected = if visible == "P41 · 分集 41" {
+                let expected = if visible == "分集 41" {
                     video_target("BV7".into(), 41)
                 } else {
                     video_target("BV6".into(), 6)
@@ -2027,6 +2118,95 @@ mod tests {
                 assert_eq!(app.action.take(), Some(crate::Action::Open(expected)));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn browsing_another_episodes_parts_does_not_start_playback() -> anyhow::Result<()> {
+        let mut input = source();
+        let mut detail = VideoDetail::default();
+        detail.view.bvid = input.bvid.clone();
+        detail.view.aid = input.aid;
+        detail.view.ugc_season = Some(serde_json::from_value(serde_json::json!({
+            "sections":[{"episodes":[
+                {"bvid":"BV7","cid":42,"title":"第一期"},
+                {"bvid":"BV8","cid":51,"title":"第二期","pages":[
+                    {"cid":51,"page":1,"part":"上篇","duration":31},
+                    {"cid":52,"page":2,"part":"下篇","duration":32}
+                ]}
+            ]}]
+        }))?);
+        assert!(input.update_detail(detail));
+        let mut app = Fixture::new(input)?;
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::with_fonts(340., 720., 1., &crate::options(true).fonts)?;
+        for _ in 0..3 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        click_label(&mut ctx, &mut screen, &mut app, "展开分 P")?;
+        assert_eq!(app.action.take(), None);
+        ctx.frame(&mut screen, &mut app);
+        click_label(&mut ctx, &mut screen, &mut app, "下篇")?;
+        let next = video_target("BV8".into(), 52);
+        assert_eq!(app.action.take(), Some(crate::Action::Open(next.clone())));
+        click_label(&mut ctx, &mut screen, &mut app, "收起分 P")?;
+        ctx.frame(&mut screen, &mut app);
+        assert!(
+            !ctx.accessibility()
+                .nodes
+                .iter()
+                .any(|(_, n)| n.value() == Some("下篇"))
+        );
+        for key in ['l', 'j', 'o'] {
+            ctx.input.push_shortcut(cpui::Shortcut::new(key));
+            ctx.frame(&mut screen, &mut app);
+        }
+        assert_eq!(app.action.take(), Some(crate::Action::Open(next)));
+        ctx.input.push_shortcut(cpui::Shortcut::new('b'));
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(
+            app.queue.info().and_then(|(browser, _)| browser.selected()),
+            Some(Selection::Group(Group::Season, Some(1)))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nested_selection_tracks_reordered_pages_and_flattens_with_one_episode() -> anyhow::Result<()>
+    {
+        let mut input = source();
+        let mut detail = VideoDetail::default();
+        detail.view.bvid = input.bvid.clone();
+        detail.view.aid = input.aid;
+        detail.view.pages = serde_json::from_value(serde_json::json!([
+            {"cid":42,"page":1,"duration":30}, {"cid":43,"page":2,"duration":60}
+        ]))?;
+        detail.view.ugc_season = Some(serde_json::from_value(serde_json::json!({
+            "sections":[{"episodes":[{"bvid":"BV7","cid":42},{"bvid":"BV8","cid":51}]}]
+        }))?);
+        assert!(input.update_detail(detail.clone()));
+        let mut browser = Browser::default();
+        browser.jump(Selection::Part(0, 1));
+        detail.view.pages.swap(0, 1);
+        let season = detail.view.ugc_season.as_mut().expect("season fixture");
+        season.sections[0].episodes.swap(0, 1);
+        assert!(browser.refresh(&mut input, detail.clone()));
+        assert_eq!(browser.selected(), Some(Selection::Part(1, 0)));
+        assert_eq!(browser.expanded(None), Some(1));
+        detail
+            .view
+            .ugc_season
+            .as_mut()
+            .expect("season fixture")
+            .sections[0]
+            .episodes
+            .remove(0);
+        assert!(browser.refresh(&mut input, detail));
+        assert_eq!(Rows::new(&input).group(), Some(Group::Parts));
+        assert_eq!(
+            browser.selected(),
+            Some(Selection::Group(Group::Parts, Some(0)))
+        );
         Ok(())
     }
 
@@ -2130,7 +2310,7 @@ mod tests {
             ctx.frame(&mut screen, &mut app);
         }
         for (name, target) in [
-            ("P2 · 渲染", next),
+            ("渲染", next),
             (
                 "第二期",
                 Target::Video {
@@ -2200,7 +2380,7 @@ mod tests {
         click_label(&mut ctx, &mut screen, &mut app, "投币")?;
         ctx.frame(&mut screen, &mut app);
         assert!(app.details.picker == Some(Picker::Coins));
-        assert!(app.details.action.is_none());
+        assert!(!app.details.action.is_pending());
         assert!(
             ctx.accessibility()
                 .nodes
@@ -2214,7 +2394,7 @@ mod tests {
         ctx.input.push_shortcut(cpui::Shortcut::new('b'));
         ctx.frame(&mut screen, &mut app);
         assert!(!app.details.picking());
-        assert!(app.details.action.is_none());
+        assert!(!app.details.action.is_pending());
         Ok(())
     }
 
@@ -2377,7 +2557,7 @@ mod tests {
             folders: Load::Ready(vec![]),
             ..Default::default()
         };
-        details.finish_triple(Some(ArchiveRelation {
+        details.finish_triple(Ok(ArchiveRelation {
             like: true,
             favorite: true,
             coin: 1,

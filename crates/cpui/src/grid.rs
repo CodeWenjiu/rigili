@@ -97,7 +97,9 @@ impl CardId {
             return Some(Self::Dynamic(post.id.as_str().into()));
         }
         Some(match &card.target {
-            Target::Video { bvid, .. } => Self::Video(bvid.as_str().into()),
+            Target::Video { bvid, .. } | Target::History { bvid, .. } => {
+                Self::Video(bvid.as_str().into())
+            }
             Target::Live(id) => Self::Live(*id),
             Target::Season(id) => Self::Season(*id),
             Target::Space(mid) if matches!(feed, Feed::Dynamics(_)) => {
@@ -350,9 +352,9 @@ impl Grid {
                 Slot::Item(index) => self.items.get(index),
                 Slot::Upload { index, .. } => feature.and_then(|f| f.uploads.get(index)),
             }
-            && let Target::Video { bvid, cid, .. } = &card.target
+            && card.target.video_ids().is_some()
         {
-            self.preview.hover(ui, client, slot, bvid, *cid, pixels);
+            self.preview.hover(ui, client, slot, &card.target, pixels);
         } else if self.preview.stop() {
             ui.request_repaint();
         }
@@ -649,7 +651,7 @@ impl Interaction {
     ) {
         if response.clicked() || response.middle_clicked() {
             let target = if hit == Some(Hit::Meta)
-                && matches!(card.target, Target::Video { .. })
+                && card.target.video_ids().is_some()
                 && let Some(mid) = card.author
             {
                 Target::Space(mid)
@@ -674,10 +676,8 @@ impl Interaction {
 }
 
 fn bvid(card: &Card) -> Option<&str> {
-    match &card.target {
-        Target::Video { bvid, .. } if bvid.starts_with("BV") && bvid.len() > 2 => Some(bvid),
-        _ => None,
-    }
+    let (bvid, _) = card.target.video_ids()?;
+    (bvid.starts_with("BV") && bvid.len() > 2).then_some(bvid)
 }
 
 fn queue(card: &Card) -> Option<Action> {

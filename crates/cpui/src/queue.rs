@@ -1,13 +1,16 @@
 use std::sync::Arc;
 
-use cpui::{CursorIcon, IconName, Key, Shortcut, Ui};
-use rigili_bilibili::Client;
+use cpui::{Color, CursorIcon, IconName, Key, Rect, Shortcut, Sizing, Ui};
+use rigili_bilibili::{ApiError, Client};
 
-use crate::info::Browser;
+use crate::info::{Browser, Group, Rows};
 use crate::player::SIDEBAR_FOCUS_WIDTH;
 use crate::source::Source;
 use crate::tooltip::{self, Hint};
-use crate::{Action, Job, Panel, Target};
+use crate::{
+    Action, Panel, Target,
+    request::{Load, Resource},
+};
 
 type Entry = (String, Target);
 const LOADING: &str = "正在加载…";
@@ -65,12 +68,12 @@ pub(crate) struct Queue {
     revealed_tab: Option<u64>,
     active: usize,
     pending: Playlist,
-    author: Option<(String, Job<Option<u64>>)>,
+    author: Resource<String, u64>,
 }
 
 impl Queue {
     pub(crate) fn open(&mut self, target: Target, new_tab: bool, previous_seconds: Option<f64>) {
-        self.author = None;
+        self.author.invalidate();
         if new_tab || self.tabs.is_empty() {
             self.remember(previous_seconds);
             let mut playlist = std::mem::take(&mut self.pending);
@@ -92,8 +95,8 @@ impl Queue {
             );
         } else {
             let tab = &mut self.tabs[self.active];
-            let same_archive = matches!((&tab.target, &target),
-                (Target::Video { bvid: a, .. }, Target::Video { bvid: b, .. })
+            let same_archive = matches!((tab.target.video_ids(), target.video_ids()),
+                (Some((a, _)), Some((b, _)))
                     if !a.is_empty() && a == b);
             let title = tab.playlist.open(&target);
             if !same_archive || matches!(tab.title.as_str(), LOADING | FAILED) {
@@ -190,11 +193,14 @@ impl Queue {
         };
         if let Some(episode) = source.episode {
             tab.target = Target::Episode(episode.ep_id);
-        } else if let Target::Video { bvid, cid, .. } = &mut tab.target
-            && *bvid == source.bvid
-            && source.cid != 0
-        {
-            *cid = source.cid;
+        } else if source.cid != 0 {
+            match &mut tab.target {
+                Target::Video { bvid, cid, .. } if *bvid == source.bvid => *cid = source.cid,
+                Target::History { bvid, .. } if *bvid == source.bvid => {
+                    tab.target = crate::source::video_target(std::mem::take(bvid), source.cid);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -228,7 +234,7 @@ impl Queue {
         }
         self.remember(seconds);
         self.active = index;
-        self.author = None;
+        self.author.invalidate();
         true
     }
 
@@ -241,7 +247,7 @@ impl Queue {
             self.active -= 1;
         } else if index == self.active {
             self.active = index.min(self.tabs.len().saturating_sub(1));
-            self.author = None;
+            self.author.invalidate();
             return true;
         }
         false
@@ -372,6 +378,12 @@ impl Queue {
 
     pub(crate) fn step(&self, source: &Source, parts: bool, forward: bool) -> Option<Target> {
         if parts {
+            let rows = Rows::new(source);
+            if let Some(i) = rows.current(Group::Season)
+                && self.current()?.video_ids()?.0 == source.bvid
+            {
+                return rows.adjacent_in_season(i, forward);
+            }
             let i = self.position(source, &source.parts)?;
             let next = if forward { i + 1 } else { i.checked_sub(1)? };
             return Some(source.parts.get(next)?.1.clone());
@@ -399,7 +411,10 @@ impl Queue {
 
     fn position(&self, source: &Source, entries: &[Entry]) -> Option<usize> {
         let find = |item| entries.iter().position(|(_, t)| media(t) == Some(item));
-        let current = self.current().and_then(media)?;
+        let current = match self.current()? {
+            Target::History { bvid, .. } if *bvid == source.bvid => Media::Video(bvid, source.cid),
+            target => media(target)?,
+        };
         if let Some(i) = find(current) {
             return Some(i);
         }
@@ -452,41 +467,39 @@ impl Queue {
             ui.request_repaint();
         }
         if !*expanded || *panel != Panel::Details {
-            self.author = None;
+            self.author.invalidate();
             return author
                 .filter(|&id| open_author && id != 0)
                 .map(|id| Action::Open(Target::Space(id)));
         }
         let selected = self.tabs.get(self.active)?.info.related();
         let Some(video) = selected.and_then(|i| source.related().get(i)) else {
-            self.author = None;
+            self.author.invalidate();
             let mid = author.filter(|&id| open_author && id != 0)?;
             return Some(Action::Open(Target::Space(mid)));
         };
         let bvid = &video.bvid;
         if open_author && video.owner.mid != 0 {
-            self.author = None;
+            self.author.invalidate();
             return Some(Action::Open(Target::Space(video.owner.mid)));
         }
-        if self.author.as_ref().is_some_and(|(id, _)| id != bvid) {
-            self.author = None;
+        if !open_author && self.author.key() != Some(bvid) {
+            self.author.invalidate();
+            return None;
         }
-        if open_author && self.author.is_none() {
-            let client = Arc::clone(client);
-            let id = bvid.to_owned();
-            let job = Job::new(ui, async move {
-                client
-                    .view(&id)
-                    .await
-                    .ok()
-                    .filter(|view| view.bvid == id && view.owner.mid != 0)
-                    .map(|view| view.owner.mid)
-            });
-            self.author = Some((bvid.to_owned(), job));
-        }
-        let result = self.author.as_mut()?.1.poll()?;
-        self.author = None;
-        result.map(|id| Action::Open(Target::Space(id)))
+        let mid = match self.author.load(ui, client, bvid, |client, id| async move {
+            let view = client.view(&id).await?;
+            if view.bvid != id || view.owner.mid == 0 {
+                return Err(ApiError::InvalidResponse("视频作者信息不匹配".into()));
+            }
+            Ok(view.owner.mid)
+        }) {
+            Load::Ready(mid) => Some(*mid),
+            Load::Failed(_) => None,
+            _ => return None,
+        };
+        self.author.invalidate();
+        mid.map(|id| Action::Open(Target::Space(id)))
     }
 
     pub(crate) fn info(&mut self) -> Option<(&mut Browser, &Playlist)> {
@@ -626,7 +639,7 @@ enum Media<'a> {
 
 fn media(target: &Target) -> Option<Media<'_>> {
     Some(match target {
-        Target::Video { bvid, cid, .. } => Media::Video(bvid, *cid),
+        Target::Video { bvid, cid, .. } | Target::History { bvid, cid } => Media::Video(bvid, *cid),
         Target::Episode(id) => Media::Episode(*id),
         Target::Season(id) => Media::Season(*id),
         Target::Live(id) => Media::Live(*id),
@@ -648,6 +661,7 @@ struct Node {
     depth: usize,
     preferred: bool,
     collapsed: bool,
+    track: Track,
 }
 
 #[derive(Default)]
@@ -656,6 +670,7 @@ pub(crate) struct Playlist {
     nodes: Vec<Node>,
     current: Option<usize>,
     visible: Vec<usize>,
+    last_lane: usize,
 }
 
 impl Playlist {
@@ -697,6 +712,23 @@ impl Playlist {
     }
 
     fn rebuild(&mut self) {
+        // In reverse preorder, each pending sibling group needs one line back to its parent.
+        let mut pending = Vec::new();
+        self.last_lane = 0;
+        for node in self.nodes.iter_mut().rev() {
+            while pending.last().is_some_and(|&depth| depth > node.depth) {
+                pending.pop();
+            }
+            let fork = pending.last() == Some(&node.depth);
+            node.track = Track {
+                lane: pending.len(),
+                fork,
+            };
+            self.last_lane = self.last_lane.max(node.track.lane);
+            if !fork {
+                pending.push(node.depth);
+            }
+        }
         self.visible.clear();
         let mut i = 0;
         while i < self.nodes.len() {
@@ -802,6 +834,7 @@ impl Playlist {
                 depth,
                 preferred,
                 collapsed: false,
+                track: Track::default(),
             },
         );
         index
@@ -968,7 +1001,9 @@ impl Navigation {
                 let index = playlist.visible[i];
                 let node = &playlist.nodes[index];
                 let branch = Branch {
-                    depth: node.depth.min(6),
+                    track: node.track,
+                    last_lane: playlist.last_lane,
+                    root: node.depth == 0,
                     collapsed: playlist.child(index, false).map(|_| node.collapsed),
                     removable: !playlist.contains_current(index),
                 };
@@ -997,10 +1032,106 @@ impl Navigation {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Track {
+    lane: usize,
+    fork: bool,
+}
+
 struct Branch {
-    depth: usize,
+    track: Track,
+    last_lane: usize,
+    root: bool,
     collapsed: Option<bool>,
     removable: bool,
+}
+
+impl Branch {
+    fn graph(&self, ui: &mut Ui<'_>, playing: bool) {
+        let theme = ui.theme();
+        let colors = [
+            theme.accent,
+            Color::hex(0x53b8e8),
+            theme.success,
+            theme.warning,
+        ];
+        let last = colors.len() - 1;
+        let x = |lane: usize| 10. + 13. * lane.min(last) as f32;
+        ui.canvas(x(self.last_lane) + 10., Sizing::FILL)
+            .pointer_events_none()
+            .paint(|p| {
+                let (_, h) = p.size();
+                let y = h / 2.;
+                let lane = self.track.lane.min(last);
+                let cx = x(lane);
+                let color = colors[lane];
+                let line = color.alpha(0.65);
+                for (i, rail) in colors.iter().enumerate().take(lane) {
+                    p.line((x(i), 0.), (x(i), h), 1.6, rail.alpha(0.65));
+                }
+                if self.track.lane > last {
+                    for step in 0..5 {
+                        let start = h * step as f32 / 5.;
+                        p.line((cx, start), (cx, start + h / 10.), 1.6, line);
+                    }
+                } else if self.track.fork {
+                    let mut path = cpui::Path::new();
+                    let from = x(lane - 1);
+                    path.move_to(from, 0.)
+                        .cubic_to(from, y * 0.6, cx, y * 0.4, cx, y);
+                    p.stroke_path(&path, cpui::StrokeStyle::new(1.6), line);
+                } else if !self.root {
+                    p.line((cx, 0.), (cx, y), 1.6, line);
+                }
+                if self.collapsed == Some(false) && self.track.lane <= last {
+                    p.line((cx, y), (cx, h), 1.6, line);
+                }
+                if playing {
+                    p.rounded(Rect::new(cx - 8., y - 8., 16., 16.), 8., theme.accent);
+                    let mut play = cpui::Path::new();
+                    play.move_to(cx - 2., y - 4.)
+                        .line_to(cx + 4., y)
+                        .line_to(cx - 2., y + 4.)
+                        .close();
+                    p.fill_path(&play, cpui::FillRule::NonZero, theme.background);
+                } else {
+                    p.rounded(Rect::new(cx - 4., y - 4., 8., 8.), 4., color);
+                }
+            });
+    }
+}
+
+fn branch_button(ui: &mut Ui<'_>, visible: bool, label: &str, icon: IconName, hint: &str) -> bool {
+    // CPUI compares paint nodes by position. Keep the same slots when playback moves to another row.
+    if !visible {
+        ui.canvas(0, 0).pointer_events_none().paint(|_| {});
+        return false;
+    }
+    let theme = ui.theme();
+    let size = theme.control_height_sm;
+    let button = ui
+        .canvas(size, size)
+        .rounded(theme.radius)
+        .keys(&[Key::Enter, Key::Space])
+        .aria_role(cpui::accesskit::Role::Button)
+        .aria_label(label)
+        .paint(|p| {
+            let color = if p.response().hovered() || p.response().focused() {
+                p.rounded(Rect::new(0., 0., size, size), theme.radius, theme.surface);
+                theme.foreground
+            } else {
+                theme.muted_foreground
+            };
+            let pad = (size - 14.) / 2.;
+            p.icon(icon, Rect::new(pad, pad, 14., 14.), color);
+        })
+        .hint(ui, hint);
+    if button.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    button.clicked()
+        || ui.key_pressed_on(&button, Key::Enter)
+        || ui.key_pressed_on(&button, Key::Space)
 }
 
 fn row(
@@ -1016,59 +1147,59 @@ fn row(
         .fill()
         .min_w(0)
         .overflow_hidden()
-        .px(8)
+        .pl(5)
+        .pr(8)
         .gap(4)
         .items_center()
         .rounded_md();
     if playing {
         row = row.bg(theme.background.mix(theme.accent, 0.12));
+    } else {
+        row = row.hover(|s| s.bg(theme.muted));
     }
     if selected {
         row = row.border(SIDEBAR_FOCUS_WIDTH, theme.accent);
     }
     row.children(|ui| {
-        let mut toggle = false;
-        ui.row()
-            .w(26 + 9 * branch.depth)
-            .items_center()
-            .children(|ui| {
-                ui.spacer();
-                if let Some(collapsed) = branch.collapsed {
-                    let (label, icon) = if collapsed {
-                        ("展开分支", IconName::ChevronRight)
-                    } else {
-                        ("折叠分支", IconName::ChevronDown)
-                    };
-                    toggle = tooltip::small_button(ui, label, icon, |b| {
-                        b.disabled(!playing && !branch.removable).response()
-                    })
-                    .hint(ui, label)
-                    .clicked();
-                }
-            });
         let (_, response) = ui
             .row()
             .fill()
             .min_w(0)
             .overflow_hidden()
             .items_center()
-            .hover(|s| s.bg(theme.muted))
+            .gap(4)
             .children_with_response(|ui| {
-                if playing {
-                    ui.icon(IconName::Play);
-                }
-                ui.text(title).text_sm().w_fill().truncate();
+                branch.graph(ui, playing);
+                ui.text(title)
+                    .text_sm()
+                    .w_fill()
+                    .truncate()
+                    .when(playing, |t| t.text_color(theme.accent));
             });
         if response.hovered() {
             ui.set_cursor(CursorIcon::Pointer);
             response.hint(ui, title);
         }
-        if tooltip::small_button(ui, "移除分支", IconName::Close, |b| {
-            b.disabled(!branch.removable).response()
-        })
-        .hint(ui, "从播放列表移除此分支  Delete")
-        .clicked()
-        {
+        let (label, icon) = if branch.collapsed == Some(true) {
+            ("展开分支", IconName::ChevronRight)
+        } else {
+            ("折叠分支", IconName::ChevronDown)
+        };
+        let toggle = branch_button(
+            ui,
+            branch.collapsed.is_some() && (playing || branch.removable),
+            label,
+            icon,
+            label,
+        );
+        let remove = branch_button(
+            ui,
+            branch.removable,
+            "移除分支",
+            IconName::Close,
+            "从播放列表移除此分支  Delete",
+        );
+        if remove {
             Some(Command::Remove)
         } else if toggle {
             Some(Command::ToggleBranch)
@@ -1174,6 +1305,34 @@ mod tests {
     }
 
     #[test]
+    fn history_pins_the_resolved_part_and_reuses_the_same_video_tab() {
+        let mut queue = Queue::default();
+        let history = Target::History {
+            bvid: "BV1".into(),
+            cid: 99,
+        };
+        queue.enqueue("视频".into(), history.clone());
+        queue.open(history.clone(), false, None);
+        assert_eq!(queue.active_title(), Some("视频"));
+        assert_eq!(queue.current(), Some(&history));
+        let source = Source {
+            bvid: "BV1".into(),
+            cid: 11,
+            parts: vec![
+                ("P1".into(), video(11, None)),
+                ("P2".into(), video(22, None)),
+            ],
+            ..Source::default()
+        };
+        assert_eq!(queue.step(&source, true, true), Some(video(22, None)));
+        queue.resolved(&source);
+        assert_eq!(queue.current(), Some(&video(11, None)));
+        assert!(!queue.open_or_select(video(0, None), true, None, None));
+        assert!(!queue.open_or_select(history, true, None, None));
+        assert_eq!(queue.tabs.len(), 1);
+    }
+
+    #[test]
     fn parts_use_resolved_cid_and_episode_identity_without_wrapping() {
         let mut queue = Queue::default();
         let mut source = Source {
@@ -1214,7 +1373,7 @@ mod tests {
             queue.resolved(&source);
             assert_eq!(queue.current(), Some(&Target::Episode(11)));
             assert_eq!(queue.step(&source, true, false), Some(Target::Episode(10)));
-            assert_eq!(queue.advance(&source), Some(Target::Episode(12)));
+            assert_eq!(queue.step(&source, true, true), Some(Target::Episode(12)));
             assert!(!queue.open_or_select(entry, true, None, Some(&source)));
             assert!(!queue.open_or_select(Target::Episode(11), true, None, Some(&source)));
             assert_eq!(queue.tabs.len(), 1);
@@ -1362,7 +1521,80 @@ mod tests {
     }
 
     #[test]
-    fn advance_finishes_parts_before_the_queue_and_never_advances_live() {
+    fn season_steps_through_parts_then_across_sections_without_wrapping() -> anyhow::Result<()> {
+        let mut source = Source {
+            bvid: "BV1".into(),
+            cid: 11,
+            ..Source::default()
+        };
+        let mut detail = rigili_bilibili::VideoDetail::default();
+        detail.view.bvid = source.bvid.clone();
+        detail.view.pages = serde_json::from_value(serde_json::json!([
+            {"cid":11,"page":1,"duration":22}, {"cid":12,"page":2,"duration":22}
+        ]))?;
+        detail.view.ugc_season = Some(serde_json::from_value(serde_json::json!({
+            "sections":[
+                {"episodes":[{"bvid":"BV1","cid":11,"pages":null}, {"bvid":""}]},
+                {"episodes":[{"bvid":"BV2","cid":21,"pages":[
+                    {"cid":21,"page":1,"duration":15},
+                    {"cid":22,"page":2,"duration":12}
+                ]},{"bvid":"BV3","cid":31}]}
+            ]
+        }))?);
+        let mut queue = Queue::default();
+        let order = [
+            video(11, None),
+            video(12, None),
+            crate::source::video_target("BV2".into(), 21),
+            crate::source::video_target("BV2".into(), 22),
+            crate::source::video_target("BV3".into(), 31),
+        ];
+        for (i, target) in order.iter().enumerate() {
+            let (bvid, cid) = target.video_ids().expect("video fixture");
+            source.bvid = bvid.into();
+            source.cid = cid;
+            detail.view.bvid = bvid.into();
+            if i == 2 {
+                let season = detail.view.ugc_season.as_mut().expect("season fixture");
+                season.sections[0].episodes[0].pages = std::mem::take(&mut detail.view.pages);
+            }
+            assert!(source.update_detail(detail.clone()));
+            queue.open(target.clone(), false, None);
+            let next = queue.step(&source, true, true);
+            assert_eq!(next.as_ref(), order.get(i + 1));
+            assert_eq!(queue.step(&source, true, false).as_ref(), order[..i].last());
+            if let Some(next) = next {
+                assert!(Rows::new(&source).contains(&next));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn season_with_explicit_cids_does_not_repeat_the_same_parts() -> anyhow::Result<()> {
+        let mut source = Source {
+            bvid: "BV1".into(),
+            cid: 1,
+            ..Source::default()
+        };
+        let mut detail = rigili_bilibili::VideoDetail::default();
+        detail.view.bvid = source.bvid.clone();
+        detail.view.pages = serde_json::from_value(serde_json::json!([
+            {"cid":1,"page":1,"duration":22}, {"cid":2,"page":2,"duration":22}
+        ]))?;
+        detail.view.ugc_season = Some(serde_json::from_value(serde_json::json!({
+            "sections":[{"episodes":[{"bvid":"BV1","cid":2},{"bvid":"BV1","cid":1}]}]
+        }))?);
+        assert!(source.update_detail(detail));
+        let mut queue = Queue::default();
+        queue.open(video(1, None), false, None);
+        assert_eq!(queue.step(&source, true, true), None);
+        assert_eq!(queue.step(&source, true, false), Some(video(2, None)));
+        Ok(())
+    }
+
+    #[test]
+    fn next_part_and_next_queued_video_are_independent() {
         let mut queue = Queue::default();
         let source = Source {
             bvid: "BV1".into(),
@@ -1372,12 +1604,11 @@ mod tests {
         };
         queue.open(video(0, None), false, None);
         queue.enqueue("下一部".into(), Target::Episode(3));
-        assert_eq!(queue.advance(&source), Some(video(2, None)));
+        assert_eq!(queue.step(&source, true, true), Some(video(2, None)));
+        assert_eq!(queue.step(&source, false, true), Some(Target::Episode(3)));
         queue.open(video(2, None), false, None);
-        assert_eq!(queue.advance(&source), Some(Target::Episode(3)));
-        queue.open(Target::Live(1), true, None);
-        queue.enqueue("不自动播放".into(), Target::Episode(4));
-        assert_eq!(queue.advance(&source), None);
+        assert_eq!(queue.step(&source, true, true), None);
+        assert_eq!(queue.step(&source, false, true), Some(Target::Episode(3)));
     }
 
     #[test]
@@ -1391,9 +1622,9 @@ mod tests {
         };
         queue.open(Target::Episode(1), false, None);
         queue.enqueue("下一部".into(), video(0, None));
-        assert_eq!(queue.advance(&source), Some(Target::Episode(2)));
+        assert_eq!(queue.step(&source, true, true), Some(Target::Episode(2)));
         assert!(queue.open_or_select(Target::Episode(2), false, None, Some(&source)));
-        assert_eq!(queue.advance(&source), Some(video(0, None)));
+        assert_eq!(queue.step(&source, false, true), Some(video(0, None)));
         assert_eq!(queue.step(&source, true, false), Some(Target::Episode(1)));
     }
 
@@ -1407,6 +1638,47 @@ mod tests {
         assert_eq!(playlist.nodes[0].entry.1, Target::Episode(2));
         assert_eq!(playlist.playing(), Some(499));
         assert_eq!(playlist.parent(499), Some(498));
+        assert_eq!(playlist.last_lane, 0);
+        assert!(playlist.nodes.iter().all(|node| !node.track.fork));
+    }
+
+    #[test]
+    fn playlist_tracks_split_only_when_a_sibling_is_pending() {
+        let mut playlist = Playlist::default();
+        for id in [1, 2, 3, 4, 2, 5, 1, 6, 1, 7] {
+            playlist.open(&Target::Episode(id));
+        }
+        let tracks = |list: &Playlist| {
+            list.visible
+                .iter()
+                .map(|&i| {
+                    let track = list.nodes[i].track;
+                    (track.lane, track.fork)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            tracks(&playlist),
+            [
+                (0, false),
+                (1, true),
+                (2, true),
+                (2, false),
+                (1, false),
+                (1, true),
+                (0, false)
+            ]
+        );
+        assert_eq!(playlist.horizontal(1, false), Some(1));
+        assert_eq!(
+            tracks(&playlist),
+            [(0, false), (1, true), (1, true), (0, false)]
+        );
+        assert_eq!(playlist.last_lane, 2);
+        assert!(playlist.remove(1));
+        assert_eq!(tracks(&playlist), [(0, false), (1, true), (0, false)]);
+        assert_eq!(playlist.last_lane, 1);
+        assert_eq!(playlist.playing(), Some(2));
     }
 
     #[derive(Default)]
@@ -1435,6 +1707,51 @@ mod tests {
                 assert!(self.action.replace(action).is_none());
             }
         }
+    }
+
+    #[test]
+    fn playlist_titles_align_even_when_nested_forks_exceed_the_gutter() -> anyhow::Result<()> {
+        let mut app = Sidebar {
+            panel: Panel::Playlist,
+            ..Sidebar::default()
+        };
+        for id in [1, 2, 3, 4, 5, 6, 5, 7, 4, 8, 3, 9, 2, 10, 1, 11] {
+            app.queue.open(Target::Episode(id), false, None);
+            app.queue.title(&format!("视频 {id}"));
+        }
+        assert_eq!(app.queue.tabs[0].playlist.last_lane, 5);
+        let mut screen = cpui::Offscreen::new(340., 520., 1.75)?;
+        let mut ctx = cpui::Context::new(crate::theme());
+        for _ in 0..3 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        let check_titles = |ctx: &cpui::Context, count: usize| {
+            let bounds: Vec<_> = ctx
+                .accessibility()
+                .nodes
+                .into_iter()
+                .filter(|(_, n)| n.value().is_some_and(|v| v.starts_with("视频 ")))
+                .filter_map(|(_, n)| n.bounds())
+                .collect();
+            assert_eq!(bounds.len(), count);
+            let left = bounds[0].x0;
+            assert!(left < 80.);
+            assert!(
+                bounds
+                    .iter()
+                    .all(|r| (r.x0 - left).abs() < 1. && r.x1 - r.x0 > 160.)
+            );
+            left
+        };
+        let left = check_titles(&ctx, 11);
+        crate::tests::click_label(&mut ctx, &mut screen, &mut app, "折叠分支")?;
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(check_titles(&ctx, 3), left);
+        crate::tests::click_label(&mut ctx, &mut screen, &mut app, "展开分支")?;
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(check_titles(&ctx, 11), left);
+        assert_eq!(app.queue.current(), Some(&Target::Episode(11)));
+        Ok(())
     }
 
     #[test]

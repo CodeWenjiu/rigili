@@ -264,7 +264,9 @@ fn subtitle(first: String, second: String) -> String {
 
 fn card(title: String, subtitle: String, cover: &str, target: Target, mid: u64) -> Option<Card> {
     match &target {
-        Target::Video { bvid, .. } if bvid.trim().is_empty() => return None,
+        Target::Video { bvid, .. } | Target::History { bvid, .. } if bvid.trim().is_empty() => {
+            return None;
+        }
         Target::Live(0)
         | Target::Season(0)
         | Target::Space(0)
@@ -679,12 +681,14 @@ fn history_page(result: HistoryPage, prev: &HistoryCursor) -> Page {
         .list
         .into_iter()
         .filter_map(|item| {
-            video(
-                item.history.bvid,
-                item.history.cid,
+            card(
                 item.title,
-                &item.cover,
                 item.author_name,
+                &item.cover,
+                Target::History {
+                    bvid: item.history.bvid,
+                    cid: item.history.cid,
+                },
                 item.author_mid,
             )
             .map(|card| {
@@ -1003,12 +1007,8 @@ mod tests {
             })
         );
         assert!(matches!(
-            page.items[0].target,
-            Target::Video {
-                cid: 7,
-                start: None,
-                ..
-            }
+            &page.items[0].target,
+            Target::History { bvid, cid: 7 } if bvid == "BV1"
         ));
         assert_eq!(page.next.map(|c| c.history), Some(result.cursor.clone()));
         assert_eq!(history_page(result.clone(), &result.cursor).next, None);

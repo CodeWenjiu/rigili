@@ -8,7 +8,7 @@ use rigili_bilibili::{Client, Dash};
 use rigili_player::{PlaybackPhase, Player, VideoFrame, VideoSize};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
-use crate::Job;
+use crate::{Target, request::Job, source::default_cid};
 
 const HOVER_DELAY: Duration = Duration::from_millis(400);
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
@@ -55,14 +55,13 @@ impl Preview {
         ui: &mut Ui<'_>,
         client: &Arc<Client>,
         index: Slot,
-        bvid: &str,
-        cid: u64,
+        target: &Target,
         pixels: u32,
     ) {
         self.update(ui, index, pixels, Instant::now(), |ui| {
             let client = Arc::clone(client);
-            let bvid = bvid.to_owned();
-            Job::new(ui, async move { resolve(&client, &bvid, cid).await })
+            let target = target.clone();
+            Job::new(ui, async move { resolve(&client, &target).await })
         });
     }
 
@@ -147,7 +146,6 @@ impl Preview {
     }
 
     fn retire(&mut self) -> bool {
-        // Dropping a loading Job aborts it and discards its private result channel.
         let State::Playing {
             player,
             permit,
@@ -172,10 +170,11 @@ impl Drop for Preview {
     }
 }
 
-async fn resolve(client: &Client, bvid: &str, cid: u64) -> Option<Stream> {
+async fn resolve(client: &Client, target: &Target) -> Option<Stream> {
+    let (bvid, cid) = target.video_ids()?;
     let permit = SLOT.acquire().await.ok()?;
-    let cid = if cid == 0 {
-        client.view(bvid).await.ok()?.cid
+    let cid = if cid == 0 || matches!(target, Target::History { .. }) {
+        default_cid(&client.view(bvid).await.ok()?, Some(cid), None)
     } else {
         cid
     };
@@ -280,7 +279,7 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("missing job"))?;
         assert!(failed.send(()).is_ok());
         if let State::Loading(job) = &mut app.preview.state {
-            (&mut job.task).await?;
+            job.wait().await;
         }
         ctx.frame(&mut target, &mut app);
         app.now += HOVER_DELAY;
