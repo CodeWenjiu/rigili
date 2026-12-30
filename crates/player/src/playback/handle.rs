@@ -59,6 +59,15 @@ pub(crate) enum RenderBackend {
     Software,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TabMode {
+    #[default]
+    Foreground,
+    SharedForeground,
+    Warm,
+    AudioOnly,
+}
+
 pub(crate) enum Command {
     Load {
         stream_id: u64,
@@ -77,8 +86,7 @@ pub(crate) enum Command {
     SetVolume(f64),
     SetMute(bool),
     SetSpeed(f64),
-    SetVideoEnabled(bool),
-    SetRendering(bool),
+    SetTabMode(TabMode),
     SetViewport(VideoSize),
     SetHdrCapabilities(HdrCapabilities),
     Redraw,
@@ -201,14 +209,9 @@ impl Player {
         self.send(Command::SetMute(muted));
     }
 
-    /// Disables the video track so a background tab only decodes audio.
-    pub fn set_video_enabled(&self, enabled: bool) {
-        self.send(Command::SetVideoEnabled(enabled));
-    }
-
-    /// Stops rendering frames for a player that is heard but not seen.
-    pub fn set_rendering(&self, enabled: bool) {
-        self.send(Command::SetRendering(enabled));
+    /// Changes presentation and buffering together without replacing the audio track.
+    pub fn set_tab_mode(&self, mode: TabMode) {
+        self.send(Command::SetTabMode(mode));
     }
 
     pub fn set_speed(&self, speed: f64) {
@@ -307,7 +310,14 @@ impl Player {
                 status.duration = 0.;
                 status.audio_state = AudioState::Absent;
                 status.audio_codec = None;
+                status.audio_source_rate = None;
+                status.audio_output_rate = None;
+                status.audio_channels = None;
+                status.audio_bit_depth = None;
                 status.video_size = None;
+                status.hwdec = None;
+                status.video_codec = None;
+                status.video_signal = None;
                 status.buffered.clear();
                 status.stream_id
             });
@@ -713,6 +723,80 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires RIGILI_TEST_HDR_VIDEO (PQ + 24-bit 96 kHz FLAC) and RIGILI_TEST_HLG_VIDEO (HLG + 5.1 E-AC-3)"]
+    fn switching_hdr_media_updates_render_and_audio_formats() {
+        use crate::{TransferKind, VideoSignal};
+        let pq = std::env::var("RIGILI_TEST_HDR_VIDEO").expect("PQ sample");
+        let hlg = std::env::var("RIGILI_TEST_HLG_VIDEO").expect("HLG sample");
+        let player = Player::new();
+        player.set_muted(true);
+        player.set_viewport(VideoSize::new(320, 180));
+        for (path, transfer, codec, rate, channels) in [
+            (&pq, TransferKind::Pq, "flac", 96_000, 2),
+            (&hlg, TransferKind::Hlg, "eac3", 48_000, 6),
+            (&pq, TransferKind::Pq, "flac", 96_000, 2),
+        ] {
+            player.switch_video(path, None, 0., false);
+            wait_until(&player, Duration::from_secs(6), |s| {
+                s.time_pos > 0.1 && s.audio_state == AudioState::Ready && s.video_signal.is_some()
+            });
+            let status = player.status();
+            assert_eq!(
+                status.video_signal,
+                Some(VideoSignal {
+                    source: transfer,
+                    output: TransferKind::Sdr
+                })
+            );
+            assert_eq!(status.audio_codec.as_deref(), Some(codec));
+            assert_eq!(status.audio_source_rate, Some(rate));
+            assert_eq!(status.audio_output_rate, Some(rate));
+            assert_eq!(status.audio_channels, Some(channels));
+            if codec == "flac" {
+                assert_eq!(status.audio_bit_depth, Some(24));
+            }
+            let frame = player.take_frame().expect("SDR readback");
+            assert!(
+                frame
+                    .data
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|p| p[0] != p[1] && p[3] == 255)
+            );
+        }
+        player.set_tab_mode(TabMode::AudioOnly);
+        wait_until(&player, Duration::from_secs(3), |s| {
+            s.video_signal.is_none() && s.time_pos > 0.45
+        });
+        let background = player.status().time_pos;
+        player.set_tab_mode(TabMode::Foreground);
+        wait_until(&player, Duration::from_secs(4), |s| {
+            s.video_signal.is_some()
+                && s.audio_state == AudioState::Ready
+                && s.time_pos > background
+        });
+        player.toggle_pause();
+        wait_until(&player, Duration::from_secs(2), |s| s.paused);
+        let paused = player.status().time_pos;
+        player.replace_audio(&hlg);
+        wait_until(&player, Duration::from_secs(5), |s| {
+            s.audio_state == AudioState::Ready && s.audio_output_rate == Some(48_000)
+        });
+        let status = player.status();
+        assert!(status.paused && (status.time_pos - paused).abs() < 0.05);
+        assert_eq!(status.audio_channels, Some(6));
+        assert_eq!(
+            status.video_signal.map(|s| s.source),
+            Some(TransferKind::Pq)
+        );
+        player.toggle_pause();
+        wait_until(&player, Duration::from_secs(3), |s| {
+            s.time_pos > paused + 0.2
+        });
+    }
+
+    #[test]
     #[ignore = "requires RIGILI_TEST_VIDEO"]
     fn stopped_preview_wakes_for_the_next_video() {
         let video = std::env::var("RIGILI_TEST_VIDEO").expect("RIGILI_TEST_VIDEO");
@@ -744,8 +828,7 @@ mod tests {
             status.duration > 0.0 && status.time_pos > 0.0
         });
 
-        player.set_video_enabled(false);
-        player.set_rendering(false);
+        player.set_tab_mode(TabMode::AudioOnly);
         let before = player.status().time_pos;
         thread::sleep(Duration::from_millis(800));
         let status = player.status();
@@ -756,8 +839,7 @@ mod tests {
             status.time_pos
         );
 
-        player.set_video_enabled(true);
-        player.set_rendering(true);
+        player.set_tab_mode(TabMode::Foreground);
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if let Some(frame) = player.take_frame() {

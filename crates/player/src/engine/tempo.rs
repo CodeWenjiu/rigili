@@ -1,5 +1,3 @@
-use std::collections::VecDeque;
-
 const CHANNELS: usize = 2;
 const WINDOW_MS: usize = 24;
 const OVERLAP_MS: usize = 6;
@@ -16,7 +14,7 @@ pub(super) struct TempoStretcher {
     input: Vec<f32>,
     tail: Vec<f32>,
     has_tail: bool,
-    output: VecDeque<f32>,
+    output: Vec<f32>,
 }
 
 impl TempoStretcher {
@@ -35,7 +33,7 @@ impl TempoStretcher {
             input: Vec::with_capacity(window_frames * CHANNELS * 4),
             tail: vec![0.0; overlap_frames * CHANNELS],
             has_tail: false,
-            output: VecDeque::with_capacity(window_frames * CHANNELS * 4),
+            output: Vec::new(),
         }
     }
 
@@ -43,6 +41,14 @@ impl TempoStretcher {
         let clamped = speed.clamp(0.25, 4.0);
         if (self.speed - clamped).abs() > 1e-4 {
             self.speed = clamped;
+        }
+    }
+
+    pub(super) fn set_sample_rate(&mut self, sample_rate: u32) {
+        if self.sample_rate != sample_rate as usize {
+            let speed = self.speed;
+            *self = Self::new(sample_rate);
+            self.speed = speed;
         }
     }
 
@@ -54,29 +60,16 @@ impl TempoStretcher {
         self.output.clear();
     }
 
-    pub(super) fn push(&mut self, interleaved_stereo: &[f32]) {
-        if interleaved_stereo.is_empty() {
-            return;
+    pub(super) fn stretch<'a>(&'a mut self, interleaved_stereo: &'a [f32]) -> &'a [f32] {
+        if interleaved_stereo.is_empty()
+            || ((self.speed - 1.0).abs() < 1e-3 && self.input.is_empty() && !self.has_tail)
+        {
+            return interleaved_stereo;
         }
-        if (self.speed - 1.0).abs() < 1e-3 && self.input.is_empty() && !self.has_tail {
-            self.output.extend(interleaved_stereo.iter().copied());
-            return;
-        }
+        self.output.clear();
         self.input.extend_from_slice(interleaved_stereo);
         self.process();
-    }
-
-    pub(super) fn pop_into(&mut self, dst: &mut [f32]) -> usize {
-        let available = self.output.len().min(dst.len());
-        for slot in dst.iter_mut().take(available) {
-            *slot = self.output.pop_front().unwrap_or(0.0);
-        }
-        available
-    }
-
-    #[cfg(test)]
-    pub(super) fn available_frames(&self) -> usize {
-        self.output.len() / CHANNELS
+        &self.output
     }
 
     pub(super) fn buffered_input_seconds(&self) -> f64 {
@@ -104,29 +97,27 @@ impl TempoStretcher {
                     let fade_out = 1.0 - fade_in;
                     let base_tail = frame * CHANNELS;
                     let base_in = start_sample + frame * CHANNELS;
-                    self.output.push_back(
-                        self.tail[base_tail] * fade_out + self.input[base_in] * fade_in,
-                    );
-                    self.output.push_back(
+                    self.output
+                        .push(self.tail[base_tail] * fade_out + self.input[base_in] * fade_in);
+                    self.output.push(
                         self.tail[base_tail + 1] * fade_out + self.input[base_in + 1] * fade_in,
                     );
                 }
             } else {
                 let end = start_sample + self.overlap_frames * CHANNELS;
                 self.output
-                    .extend(self.input[start_sample..end].iter().copied());
+                    .extend_from_slice(&self.input[start_sample..end]);
                 self.has_tail = true;
             }
 
             let mid_start = start_sample + self.overlap_frames * CHANNELS;
             let mid_end = start_sample + synth_hop * CHANNELS;
             self.output
-                .extend(self.input[mid_start..mid_end].iter().copied());
+                .extend_from_slice(&self.input[mid_start..mid_end]);
 
             let tail_start = mid_end;
             let tail_end = start_sample + self.window_frames * CHANNELS;
-            self.tail
-                .copy_from_slice(&self.input[tail_start..tail_end]);
+            self.tail.copy_from_slice(&self.input[tail_start..tail_end]);
 
             let exact_hop = (synth_hop as f64) * self.speed + self.frac_err;
             let analysis_hop = exact_hop.floor().max(1.0) as usize;
@@ -176,13 +167,24 @@ mod tests {
     use super::TempoStretcher;
 
     #[test]
+    fn changing_rate_keeps_playback_speed_but_discards_old_samples() {
+        let mut stretch = TempoStretcher::new(48_000);
+        stretch.set_speed(2.);
+        assert!(stretch.stretch(&[0.5; 512]).is_empty());
+        stretch.set_sample_rate(96_000);
+        assert_eq!(stretch.buffered_input_seconds(), 0.);
+        let input = vec![0.25; 96_000 * 2];
+        let output = stretch.stretch(&input);
+        assert!((output.len() as f64 / input.len() as f64 - 0.5).abs() < 0.02);
+        assert!(output.iter().all(|sample| (sample - 0.25).abs() < 1e-6));
+    }
+
+    #[test]
     fn unit_speed_passes_through_without_alteration() {
         let mut stretch = TempoStretcher::new(48_000);
         let samples = vec![0.25f32, -0.25, 0.5, -0.5, 0.75, -0.75];
-        stretch.push(&samples);
-        let mut out = vec![0.0; samples.len()];
-        assert_eq!(stretch.pop_into(&mut out), samples.len());
-        assert_eq!(out, samples);
+        let out = stretch.stretch(&samples);
+        assert!(std::ptr::eq(out, samples.as_slice()));
     }
 
     #[test]
@@ -198,16 +200,13 @@ mod tests {
             input.push(v);
             input.push(v);
         }
-        stretch.push(&input);
-
-        let out_frames = stretch.available_frames();
+        let out = stretch.stretch(&input);
+        let out_frames = out.len() / 2;
         let ratio = out_frames as f64 / frames as f64;
         assert!(
             (ratio - 0.5).abs() < 0.08,
             "2x speed should output ~0.5x frames, got ratio={ratio:.3}"
         );
-        let mut out = vec![0.0; out_frames * 2];
-        stretch.pop_into(&mut out);
         assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
     }
 
@@ -224,9 +223,7 @@ mod tests {
             input.push(v);
             input.push(v);
         }
-        stretch.push(&input);
-
-        let out_frames = stretch.available_frames();
+        let out_frames = stretch.stretch(&input).len() / 2;
         let ratio = out_frames as f64 / frames as f64;
         assert!(
             (ratio - 2.0).abs() < 0.15,

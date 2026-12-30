@@ -7,7 +7,7 @@ use cpui::{
     Color, Container, Frame, Gradient, IconName, Key, Place, Rect, Shortcut, Side, Sizing, Ui,
 };
 use rigili_bilibili::Client;
-use rigili_player::{AudioState, PlaybackPhase, Player, PlayerStatus};
+use rigili_player::{AudioState, PlaybackPhase, Player, PlayerStatus, TabMode};
 
 use crate::tooltip::{self, Hint};
 use crate::{
@@ -377,10 +377,26 @@ impl Controls {
 
 struct Background {
     tab: u64,
+    warm_until: Option<Instant>,
     player: Player,
     source: Source,
     quality: usize,
     audio: usize,
+}
+
+impl Background {
+    fn mode(&self) -> TabMode {
+        if self.warm_until.is_some() {
+            TabMode::Warm
+        } else {
+            TabMode::AudioOnly
+        }
+    }
+
+    fn keep_audio_only(&mut self) {
+        self.warm_until = None;
+        self.player.set_tab_mode(TabMode::AudioOnly);
+    }
 }
 
 struct TabView {
@@ -396,15 +412,18 @@ struct Loading {
     stream: Job<Result<Source, String>>,
 }
 
-fn keep_audio(live: bool, status: &PlayerStatus) -> bool {
+fn keep_background(live: bool, status: &PlayerStatus, mode: TabMode) -> bool {
     !live
-        && !status.paused
         && status.error.is_none()
         && matches!(
             status.phase,
             PlaybackPhase::Playing | PlaybackPhase::Buffering
         )
-        && matches!(status.audio_state, AudioState::Ready | AudioState::Loading)
+        && if status.paused {
+            mode == TabMode::Warm && status.video_size.is_some()
+        } else {
+            matches!(status.audio_state, AudioState::Ready | AudioState::Loading)
+        }
 }
 
 #[derive(Default)]
@@ -537,22 +556,68 @@ impl Playback {
         }
     }
 
+    fn foreground_mode(&self) -> TabMode {
+        if self.background.iter().any(|bg| bg.mode() == TabMode::Warm) {
+            TabMode::SharedForeground
+        } else {
+            TabMode::Foreground
+        }
+    }
+
+    fn retire_background(&mut self, bg: Background, status: &PlayerStatus) {
+        self.preferences.remember(&bg.source, status, true);
+        self.queue.finish_background(
+            bg.tab,
+            (status.phase != PlaybackPhase::Ended).then_some(status.time_pos),
+        );
+        bg.player.stop();
+        tokio::task::spawn_blocking(move || drop(bg));
+    }
+
+    fn release_warm_slot(&mut self) {
+        let Some(index) = self
+            .background
+            .iter()
+            .position(|bg| bg.mode() == TabMode::Warm)
+        else {
+            return;
+        };
+        let bg = &mut self.background[index];
+        let status = bg.player.status();
+        if self.queue.contains(bg.tab) && keep_background(false, &status, TabMode::AudioOnly) {
+            bg.keep_audio_only();
+        } else {
+            let retired = self.background.swap_remove(index);
+            self.retire_background(retired, &status);
+        }
+    }
+
     fn switch(&mut self, previous: Option<u64>) {
         self.change_view(previous);
+        let restore = self
+            .background
+            .iter()
+            .position(|bg| Some(bg.tab) == self.queue.id())
+            .map(|index| self.background.swap_remove(index));
         if let Some(tab) = previous
             && self.queue.id() != previous
             && let Some(target) = self.queue.target(tab)
             && let Some(player) = &self.engine
             && self.source.is_some()
-            && keep_audio(matches!(target, Target::Live(_)), &player.status())
+            && keep_background(
+                matches!(target, Target::Live(_)),
+                &player.status(),
+                TabMode::Warm,
+            )
         {
             self.save();
             if let (Some(player), Some(source)) = (self.engine.take(), self.source.take()) {
                 self.video.detach(&player);
-                player.set_rendering(false);
-                player.set_video_enabled(false);
+                self.release_warm_slot();
+                player.set_tab_mode(TabMode::Warm);
                 self.background.push(Background {
                     tab,
+                    warm_until: Some(Instant::now() + Duration::from_secs(8)),
                     player,
                     source,
                     quality: self.quality,
@@ -561,14 +626,9 @@ impl Playback {
             }
         }
         self.reset_stream();
-        if let Some(index) = self
-            .background
-            .iter()
-            .position(|bg| Some(bg.tab) == self.queue.id())
-        {
-            let bg = self.background.swap_remove(index);
+        if let Some(bg) = restore {
             let status = bg.player.status();
-            if keep_audio(false, &status) {
+            if keep_background(false, &status, bg.mode()) {
                 if let Some(retired) = self.engine.replace(bg.player) {
                     tokio::task::spawn_blocking(move || drop(retired));
                 }
@@ -578,11 +638,7 @@ impl Playback {
                 self.audio = bg.audio;
                 self.suspended = true;
             } else {
-                self.queue.finish_background(
-                    bg.tab,
-                    (status.phase != PlaybackPhase::Ended).then_some(status.time_pos),
-                );
-                tokio::task::spawn_blocking(move || drop(bg));
+                self.retire_background(bg, &status);
             }
         }
         self.reap_at = None;
@@ -597,28 +653,39 @@ impl Playback {
             ui.request_repaint_after(left);
             return;
         }
-        let interval = Duration::from_secs(5);
-        self.reap_at = Some(now + interval);
-        ui.request_repaint_after(interval);
+        let mut next = now + Duration::from_secs(5);
+        let previous = self.foreground_mode();
         if self.suspended
             && let (Some(source), Some(player)) = (&self.source, &self.engine)
         {
             self.preferences.remember(source, &player.status(), false);
         }
         for i in (0..self.background.len()).rev() {
-            let bg = &self.background[i];
+            let bg = &mut self.background[i];
             let status = bg.player.status();
-            if self.queue.contains(bg.tab) && keep_audio(false, &status) {
+            if self.queue.contains(bg.tab) && keep_background(false, &status, bg.mode()) {
+                if !status.paused
+                    && let Some(deadline) = bg.warm_until
+                {
+                    if now >= deadline {
+                        bg.keep_audio_only();
+                    } else {
+                        next = next.min(deadline);
+                    }
+                }
                 continue;
             }
-            self.preferences.remember(&bg.source, &status, true);
-            self.queue.finish_background(
-                bg.tab,
-                (status.phase != PlaybackPhase::Ended).then_some(status.time_pos),
-            );
             let retired = self.background.swap_remove(i);
-            tokio::task::spawn_blocking(move || drop(retired));
+            self.retire_background(retired, &status);
         }
+        if previous != self.foreground_mode()
+            && !self.suspended
+            && let Some(player) = &self.engine
+        {
+            player.set_tab_mode(TabMode::Foreground);
+        }
+        self.reap_at = Some(next);
+        ui.request_repaint_after(next - now);
     }
 
     pub(crate) fn open(&mut self, target: Target, new_tab: bool) {
@@ -660,10 +727,7 @@ impl Playback {
         self.restore_part = false;
         if let Some(player) = &self.engine {
             player.stop();
-            if self.suspended {
-                player.set_video_enabled(true);
-                player.set_rendering(true);
-            }
+            player.set_tab_mode(self.foreground_mode());
             self.video.detach(player);
         }
         self.suspended = false;
@@ -761,8 +825,10 @@ impl Playback {
                     source.next_related = metadata.next_related;
                 }
                 self.queue.title(&source.title);
+                let mode = self.foreground_mode();
                 let player = self.engine.get_or_insert_with(Player::new);
                 self.video.attach(ui, player);
+                player.set_tab_mode(mode);
                 let start = self
                     .resume
                     .take()
@@ -813,7 +879,10 @@ impl Playback {
             .drag_window()
             .children(|ui| {
                 let changed = self.queue.tabs(ui, seconds, |id| {
-                    self.background.iter().any(|bg| bg.tab == id)
+                    self.background.iter().any(|bg| {
+                        bg.tab == id
+                            && keep_background(false, &bg.player.status(), TabMode::AudioOnly)
+                    })
                 });
                 ui.row().w(36).h(32).children(|_| {});
                 back = icon(ui, "返回主界面  S", IconName::ArrowLeft);
@@ -1322,14 +1391,13 @@ impl Playback {
     ) -> Option<Arc<PlayerStatus>> {
         self.recover();
         let player = self.engine.as_ref()?;
-        let source = self.source.as_mut()?;
         let target = self.queue.current()?;
         if self.suspended {
             self.video.attach(ui, player);
-            player.set_rendering(true);
-            player.set_video_enabled(true);
+            player.set_tab_mode(self.foreground_mode());
             self.suspended = false;
         }
+        let source = self.source.as_mut()?;
         let status = player.status();
         self.preferences.remember(source, &status, false);
         self.timed.scroll_seconds = self.preferences.controls.style.scroll_seconds;
@@ -2343,23 +2411,143 @@ mod tests {
     }
 
     #[test]
-    fn only_active_audio_keeps_a_background_player() {
+    fn only_warm_tabs_keep_a_paused_video() {
         let mut status = PlayerStatus {
             phase: PlaybackPhase::Playing,
             audio_state: AudioState::Ready,
             ..Default::default()
         };
-        assert!(keep_audio(false, &status));
-        assert!(!keep_audio(true, &status));
+        for mode in [TabMode::Warm, TabMode::AudioOnly] {
+            assert!(keep_background(false, &status, mode));
+            assert!(!keep_background(true, &status, mode));
+        }
         status.paused = true;
-        assert!(!keep_audio(false, &status));
+        assert!(!keep_background(false, &status, TabMode::Warm));
+        status.video_size = Some(rigili_player::VideoSize::new(640, 360));
+        assert!(keep_background(false, &status, TabMode::Warm));
+        assert!(!keep_background(false, &status, TabMode::AudioOnly));
+        assert!(!keep_background(true, &status, TabMode::Warm));
         status.paused = false;
         status.audio_state = AudioState::Absent;
-        assert!(!keep_audio(false, &status));
+        assert!(!keep_background(false, &status, TabMode::Warm));
         status.audio_state = AudioState::Ready;
         status.phase = PlaybackPhase::Ended;
-        assert!(!keep_audio(false, &status));
+        assert!(!keep_background(false, &status, TabMode::Warm));
     }
+
+    #[tokio::test]
+    async fn switching_between_paused_tabs_reuses_only_the_last_video() -> anyhow::Result<()> {
+        let video = format!(
+            "data:video/x-yuv4mpeg,YUV4MPEG2 W64 H48 F24:1 Ip A1:1 C420jpeg\nFRAME\n{}",
+            "x".repeat(64 * 48 * 3 / 2)
+        );
+        let mut playback = Playback::default();
+        for cid in 1..=2 {
+            playback.open(Target::Episode(cid), true);
+            let player = Player::new_software();
+            player.switch_video(&video, None, 0., true);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while player.status().phase == PlaybackPhase::Loading {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+            assert_eq!(player.status().phase, PlaybackPhase::Playing);
+            playback.engine = Some(player);
+            playback.source = Some(Source {
+                cid,
+                ..Default::default()
+            });
+        }
+        assert_eq!(playback.foreground_mode(), TabMode::SharedForeground);
+        playback.open(Target::Episode(1), true);
+        assert_eq!(playback.source.as_ref().map(|s| s.cid), Some(1));
+        assert!(
+            playback
+                .engine
+                .as_ref()
+                .is_some_and(|player| player.status().paused)
+        );
+        assert_eq!(playback.background.len(), 1);
+        assert_eq!(playback.background[0].source.cid, 2);
+        playback.open(Target::Episode(3), true);
+        assert_eq!(playback.background.len(), 1);
+        assert_eq!(playback.background[0].source.cid, 1);
+        playback.open(Target::Episode(2), true);
+        assert!(playback.source.is_none());
+        assert!(playback.queue.sound().paused);
+        playback.open(Target::Episode(1), true);
+        assert_eq!(playback.foreground_mode(), TabMode::Foreground);
+        assert!(playback.background.is_empty());
+        playback.close();
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires RIGILI_TEST_VIDEO with embedded audio and audio output"]
+    async fn rotating_three_playing_tabs_keeps_audio_and_reuses_the_cold_tab() -> anyhow::Result<()>
+    {
+        let path = std::fs::canonicalize(std::env::var("RIGILI_TEST_VIDEO")?)?;
+        let mut app = crate::Desktop::with_state(
+            Client::with_data_dir(None)?,
+            crate::Navigation::default(),
+            Playback::default(),
+        )?;
+        app.windows = crate::Windows::local_file();
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(880., 540., 1.)?;
+        let mut first = None;
+        for prefix in ["", "/.", "/./.", ""] {
+            app.playback
+                .open(Target::Local(format!("{prefix}{}", path.display())), true);
+            app.playback.queue.set_sound(Sound {
+                muted: true,
+                ..Default::default()
+            });
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                ctx.frame(&mut screen, &mut app);
+                if let Some(player) = &app.playback.engine {
+                    let status = player.status();
+                    anyhow::ensure!(status.error.is_none(), "{:?}", status.error);
+                    if app.playback.video.has_frame() && status.time_pos > 0.15 {
+                        if prefix.is_empty() {
+                            if let Some((pos, seek_id)) = first {
+                                assert!(status.time_pos > pos);
+                                assert_eq!(status.seek_id, seek_id);
+                            } else {
+                                first = Some((status.time_pos, status.seek_id));
+                            }
+                        }
+                        break;
+                    }
+                }
+                anyhow::ensure!(Instant::now() < deadline, "waiting for tab playback");
+                tokio::time::sleep(Duration::from_millis(16)).await;
+            }
+        }
+        assert_eq!(app.playback.background.len(), 2);
+        assert_eq!(
+            app.playback
+                .background
+                .iter()
+                .filter(|bg| bg.mode() == TabMode::Warm)
+                .count(),
+            1
+        );
+        for bg in &mut app.playback.background {
+            if bg.mode() == TabMode::Warm {
+                bg.warm_until = Some(Instant::now());
+            }
+        }
+        app.playback.reap_at = None;
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.playback.foreground_mode(), TabMode::Foreground);
+        assert_eq!(app.playback.background.len(), 2);
+        app.playback.close();
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires RIGILI_TEST_VIDEO with embedded audio, Vulkan and audio output"]
     async fn local_tab_keeps_audio_and_restores_video() -> anyhow::Result<()> {
@@ -2438,8 +2626,10 @@ mod tests {
         assert!(!app.player_help);
         assert_eq!(app.playback.queue.id(), first);
         let before = app.playback.seconds().unwrap_or_default();
+        let before_status = app.playback.engine.as_ref().map(Player::status);
         app.playback.open(Target::Local(String::new()), true);
         assert_eq!(app.playback.background.len(), 1);
+        assert_eq!(app.playback.background[0].mode(), TabMode::Warm);
         ctx.frame(&mut screen, &mut app);
         tokio::time::sleep(Duration::from_millis(500)).await;
         let after = app.playback.background[0].player.status().time_pos;
@@ -2456,6 +2646,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(16)).await;
             ctx.frame(&mut screen, &mut app);
         }
+        let restored = app.playback.engine.as_ref().map(Player::status);
+        assert!(before_status.zip(restored).is_some_and(|(before, after)| {
+            before.stream_id == after.stream_id && before.seek_id == after.seek_id
+        }));
         assert!(
             app.playback
                 .seconds()

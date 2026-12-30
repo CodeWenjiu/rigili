@@ -29,13 +29,16 @@ struct RawStreamInfo {
     hw_vaapi: i32,
     video_codec: [c_char; 32],
     audio_codec: [c_char; 32],
+    audio_source_rate: i32,
+    audio_channels: i32,
+    audio_bit_depth: i32,
+    dovi_profile: i32,
 }
 
 pub(super) const TRC_PQ: i32 = 1;
 pub(super) const TRC_HLG: i32 = 2;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
 pub(super) struct RawVideoFrame {
     pub(super) pts: f64,
     pub(super) duration: f64,
@@ -132,15 +135,26 @@ unsafe extern "C" {
     fn rigili_av_suspend_video(ctx: *mut RigiliAv) -> c_int;
     fn rigili_av_resume_video(ctx: *mut RigiliAv) -> c_int;
     fn rigili_av_step_demux(ctx: *mut RigiliAv, decode_video: c_int, decode_audio: c_int) -> c_int;
-    fn rigili_av_receive_video(ctx: *mut RigiliAv, out: *mut RawVideoFrame) -> c_int;
-    fn rigili_av_export_vaapi_dmabuf(ctx: *mut RigiliAv, out: *mut RawVaapiDmabuf) -> c_int;
+    fn rigili_av_receive_video(
+        ctx: *mut RigiliAv,
+        out: *mut RawVideoFrame,
+        owner: *mut *mut c_void,
+    ) -> c_int;
+    fn av_frame_free(frame: *mut *mut c_void);
+    fn rigili_av_export_vaapi_dmabuf(
+        ctx: *mut RigiliAv,
+        frame: *const c_void,
+        out: *mut RawVaapiDmabuf,
+    ) -> c_int;
     fn rigili_av_video_to_rgba(
         ctx: *mut RigiliAv,
+        frame: *const c_void,
         dst: *mut u8,
         dst_w: c_int,
         dst_h: c_int,
         dst_stride: c_int,
     ) -> c_int;
+    fn rigili_av_set_audio_rate(ctx: *mut RigiliAv, rate: c_int) -> c_int;
     fn rigili_av_receive_audio_f32(
         ctx: *mut RigiliAv,
         out_samples: *mut f32,
@@ -158,6 +172,9 @@ pub(super) struct StreamInfo {
     pub(super) hw_vaapi: bool,
     pub(super) video_codec: Option<String>,
     pub(super) audio_codec: Option<String>,
+    pub(super) audio_source_rate: Option<u32>,
+    pub(super) audio_channels: Option<u32>,
+    pub(super) audio_bit_depth: Option<u32>,
 }
 
 pub(super) struct VaapiObject {
@@ -178,6 +195,20 @@ pub(super) struct VaapiDmabuf {
     pub(super) height: u32,
     pub(super) objects: Vec<VaapiObject>,
     pub(super) layers: Vec<VaapiLayer>,
+}
+
+#[derive(Default)]
+pub(super) struct PendingVideo {
+    pub(super) frame: RawVideoFrame,
+    pub(super) vaapi: Option<VaapiDmabuf>,
+    owner: *mut c_void,
+}
+
+impl Drop for PendingVideo {
+    fn drop(&mut self) {
+        // SAFETY: the shim transfers one AVFrame on success, otherwise owner stays null.
+        unsafe { av_frame_free(&mut self.owner) };
+    }
 }
 
 pub(super) enum DemuxStep {
@@ -288,12 +319,23 @@ impl AvSession {
         if let Some(source) = &source {
             source.configure_cache(info.duration);
         }
-        Ok(Self {
+        let session = Self {
             raw,
             interrupt: Arc::clone(interrupt),
             source,
             info,
-        })
+        };
+        // Profile 5 uses IPTPQc2. Treating its base layer as ordinary YUV produces false colors.
+        if raw_info.dovi_profile == 5 {
+            return Err("杜比视界 Profile 5 缺少可独立播放的兼容基础层".into());
+        }
+        Ok(session)
+    }
+
+    pub(super) fn set_video_budget(&mut self, bytes: usize) {
+        if let Some(source) = &mut self.source {
+            source.set_video_budget(bytes);
+        }
     }
 
     pub(super) fn suspend_video(&mut self) {
@@ -349,10 +391,12 @@ impl AvSession {
         }
     }
 
-    pub(super) fn receive_video(&mut self) -> (ReceiveStatus, RawVideoFrame) {
-        let mut frame = RawVideoFrame::default();
-        // SAFETY: self.raw is open and frame is valid writable stack memory.
-        let status = match unsafe { rigili_av_receive_video(self.raw, &mut frame) } {
+    pub(super) fn receive_video(&mut self) -> (ReceiveStatus, PendingVideo) {
+        let mut frame = PendingVideo::default();
+        // SAFETY: the returned AVFrame keeps all plane pointers valid until PendingVideo drops.
+        let status = match unsafe {
+            rigili_av_receive_video(self.raw, &mut frame.frame, &mut frame.owner)
+        } {
             1 => ReceiveStatus::Frame,
             0 => ReceiveStatus::Again,
             -1 => ReceiveStatus::Eof,
@@ -361,10 +405,10 @@ impl AvSession {
         (status, frame)
     }
 
-    pub(super) fn export_vaapi_dmabuf(&mut self) -> Option<VaapiDmabuf> {
+    pub(super) fn export_vaapi_dmabuf(&mut self, frame: &PendingVideo) -> Option<VaapiDmabuf> {
         let mut raw = RawVaapiDmabuf::default();
-        // SAFETY: self.raw holds a decoded AV_PIX_FMT_VAAPI frame.
-        if unsafe { rigili_av_export_vaapi_dmabuf(self.raw, &mut raw) } != 0 {
+        // SAFETY: frame owns the decoded VA-API surface for the entire export.
+        if unsafe { rigili_av_export_vaapi_dmabuf(self.raw, frame.owner, &mut raw) } != 0 {
             return None;
         }
         let num_objects = (raw.num_objects as usize).min(4);
@@ -399,7 +443,12 @@ impl AvSession {
         })
     }
 
-    pub(super) fn video_to_rgba(&mut self, width: u32, height: u32) -> Option<Arc<[u8]>> {
+    pub(super) fn video_to_rgba(
+        &mut self,
+        frame: &PendingVideo,
+        width: u32,
+        height: u32,
+    ) -> Option<Arc<[u8]>> {
         let width = c_int::try_from(width).ok()?;
         let height = c_int::try_from(height).ok()?;
         let stride = width.checked_mul(4)?;
@@ -409,11 +458,16 @@ impl AvSession {
         // SAFETY: dst is exclusive for stride * height bytes. The shim only reports
         // success after writing every row of tightly packed RGBA8.
         unsafe {
-            if rigili_av_video_to_rgba(self.raw, dst, width, height, stride) != 0 {
+            if rigili_av_video_to_rgba(self.raw, frame.owner, dst, width, height, stride) != 0 {
                 return None;
             }
             Some(pixels.assume_init())
         }
+    }
+
+    pub(super) fn set_audio_rate(&mut self, rate: u32) -> bool {
+        // SAFETY: the worker owns the open session; the shim rejects a running resampler.
+        unsafe { rigili_av_set_audio_rate(self.raw, rate as c_int) == 0 }
     }
 
     pub(super) fn receive_audio_f32(&mut self, out: &mut [f32]) -> (ReceiveStatus, usize, f64) {
@@ -519,5 +573,8 @@ fn convert_info(raw: &RawStreamInfo) -> StreamInfo {
         hw_vaapi: raw.hw_vaapi != 0,
         video_codec: read_codec_name(&raw.video_codec),
         audio_codec: read_codec_name(&raw.audio_codec),
+        audio_source_rate: (raw.audio_source_rate > 0).then_some(raw.audio_source_rate as u32),
+        audio_channels: (raw.audio_channels > 0).then_some(raw.audio_channels as u32),
+        audio_bit_depth: (raw.audio_bit_depth > 0).then_some(raw.audio_bit_depth as u32),
     }
 }

@@ -22,7 +22,9 @@ const INTERRUPT_INTERVAL: Duration = Duration::from_millis(40);
 const MAX_RETRIES: u32 = 2;
 const CHUNK_SIZE: usize = 256 * 1024;
 const MIB: usize = 1024 * 1024;
+pub(super) const VIDEO_CACHE_BYTES: usize = 24 * MIB;
 const PREFETCH_SECONDS: f64 = 8.;
+const REWIND_SECONDS: f64 = 5.;
 
 fn shared_http() -> &'static (tokio::runtime::Runtime, reqwest::Client) {
     static HTTP: OnceLock<(tokio::runtime::Runtime, reqwest::Client)> = OnceLock::new();
@@ -79,22 +81,65 @@ pub(super) enum StreamKind {
 impl StreamKind {
     fn cache_limits(self) -> (usize, usize) {
         match self {
-            Self::Video => (4 * MIB, 24 * MIB),
+            Self::Video => (4 * MIB, VIDEO_CACHE_BYTES),
             Self::Audio => (MIB, 3 * MIB),
             Self::Preview => (2 * MIB, 2 * MIB),
         }
     }
 
-    fn cache_budget(self, length: Option<u64>, duration: f64) -> usize {
+    fn cache_window(self, length: Option<u64>, duration: f64, seekable: bool) -> CacheWindow {
         let (min, max) = self.cache_limits();
         let Some(bytes) = length.filter(|&len| len > 0) else {
-            return max;
+            return CacheWindow::symmetric(max);
         };
         if !duration.is_finite() || duration <= 0. {
-            return max;
+            return CacheWindow::symmetric(max);
         }
-        let ahead = (bytes as f64 / duration * PREFETCH_SECONDS).ceil() as usize;
-        ahead.clamp(min / 2, max / 2).next_multiple_of(CHUNK_SIZE) * 2
+        let rate = bytes as f64 / duration;
+        let ahead = ((rate * PREFETCH_SECONDS).ceil() as usize)
+            .clamp(min / 2, max / 2)
+            .next_multiple_of(CHUNK_SIZE);
+        let history = if seekable && matches!(self, Self::Video) {
+            // Keep a five-second rewind even when the read cursor splits a block.
+            ((rate * REWIND_SECONDS).ceil() as usize)
+                .saturating_add(CHUNK_SIZE)
+                .clamp(min / 2, ahead)
+                .next_multiple_of(CHUNK_SIZE)
+        } else {
+            ahead
+        };
+        CacheWindow { ahead, history }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct CacheWindow {
+    ahead: usize,
+    history: usize,
+}
+
+impl CacheWindow {
+    fn symmetric(bytes: usize) -> Self {
+        let blocks = (bytes / CHUNK_SIZE).max(2);
+        let ahead = blocks / 2 * CHUNK_SIZE;
+        Self {
+            ahead,
+            history: blocks * CHUNK_SIZE - ahead,
+        }
+    }
+
+    fn capped(self, bytes: usize) -> Self {
+        let capacity = (bytes / CHUNK_SIZE).max(2) * CHUNK_SIZE;
+        // An unaligned read cursor needs one more block than the prefetch distance.
+        let ahead = self.ahead.min(capacity - CHUNK_SIZE);
+        Self {
+            ahead,
+            history: self.history.min(capacity - ahead),
+        }
+    }
+
+    fn blocks(&self) -> usize {
+        (self.ahead + self.history) / CHUNK_SIZE
     }
 }
 
@@ -125,7 +170,7 @@ struct CachedChunk {
 
 struct BlockCache {
     chunks: HashMap<u64, CachedChunk>,
-    max_chunks: usize,
+    window: CacheWindow,
     tick: u64,
 }
 
@@ -133,14 +178,23 @@ impl BlockCache {
     fn new(max_bytes: usize) -> Self {
         Self {
             chunks: HashMap::new(),
-            max_chunks: (max_bytes / CHUNK_SIZE).max(2),
+            window: CacheWindow::symmetric(max_bytes),
             tick: 0,
         }
     }
 
-    fn prefetch_ahead(&self) -> usize {
-        // Keep the other half for short rewinds and recently visited ranges.
-        self.max_chunks / 2 * CHUNK_SIZE
+    fn resize(&mut self, window: CacheWindow, read_pos: u64) {
+        self.window = window;
+        let blocks = self.window.blocks();
+        if self.chunks.len() > blocks {
+            let current = read_pos / CHUNK_SIZE as u64;
+            let end = self
+                .first_missing_from(read_pos, None)
+                .div_ceil(CHUNK_SIZE as u64)
+                .min(current + blocks as u64);
+            let keep = end.saturating_sub(blocks as u64)..end;
+            self.chunks.retain(|idx, _| keep.contains(idx));
+        }
     }
 
     fn has_byte(&self, offset: u64) -> bool {
@@ -240,12 +294,11 @@ impl BlockCache {
     }
 
     fn take_buffer(&mut self, read_pos: u64) -> Vec<u8> {
-        if self.chunks.len() < self.max_chunks {
+        if self.chunks.len() < self.window.blocks() {
             return Vec::with_capacity(CHUNK_SIZE);
         }
         let keep_start = read_pos / CHUNK_SIZE as u64;
-        let keep_end =
-            read_pos.saturating_add(self.prefetch_ahead() as u64 - 1) / CHUNK_SIZE as u64;
+        let keep_end = read_pos.saturating_add(self.window.ahead as u64 - 1) / CHUNK_SIZE as u64;
         let victim = self
             .chunks
             .iter()
@@ -265,6 +318,7 @@ impl BlockCache {
 
 struct SharedBuffer {
     cache: BlockCache,
+    duration: f64,
     read_pos: u64,
     fetch_offset: u64,
     fetcher_active: bool,
@@ -290,7 +344,7 @@ impl SharedBuffer {
 
     fn prefetch_space(&self) -> usize {
         self.read_pos
-            .saturating_add(self.cache.prefetch_ahead() as u64)
+            .saturating_add(self.cache.window.ahead as u64)
             .saturating_sub(self.fetch_offset) as usize
     }
 
@@ -365,6 +419,7 @@ impl HttpStream {
             kind,
             state: Mutex::new(SharedBuffer {
                 cache: BlockCache::new(max_buffer_bytes),
+                duration: 0.,
                 read_pos: 0,
                 fetch_offset: 0,
                 fetcher_active: true,
@@ -443,9 +498,35 @@ impl HttpStream {
 
     pub(super) fn configure_cache(&self, duration: f64) {
         let mut state = lock(&self.control.state);
-        let bytes = self.control.kind.cache_budget(state.total_len, duration);
-        state.cache.max_chunks = bytes / CHUNK_SIZE;
+        state.duration = duration;
+        state.cache.window =
+            self.control
+                .kind
+                .cache_window(state.total_len, duration, state.seekable);
         self.control.writable.notify_one();
+    }
+
+    pub(super) fn set_video_budget(&mut self, bytes: usize) {
+        let mut state = lock(&self.control.state);
+        if !matches!(self.control.kind, StreamKind::Video) || !state.seekable || state.closed {
+            return;
+        }
+        let window = StreamKind::Video
+            .cache_window(state.total_len, state.duration, true)
+            .capped(bytes);
+        if window == state.cache.window {
+            return;
+        }
+        state.cache.resize(window, self.pos);
+        self.control.writable.notify_one();
+        if self.task.is_some()
+            && state.error.is_none()
+            && !state.is_eof_at(self.pos)
+            && let Some(generation) = state.ensure_fetcher(self.pos)
+        {
+            drop(state);
+            self.spawn_reader(generation);
+        }
     }
 
     pub(super) fn buffer_progress(&self) -> BufferProgress {
@@ -819,10 +900,11 @@ mod tests {
     use reqwest::header::{CONTENT_RANGE, HeaderMap, HeaderValue};
 
     use super::{
-        BlockCache, CHUNK_SIZE, HttpStream, MIB, StreamKind, is_hls_url, parse_content_range,
+        BlockCache, CHUNK_SIZE, CacheWindow, HttpStream, MIB, StreamKind, VIDEO_CACHE_BYTES,
+        is_hls_url, parse_content_range,
     };
     use crate::engine::{AudioSink, EngineState, RenderBackend, WorkerSlots, lock};
-    use crate::{AudioState, PlaybackPhase, Player, PlayerStatus};
+    use crate::{AudioState, PlaybackPhase, Player, PlayerStatus, TabMode};
 
     fn serve_responses(
         responses: Vec<impl AsRef<[u8]> + Send + 'static>,
@@ -879,8 +961,7 @@ mod tests {
         .into_bytes()
     }
 
-    fn test_audio() -> Vec<u8> {
-        let rate = 48_000u32;
+    fn test_audio(rate: u32) -> Vec<u8> {
         let data_len = rate * 4;
         let mut wav = b"RIFF".to_vec();
         wav.extend((36 + data_len).to_le_bytes());
@@ -971,9 +1052,71 @@ mod tests {
     }
 
     #[test]
+    fn resampling_drains_large_audio_frames_and_preserves_timestamps_through_eof() {
+        use crate::engine::{
+            AUDIO_SAMPLE_RATE, AUDIO_SCRATCH_FRAMES,
+            ffmpeg::{AvSession, DemuxStep, ReceiveStatus},
+            stream::StreamSource,
+        };
+
+        let audio = test_audio(44_100);
+        let (url, _) = serve_responses(vec![response_until(&audio, 0, audio.len())]);
+        let slots = WorkerSlots::default();
+        let input = StreamSource::start(&url, StreamKind::Audio, &slots.interrupt);
+        let mut session = AvSession::open(
+            input,
+            false,
+            true,
+            false,
+            1,
+            AUDIO_SAMPLE_RATE,
+            &slots.interrupt,
+        )
+        .expect("open audio fixture");
+        for (capacity, start) in [(AUDIO_SCRATCH_FRAMES, 0.), (257, 0.5)] {
+            if start > 0. {
+                assert!(session.seek(start));
+            }
+            let mut out = vec![0.; capacity * 2];
+            let mut total = 0;
+            let mut tail = 0.;
+            for _ in 0..512 {
+                let (status, frames, pts) = session.receive_audio_f32(&mut out);
+                match status {
+                    ReceiveStatus::Frame if frames > 0 => {
+                        let expected = start + total as f64 / f64::from(AUDIO_SAMPLE_RATE);
+                        assert!(
+                            (pts - expected).abs() < 1e-7,
+                            "got {pts}, expected {expected}"
+                        );
+                        total += frames;
+                        tail = out[frames * 2 - 1];
+                    }
+                    ReceiveStatus::Frame => {}
+                    ReceiveStatus::Again => assert!(matches!(
+                        session.step_demux(false, true),
+                        DemuxStep::AudioPacket | DemuxStep::Eof
+                    )),
+                    ReceiveStatus::Eof => break,
+                    ReceiveStatus::Error => panic!("audio decoding failed"),
+                }
+            }
+            assert_eq!(
+                total,
+                ((1. - start) * f64::from(AUDIO_SAMPLE_RATE)) as usize
+            );
+            assert!((tail - f32::from(44_099u16 as i16) / 32768.).abs() < 0.001);
+            assert!(matches!(
+                session.receive_audio_f32(&mut out).0,
+                ReceiveStatus::Eof
+            ));
+        }
+    }
+
+    #[test]
     fn decoded_audio_gates_video_and_paused_seeks() {
         let video = test_video();
-        let audio = test_audio();
+        let audio = test_audio(48_000);
         let (url, _) = serve_responses(vec![response_until(&video, 0, video.len())]);
         let (track, _) = serve_responses(vec![response_until(&audio, 0, audio.len())]);
         let slots = WorkerSlots::default();
@@ -1054,6 +1197,94 @@ mod tests {
                 assert_eq!(state.playback_clock(), (frozen, 0.));
             }
         }
+    }
+
+    #[test]
+    fn audio_only_tab_finishes_after_the_last_buffered_samples() {
+        let video = test_video();
+        let audio = test_audio(48_000);
+        let (url, _) = serve_responses(vec![response_until(&video, 0, video.len())]);
+        let (track, _) = serve_responses(vec![response_until(&audio, 0, audio.len())]);
+        let slots = WorkerSlots::default();
+        let mut state = EngineState::new(RenderBackend::GpuPreferred);
+        state.audio_sink = Some(AudioSink::empty());
+        state.begin_load(0, url, Some(track), 0., false, &slots);
+        state.open_streams(&slots);
+        state.pump_audio(&slots.status);
+        state.finish_preroll(&slots);
+        state.set_tab_mode(TabMode::AudioOnly, false, &slots);
+        state.audio_eof = true;
+        state.pump_video(&slots);
+        assert_eq!(state.phase, PlaybackPhase::Playing);
+        state.audio_sink.as_mut().expect("sink").flush();
+        state.pump_video(&slots);
+        assert_eq!(slots.status.read().phase, PlaybackPhase::Ended);
+        assert!(state.paused);
+    }
+
+    #[test]
+    fn tab_restore_keeps_audio_contiguous_while_the_video_range_is_blocked() {
+        let frame = format!("FRAME\n{}", "x".repeat(320 * 180 * 3 / 2));
+        let video = format!(
+            "YUV4MPEG2 W320 H180 F12:1 Ip A1:1 C420jpeg\n{}",
+            frame.repeat(16)
+        );
+        let response = response_until(video.as_bytes(), 0, video.len());
+        let (url, requests) = stalled_server("video.m4s", 2);
+        let server = std::thread::spawn(move || {
+            requests
+                .recv_timeout(Duration::from_secs(3))
+                .expect("open video")
+                .write_all(&response)
+                .expect("video data");
+            (requests, response)
+        });
+        let audio = test_audio(48_000);
+        let (track, _) = serve_responses(vec![response_until(&audio, 0, audio.len())]);
+        let slots = WorkerSlots::default();
+        let mut state = EngineState::new(RenderBackend::GpuPreferred);
+        state.audio_sink = Some(AudioSink::empty());
+        state.begin_load(0, url, Some(track), 0., false, &slots);
+        state.open_streams(&slots);
+        state.pump_audio(&slots.status);
+        state.finish_preroll(&slots);
+        assert!(lock(&slots.frame).take().is_some());
+        let (requests, response) = server.join().expect("server");
+        state.set_tab_mode(TabMode::Warm, false, &slots);
+        assert!(lock(&slots.frame).is_none());
+        state.set_tab_mode(TabMode::SharedForeground, false, &slots);
+        assert!(lock(&slots.frame).take().is_some());
+        assert!(requests.try_recv().is_err());
+
+        state.set_tab_mode(TabMode::AudioOnly, false, &slots);
+        state.set_tab_mode(TabMode::Foreground, false, &slots);
+        let mut blocked = requests
+            .recv_timeout(Duration::from_secs(3))
+            .expect("video resume");
+        let mut out = [0.; 960];
+        for block in 0..16 {
+            state.pump_audio(&slots.status);
+            state.pump_video(&slots);
+            state
+                .audio_sink
+                .as_ref()
+                .expect("sink")
+                .fill_output(&mut out, 0.);
+            for (i, pair) in out.as_chunks::<2>().0.iter().enumerate() {
+                assert_eq!(*pair, [(block * 480 + i) as f32 / 32768.; 2]);
+            }
+        }
+        assert!(state.restoring.is_some());
+        blocked.write_all(&response).expect("resume range");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while state.restoring.is_some() {
+            assert!(Instant::now() < deadline);
+            state.poll_video_restore(&slots);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(state.video_session.is_some(), "{:?}", state.error);
+        assert_eq!(state.audio_state, AudioState::Ready);
+        assert_eq!(state.seek_id, 0);
     }
 
     #[test]
@@ -1549,20 +1780,145 @@ mod tests {
     }
 
     #[test]
+    fn video_budget_trims_history_before_prefetch_and_never_grows_a_small_window() {
+        let rate_window = StreamKind::Video.cache_window(Some(200 * MIB as u64), 400., true);
+        let shared = rate_window.capped(5 * MIB);
+        assert_eq!((shared.ahead, shared.history), (4 * MIB, MIB));
+        let small = CacheWindow::symmetric(4 * MIB);
+        assert_eq!(CacheWindow::symmetric(4 * MIB).capped(20 * MIB), small);
+        let mut cache = BlockCache::new(8 * MIB);
+        let pos = (3 * MIB + 1) as u64;
+        cache.insert(0, &vec![17; 7 * MIB + 1], pos);
+        cache.resize(shared, pos);
+        assert_eq!(cache.chunks.len(), 5 * MIB / CHUNK_SIZE);
+        assert!(cache.has_byte(pos - 3 * CHUNK_SIZE as u64));
+        assert!(!cache.has_byte(pos - MIB as u64));
+        assert_eq!(cache.contiguous_cached_ahead(pos, None), 4 * MIB);
+    }
+
+    #[test]
+    fn changing_video_budget_keeps_an_in_flight_response() -> Result<(), String> {
+        let (url, requests) = stalled_server("video.m4s", 1);
+        let mut stream = HttpStream::start(url, StreamKind::Video, 4 * MIB, Arc::default());
+        let mut socket = requests
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|e| e.to_string())?;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nAccept-Ranges: bytes\r\n\r\nabc")
+            .map_err(|e| e.to_string())?;
+        stream.wait_for_data()?;
+        stream.configure_cache(0.);
+        stream.set_video_budget(4 * MIB);
+        stream.set_video_budget(VIDEO_CACHE_BYTES);
+        assert_eq!(lock(&stream.control.state).generation, 1);
+        socket.write_all(b"def").map_err(|e| e.to_string())?;
+        assert_eq!(read_stream(&mut stream)?, b"abcdef");
+        Ok(())
+    }
+
+    #[test]
+    fn shrinking_then_restoring_video_budget_prefetches_from_the_first_evicted_block()
+    -> Result<(), String> {
+        let pos = CHUNK_SIZE + 13;
+        let resume = CHUNK_SIZE + 2 * MIB;
+        let data: Vec<_> = (0..3 * MIB + 31).map(|i| (i % 251) as u8).collect();
+        let (url, requests) = serve_responses(vec![
+            response_until(&data, 0, data.len()),
+            response_until(&data, resume, data.len()),
+        ]);
+        let mut stream = HttpStream::open(url, 4 * MIB)?;
+        stream.configure_cache(4.);
+        let mut prefix = vec![0; pos];
+        assert_eq!(stream.read_sample(&mut prefix)?, pos);
+        assert_eq!(prefix, data[..pos]);
+        {
+            let control = &stream.control;
+            let (state, _) = control
+                .readable
+                .wait_timeout_while(lock(&control.state), Duration::from_secs(5), |state| {
+                    state.fetcher_active
+                })
+                .map_err(|_| "prefetch lock poisoned")?;
+            assert_eq!(state.fetch_offset, data.len() as u64);
+        }
+        stream.set_video_budget(2 * MIB);
+        assert_eq!(stream.buffer_progress().queued_bytes, resume - pos);
+        {
+            let state = lock(&stream.control.state);
+            assert_eq!(state.cache.chunks.len(), 2 * MIB / CHUNK_SIZE);
+            assert_eq!(state.fetch_offset, resume as u64);
+        }
+        stream.set_video_budget(VIDEO_CACHE_BYTES);
+        assert_eq!(
+            lock(&stream.control.state).cache.window,
+            StreamKind::Video.cache_window(Some(data.len() as u64), 4., true)
+        );
+        assert_eq!(
+            requests.recv_timeout(Duration::from_secs(2)).as_deref(),
+            Ok("")
+        );
+        assert_eq!(
+            requests.recv_timeout(Duration::from_secs(2)),
+            Ok(format!("bytes={resume}-"))
+        );
+        assert_eq!(read_stream(&mut stream)?, data[pos..]);
+        Ok(())
+    }
+
+    #[test]
     fn stream_cache_scales_with_bitrate_and_preserves_high_bitrate_prefetch() {
         let length = Some(200 * MIB as u64);
-        assert_eq!(StreamKind::Video.cache_budget(length, 400.), 8 * MIB);
-        assert_eq!(StreamKind::Video.cache_budget(length, 1600.), 4 * MIB);
-        assert_eq!(StreamKind::Video.cache_budget(length, 60.), 24 * MIB);
-        assert_eq!(StreamKind::Preview.cache_budget(length, 60.), 2 * MIB);
+        let video = |duration| StreamKind::Video.cache_window(length, duration, true);
         assert_eq!(
-            StreamKind::Audio.cache_budget(Some(8 * MIB as u64), 400.),
-            MIB
+            video(400.),
+            CacheWindow {
+                ahead: 4 * MIB,
+                history: 11 * CHUNK_SIZE
+            }
         );
-        assert_eq!(StreamKind::Audio.cache_budget(None, 400.), 3 * MIB);
+        assert_eq!(video(1600.), CacheWindow::symmetric(4 * MIB));
+        assert_eq!(video(60.), CacheWindow::symmetric(24 * MIB));
+        assert_eq!(
+            StreamKind::Video.cache_window(length, 400., false),
+            CacheWindow::symmetric(8 * MIB)
+        );
+        assert_eq!(
+            StreamKind::Preview.cache_window(length, 60., true),
+            CacheWindow::symmetric(2 * MIB)
+        );
+        assert_eq!(
+            StreamKind::Audio.cache_window(Some(8 * MIB as u64), 400., true),
+            CacheWindow::symmetric(MIB)
+        );
+        assert_eq!(
+            StreamKind::Audio.cache_window(None, 400., true),
+            CacheWindow::symmetric(3 * MIB)
+        );
         for duration in [0., -1., f64::INFINITY, f64::NAN] {
-            assert_eq!(StreamKind::Video.cache_budget(length, duration), 24 * MIB);
+            assert_eq!(video(duration), CacheWindow::symmetric(24 * MIB));
         }
+    }
+
+    #[test]
+    fn unaligned_video_cursor_keeps_a_rewind_and_all_prefetched_bytes() {
+        let mut cache = BlockCache::new(4 * MIB);
+        cache.window = StreamKind::Video.cache_window(Some(150 * MIB as u64), 100., true);
+        let block = vec![42; CHUNK_SIZE];
+        let mut read = 0;
+        for i in 0..128 {
+            read = (i * CHUNK_SIZE + 1) as u64;
+            let end = read + cache.window.ahead as u64;
+            let mut missing = cache.first_missing_from(read, None);
+            while missing < end {
+                let len =
+                    ((end - missing) as usize).min(CHUNK_SIZE - missing as usize % CHUNK_SIZE);
+                cache.insert(missing, &block[..len], read);
+                missing += len as u64;
+            }
+        }
+        assert_eq!(cache.contiguous_cached_ahead(read, None), 12 * MIB);
+        assert!(cache.has_byte(read - (15 * MIB / 2) as u64));
+        assert_eq!(cache.chunks.len(), 79);
     }
 
     #[test]

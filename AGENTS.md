@@ -144,6 +144,7 @@ just profile                # 自动增量构建、在 perf 下运行、生成�
 
 - 纯逻辑必须有单元测试；网络请求在测试中使用 fixture，不要访问真实接口。
 - CPUI 交互优先通过 `cpui::Offscreen` 测试。需要真实窗口的功能手动验证，包括两个窗口的关闭顺序。
+- 音视频换轨测试使用本机片源。`RIGILI_TEST_HDR_VIDEO` 指向 PQ 配 96 kHz、24 位双声道 FLAC 的文件，`RIGILI_TEST_HLG_VIDEO` 指向 HLG 配 48 kHz、5.1 声道 E-AC-3 的文件。在能接收这两种采样率的环境中运行 `cargo test -p rigili_player switching_hdr_media -- --ignored`。
 
 ## 安全与合规
 

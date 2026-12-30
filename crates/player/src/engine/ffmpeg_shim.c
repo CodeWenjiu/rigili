@@ -8,6 +8,7 @@
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/dovi_meta.h>
 #include <libavutil/error.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_vaapi.h>
@@ -35,6 +36,7 @@ typedef struct {
     RigiliPktNode *head;
     RigiliPktNode *tail;
     int count;
+    size_t bytes;
 } RigiliPktQueue;
 
 typedef struct {
@@ -48,12 +50,10 @@ typedef struct {
     AVBufferRef *hw_device;
     int hw_vaapi_active;
     SwrContext *swr;
+    int swr_pending;
+    double audio_next_pts;
     struct SwsContext *sws;
-    int sws_src_w;
-    int sws_src_h;
-    int sws_src_fmt;
-    int sws_dst_w;
-    int sws_dst_h;
+    AVFrame *rgba;
     AVPacket *pkt;
     AVFrame *vframe;
     AVFrame *aframe;
@@ -61,6 +61,7 @@ typedef struct {
     int audio_sample_rate;
     RigiliPktQueue vq;
     RigiliPktQueue aq;
+    int wait_video_key;
 } RigiliAv;
 
 typedef struct {
@@ -72,6 +73,10 @@ typedef struct {
     int32_t hw_vaapi;
     char video_codec[32];
     char audio_codec[32];
+    int32_t audio_source_rate;
+    int32_t audio_channels;
+    int32_t audio_bit_depth;
+    int32_t dovi_profile;
 } RigiliStreamInfo;
 
 /* Color space enums shared with Rust & Vulkan shader */
@@ -285,8 +290,15 @@ static void fill_stream_info(const RigiliAv *ctx, RigiliStreamInfo *info) {
         info->height = ctx->video_dec->height;
         info->hw_vaapi = ctx->hw_vaapi_active;
         copy_codec_name(info->video_codec, ctx->video_dec->codec);
+        AVStream *st = ctx->fmt->streams[ctx->video_stream];
+        const AVPacketSideData *dovi = av_packet_side_data_get(
+            st->codecpar->coded_side_data, st->codecpar->nb_coded_side_data, AV_PKT_DATA_DOVI_CONF
+        );
+        if (dovi && dovi->size >= sizeof(AVDOVIDecoderConfigurationRecord)) {
+            const AVDOVIDecoderConfigurationRecord *config = (const void *)dovi->data;
+            info->dovi_profile = config->dv_profile;
+        }
         if (info->duration <= 0.0) {
-            AVStream *st = ctx->fmt->streams[ctx->video_stream];
             if (st->duration != AV_NOPTS_VALUE && st->duration > 0) {
                 info->duration = (double)st->duration * av_q2d(st->time_base);
             }
@@ -295,6 +307,12 @@ static void fill_stream_info(const RigiliAv *ctx, RigiliStreamInfo *info) {
     if (ctx->audio_stream >= 0 && ctx->audio_dec) {
         info->has_audio = 1;
         copy_codec_name(info->audio_codec, ctx->audio_dec->codec);
+        info->audio_source_rate = ctx->audio_dec->sample_rate;
+        info->audio_channels = ctx->audio_dec->ch_layout.nb_channels;
+        info->audio_bit_depth = ctx->audio_dec->bits_per_raw_sample;
+        if (info->audio_bit_depth <= 0) {
+            info->audio_bit_depth = av_get_exact_bits_per_sample(ctx->audio_dec->codec_id);
+        }
         if (info->duration <= 0.0) {
             AVStream *st = ctx->fmt->streams[ctx->audio_stream];
             if (st->duration != AV_NOPTS_VALUE && st->duration > 0) {
@@ -315,23 +333,24 @@ static void pktq_clear(RigiliPktQueue *q) {
     q->head = NULL;
     q->tail = NULL;
     q->count = 0;
+    q->bytes = 0;
 }
 
-static void pktq_push_move(RigiliPktQueue *q, AVPacket *src) {
+static int pktq_push_move(RigiliPktQueue *q, AVPacket *src) {
     if (q->count >= 512) {
         av_packet_unref(src);
-        return;
+        return 0;
     }
     AVPacket *pkt = av_packet_alloc();
     if (!pkt) {
         av_packet_unref(src);
-        return;
+        return 0;
     }
     av_packet_move_ref(pkt, src);
     RigiliPktNode *node = (RigiliPktNode *)malloc(sizeof(RigiliPktNode));
     if (!node) {
         av_packet_free(&pkt);
-        return;
+        return 0;
     }
     node->pkt = pkt;
     node->next = NULL;
@@ -342,6 +361,8 @@ static void pktq_push_move(RigiliPktQueue *q, AVPacket *src) {
     }
     q->tail = node;
     q->count++;
+    q->bytes += pkt->size;
+    return 1;
 }
 
 static int pktq_feed(RigiliPktQueue *q, AVCodecContext *dec) {
@@ -352,17 +373,32 @@ static int pktq_feed(RigiliPktQueue *q, AVCodecContext *dec) {
     q->head = node->next;
     if (!q->head) q->tail = NULL;
     q->count--;
+    q->bytes -= node->pkt->size;
     av_packet_free(&node->pkt);
     free(node);
     return ret == 0 ? 1 : -2;
 }
 
+static void cache_muxed_video(RigiliAv *ctx) {
+    // A seek here would also rewind the playing audio track.
+    if (ctx->pkt->flags & AV_PKT_FLAG_KEY) {
+        pktq_clear(&ctx->vq);
+        avcodec_flush_buffers(ctx->video_dec);
+    }
+    if (ctx->vq.bytes + ctx->pkt->size > 2 * 1024 * 1024) {
+        av_packet_unref(ctx->pkt);
+    } else if (pktq_push_move(&ctx->vq, ctx->pkt)) {
+        return;
+    }
+    pktq_clear(&ctx->vq);
+    avcodec_flush_buffers(ctx->video_dec);
+    ctx->wait_video_key = 1;
+}
+
 static void free_video_decoder(RigiliAv *ctx) {
     pktq_clear(&ctx->vq);
-    if (ctx->sws) {
-        sws_freeContext(ctx->sws);
-        ctx->sws = NULL;
-    }
+    sws_free_context(&ctx->sws);
+    av_frame_free(&ctx->rgba);
     avcodec_free_context(&ctx->video_dec);
     av_buffer_unref(&ctx->hw_device);
 }
@@ -370,7 +406,7 @@ static void free_video_decoder(RigiliAv *ctx) {
 int rigili_av_suspend_video(RigiliAv *ctx) {
     if (!ctx->video_dec || ctx->audio_dec || !ctx->fmt->pb ||
         !(ctx->fmt->pb->seekable & AVIO_SEEKABLE_NORMAL)) return 0;
-    av_frame_unref(ctx->vframe);
+    av_frame_free(&ctx->vframe);
     av_frame_unref(ctx->sw_frame);
     free_video_decoder(ctx);
     return 1;
@@ -416,10 +452,9 @@ static RigiliAv *alloc_av(void) {
     ctx->video_stream = -1;
     ctx->audio_stream = -1;
     ctx->pkt = av_packet_alloc();
-    ctx->vframe = av_frame_alloc();
     ctx->aframe = av_frame_alloc();
     ctx->sw_frame = av_frame_alloc();
-    if (!ctx->pkt || !ctx->vframe || !ctx->aframe || !ctx->sw_frame) {
+    if (!ctx->pkt || !ctx->aframe || !ctx->sw_frame) {
         rigili_av_close(ctx);
         return NULL;
     }
@@ -610,7 +645,17 @@ int rigili_av_step_demux(RigiliAv *ctx, int decode_video, int decode_audio) {
     }
 
     int stream_idx = ctx->pkt->stream_index;
-    if (stream_idx == ctx->video_stream && ctx->video_dec && decode_video) {
+    if (stream_idx == ctx->video_stream && ctx->video_dec) {
+        if (ctx->wait_video_key && !(ctx->pkt->flags & AV_PKT_FLAG_KEY)) {
+            av_packet_unref(ctx->pkt);
+            return 0;
+        }
+        ctx->wait_video_key = 0;
+        if (!decode_video) {
+            if (decode_audio && ctx->audio_dec) cache_muxed_video(ctx);
+            else av_packet_unref(ctx->pkt);
+            return 0;
+        }
         if (ctx->vq.head) {
             pktq_push_move(&ctx->vq, ctx->pkt);
             return 0;
@@ -666,8 +711,29 @@ static int map_color_trc(enum AVColorTransferCharacteristic trc) {
     }
 }
 
+static const void *hdr_side_data(
+    AVFrame *f,
+    const AVStream *st,
+    enum AVFrameSideDataType frame_type,
+    enum AVPacketSideDataType packet_type,
+    size_t size
+) {
+    const AVFrameSideData *sd = av_frame_get_side_data(f, frame_type);
+    if (sd && sd->size >= size) return sd->data;
+    if (!st || !st->codecpar) return NULL;
+    const AVPacketSideData *stream = av_packet_side_data_get(
+        st->codecpar->coded_side_data, st->codecpar->nb_coded_side_data, packet_type
+    );
+    if (!stream || stream->size < size) return NULL;
+    // sws_scale_frame reads the frame, not the stream's coded side data.
+    if (sd) av_frame_remove_side_data(f, frame_type);
+    AVFrameSideData *copy = av_frame_new_side_data(f, frame_type, size);
+    if (copy) memcpy(copy->data, stream->data, size);
+    return stream->data;
+}
+
 static void extract_hdr_metadata(
-    const AVFrame *f,
+    AVFrame *f,
     const AVStream *st,
     RigiliVideoFrame *out
 ) {
@@ -676,40 +742,19 @@ static void extract_hdr_metadata(
     out->mastering_max_nits = 0;
     out->mastering_min_ten_thousandths = 0;
 
-    const AVContentLightMetadata *cll = NULL;
-    const AVFrameSideData *sd_cll = av_frame_get_side_data(f, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
-    if (sd_cll && sd_cll->size >= sizeof(AVContentLightMetadata)) {
-        cll = (const AVContentLightMetadata *)sd_cll->data;
-    } else if (st && st->codecpar) {
-        const AVPacketSideData *psd = av_packet_side_data_get(
-            st->codecpar->coded_side_data,
-            st->codecpar->nb_coded_side_data,
-            AV_PKT_DATA_CONTENT_LIGHT_LEVEL
-        );
-        if (psd && psd->size >= sizeof(AVContentLightMetadata)) {
-            cll = (const AVContentLightMetadata *)psd->data;
-        }
-    }
+    const AVContentLightMetadata *cll = hdr_side_data(
+        f, st, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL, AV_PKT_DATA_CONTENT_LIGHT_LEVEL,
+        sizeof(AVContentLightMetadata)
+    );
     if (cll) {
         out->max_cll = cll->MaxCLL;
         out->max_fall = cll->MaxFALL;
     }
 
-    const AVMasteringDisplayMetadata *mdm = NULL;
-    const AVFrameSideData *sd_mdm =
-        av_frame_get_side_data(f, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
-    if (sd_mdm && sd_mdm->size >= sizeof(AVMasteringDisplayMetadata)) {
-        mdm = (const AVMasteringDisplayMetadata *)sd_mdm->data;
-    } else if (st && st->codecpar) {
-        const AVPacketSideData *psd = av_packet_side_data_get(
-            st->codecpar->coded_side_data,
-            st->codecpar->nb_coded_side_data,
-            AV_PKT_DATA_MASTERING_DISPLAY_METADATA
-        );
-        if (psd && psd->size >= sizeof(AVMasteringDisplayMetadata)) {
-            mdm = (const AVMasteringDisplayMetadata *)psd->data;
-        }
-    }
+    const AVMasteringDisplayMetadata *mdm = hdr_side_data(
+        f, st, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA, AV_PKT_DATA_MASTERING_DISPLAY_METADATA,
+        sizeof(AVMasteringDisplayMetadata)
+    );
     if (mdm && mdm->has_luminance) {
         if (mdm->max_luminance.den > 0) {
             double max_nits = av_q2d(mdm->max_luminance);
@@ -727,9 +772,10 @@ static void extract_hdr_metadata(
 }
 
 /* Returns: 1 = got frame, 0 = need more packets (EAGAIN), -1 = EOF, -2 = error */
-int rigili_av_receive_video(RigiliAv *ctx, RigiliVideoFrame *out) {
+int rigili_av_receive_video(RigiliAv *ctx, RigiliVideoFrame *out, AVFrame **owner) {
     if (!ctx || !ctx->video_dec) return -1;
-    av_frame_unref(ctx->vframe);
+    if (!ctx->vframe) ctx->vframe = av_frame_alloc();
+    if (!ctx->vframe) return -2;
     int ret = avcodec_receive_frame(ctx->video_dec, ctx->vframe);
     if (ret == AVERROR(EAGAIN)) return 0;
     if (ret == AVERROR_EOF) return -1;
@@ -756,8 +802,30 @@ int rigili_av_receive_video(RigiliAv *ctx, RigiliVideoFrame *out) {
     if (range == AVCOL_RANGE_UNSPECIFIED && st && st->codecpar) {
         range = st->codecpar->color_range;
     }
-    out->color_space = map_color_space(cs, f->height);
     out->color_trc = map_color_trc(trc);
+    if (cs == AVCOL_SPC_UNSPECIFIED) {
+        const AVPixFmtDescriptor *format = av_pix_fmt_desc_get(f->format);
+        if (format && (format->flags & AV_PIX_FMT_FLAG_RGB)) {
+            cs = AVCOL_SPC_RGB;
+        } else if (out->color_trc != RIGILI_TRC_SDR) {
+            cs = AVCOL_SPC_BT2020_NCL;
+        } else {
+            cs = f->height >= 720 ? AVCOL_SPC_BT709 : AVCOL_SPC_SMPTE170M;
+        }
+    }
+    if (range == AVCOL_RANGE_UNSPECIFIED && f->format == AV_PIX_FMT_YUVJ420P) {
+        range = AVCOL_RANGE_JPEG;
+    }
+    f->colorspace = cs;
+    f->color_trc = trc;
+    f->color_range = range;
+    if (f->color_primaries == AVCOL_PRI_UNSPECIFIED) {
+        f->color_primaries = st->codecpar->color_primaries;
+        if (f->color_primaries == AVCOL_PRI_UNSPECIFIED && out->color_trc != RIGILI_TRC_SDR) {
+            f->color_primaries = AVCOL_PRI_BT2020;
+        }
+    }
+    out->color_space = map_color_space(cs, f->height);
     out->full_range = range == AVCOL_RANGE_JPEG ? 1 : 0;
     extract_hdr_metadata(f, st, out);
     for (int i = 0; i < 3; i++) {
@@ -786,16 +854,18 @@ int rigili_av_receive_video(RigiliAv *ctx, RigiliVideoFrame *out) {
             out->pix_fmt = RIGILI_PIX_OTHER;
             break;
     }
+    *owner = f;
+    ctx->vframe = NULL;
     return 1;
 }
 
-int rigili_av_export_vaapi_dmabuf(RigiliAv *ctx, RigiliVaapiDmabuf *out) {
-    if (!ctx || !ctx->vframe || ctx->vframe->format != AV_PIX_FMT_VAAPI || !ctx->hw_device) {
+int rigili_av_export_vaapi_dmabuf(RigiliAv *ctx, const AVFrame *frame, RigiliVaapiDmabuf *out) {
+    if (!ctx || !frame || frame->format != AV_PIX_FMT_VAAPI || !ctx->hw_device) {
         return -1;
     }
     AVHWDeviceContext *hw_ctx = (AVHWDeviceContext *)ctx->hw_device->data;
     AVVAAPIDeviceContext *va_ctx = (AVVAAPIDeviceContext *)hw_ctx->hwctx;
-    VASurfaceID surface_id = (VASurfaceID)(uintptr_t)ctx->vframe->data[3];
+    VASurfaceID surface_id = (VASurfaceID)(uintptr_t)frame->data[3];
 
     vaSyncSurface(va_ctx->display, surface_id);
 
@@ -840,60 +910,71 @@ int rigili_av_export_vaapi_dmabuf(RigiliAv *ctx, RigiliVaapiDmabuf *out) {
 
 int rigili_av_video_to_rgba(
     RigiliAv *ctx,
+    const AVFrame *src,
     uint8_t *dst,
     int dst_w,
     int dst_h,
     int dst_stride
 ) {
-    if (!ctx || !ctx->vframe || !dst || dst_w <= 0 || dst_h <= 0) return -1;
-    AVFrame *src = ctx->vframe;
+    if (!ctx || !src || !dst || dst_w <= 0 || dst_h <= 0) return -1;
     if (src->format == AV_PIX_FMT_VAAPI) {
         av_frame_unref(ctx->sw_frame);
-        if (av_hwframe_transfer_data(ctx->sw_frame, src, 0) < 0) {
+        if (av_hwframe_transfer_data(ctx->sw_frame, src, 0) < 0 ||
+            av_frame_copy_props(ctx->sw_frame, src) < 0) {
             return -1;
         }
         src = ctx->sw_frame;
     }
-
-    if (!ctx->sws ||
-        ctx->sws_src_w != src->width ||
-        ctx->sws_src_h != src->height ||
-        ctx->sws_src_fmt != src->format ||
-        ctx->sws_dst_w != dst_w ||
-        ctx->sws_dst_h != dst_h) {
-        if (ctx->sws) sws_freeContext(ctx->sws);
-        ctx->sws = sws_getContext(
-            src->width,
-            src->height,
-            (enum AVPixelFormat)src->format,
-            dst_w,
-            dst_h,
-            AV_PIX_FMT_RGBA,
-            SWS_FAST_BILINEAR,
-            NULL,
-            NULL,
-            NULL
-        );
+    if (!src->data[0]) return -1;
+    if (!ctx->sws) {
+        ctx->sws = sws_alloc_context();
         if (!ctx->sws) return -1;
-        ctx->sws_src_w = src->width;
-        ctx->sws_src_h = src->height;
-        ctx->sws_src_fmt = src->format;
-        ctx->sws_dst_w = dst_w;
-        ctx->sws_dst_h = dst_h;
+        ctx->sws->flags = SWS_BILINEAR;
+        ctx->sws->threads = 2;
+        ctx->sws->intent = SWS_INTENT_PERCEPTUAL;
     }
+    if (!ctx->rgba) ctx->rgba = av_frame_alloc();
+    AVFrame *out = ctx->rgba;
+    if (!out) return -1;
+    int hdr = map_color_trc(src->color_trc) != RIGILI_TRC_SDR;
+    out->format = AV_PIX_FMT_RGBA;
+    out->width = dst_w;
+    out->height = dst_h;
+    out->colorspace = AVCOL_SPC_RGB;
+    out->color_range = AVCOL_RANGE_JPEG;
+    out->color_primaries = hdr ? AVCOL_PRI_BT709 : src->color_primaries;
+    out->color_trc = hdr ? AVCOL_TRC_IEC61966_2_1 : src->color_trc;
+    out->data[0] = dst;
+    out->linesize[0] = dst_stride;
+    int ret = sws_scale_frame(ctx->sws, out, src);
+    int written = ret >= 0 && out->data[0] == dst;
+    av_frame_unref(out);
+    return written ? 0 : -1;
+}
 
-    uint8_t *dst_planes[4] = { dst, NULL, NULL, NULL };
-    int dst_linesizes[4] = { dst_stride, 0, 0, 0 };
-    int scaled = sws_scale(
-        ctx->sws,
-        (const uint8_t *const *)src->data,
-        src->linesize,
-        0,
-        src->height,
-        dst_planes,
-        dst_linesizes
-    );
-    return scaled == dst_h ? 0 : -1;
+int rigili_av_set_audio_rate(RigiliAv *ctx, int rate) {
+    if (!ctx || !ctx->audio_dec || ctx->swr || rate <= 0) return -1;
+    ctx->audio_sample_rate = rate;
+    return 0;
+}
+
+static int convert_audio(
+    RigiliAv *ctx,
+    float *out_samples,
+    int max_frames,
+    double *out_pts,
+    const uint8_t *const *input,
+    int samples
+) {
+    uint8_t *out[] = { (uint8_t *)out_samples };
+    int frames = swr_convert(ctx->swr, out, max_frames, input, samples);
+    if (frames < 0) return -3;
+    ctx->swr_pending = input && frames == max_frames;
+    if (out_pts) *out_pts = ctx->audio_next_pts;
+    if (ctx->audio_next_pts != -1.0) {
+        ctx->audio_next_pts += (double)frames / ctx->audio_sample_rate;
+    }
+    return frames;
 }
 
 /* Returns: >= 0 stereo frames written into out_samples, -1 = EAGAIN, -2 = EOF, -3 = error */
@@ -904,54 +985,68 @@ int rigili_av_receive_audio_f32(
     double *out_pts
 ) {
     if (!ctx || !ctx->audio_dec) return -2;
+    if (!out_samples || max_frames <= 0) return -3;
+    if (ctx->swr_pending) {
+        /* Zero input samples drain available output. NULL would flush the filter early. */
+        int frames = convert_audio(ctx, out_samples, max_frames, out_pts,
+                                   (const uint8_t *const *)ctx->aframe->extended_data, 0);
+        if (frames != 0) return frames;
+    }
     av_frame_unref(ctx->aframe);
     int ret = avcodec_receive_frame(ctx->audio_dec, ctx->aframe);
     if (ret == AVERROR(EAGAIN)) return -1;
-    if (ret == AVERROR_EOF) return -2;
+    if (ret == AVERROR_EOF) {
+        if (!ctx->swr) return -2;
+        int frames = convert_audio(ctx, out_samples, max_frames, out_pts, NULL, 0);
+        return frames == 0 ? -2 : frames;
+    }
     if (ret < 0) return -3;
 
     AVFrame *f = ctx->aframe;
-    AVStream *st = ctx->fmt->streams[ctx->audio_stream];
-    int64_t ts = f->best_effort_timestamp;
-    if (ts == AV_NOPTS_VALUE) ts = f->pts;
-    if (out_pts) {
-        *out_pts = ts != AV_NOPTS_VALUE ? (double)ts * av_q2d(st->time_base) : -1.0;
-    }
-
+    int rate = f->sample_rate > 0 ? f->sample_rate : ctx->audio_sample_rate;
     if (!ctx->swr) {
-        AVChannelLayout out_ch;
-        av_channel_layout_default(&out_ch, 2);
-        AVChannelLayout in_ch = f->ch_layout;
-        if (in_ch.nb_channels <= 0) {
-            av_channel_layout_default(&in_ch, 2);
+        ctx->audio_next_pts = -1.0;
+        AVChannelLayout out_ch = AV_CHANNEL_LAYOUT_STEREO;
+        AVChannelLayout fallback = {0};
+        const AVChannelLayout *in_ch = &f->ch_layout;
+        if (in_ch->nb_channels <= 0) in_ch = &ctx->audio_dec->ch_layout;
+        if (in_ch->nb_channels <= 0) return -3;
+        if (in_ch->order == AV_CHANNEL_ORDER_UNSPEC) {
+            av_channel_layout_default(&fallback, in_ch->nb_channels);
+            in_ch = &fallback;
         }
         ret = swr_alloc_set_opts2(
             &ctx->swr,
             &out_ch,
             AV_SAMPLE_FMT_FLT,
             ctx->audio_sample_rate,
-            &in_ch,
+            in_ch,
             (enum AVSampleFormat)f->format,
-            f->sample_rate > 0 ? f->sample_rate : ctx->audio_sample_rate,
+            rate,
             0,
             NULL
         );
-        av_channel_layout_uninit(&out_ch);
+        if (ret >= 0 && in_ch->nb_channels > 2) {
+            /* Float output otherwise allows correlated surround channels to sum beyond full scale. */
+            ret = av_opt_set_double(ctx->swr, "rematrix_maxval", 1.0, 0);
+        }
+        av_channel_layout_uninit(&fallback);
         if (ret < 0 || !ctx->swr || swr_init(ctx->swr) < 0) {
             swr_free(&ctx->swr);
             return -3;
         }
     }
 
-    uint8_t *out_ptrs[1] = { (uint8_t *)out_samples };
-    int converted = swr_convert(
-        ctx->swr,
-        out_ptrs,
-        max_frames,
-        (const uint8_t *const *)f->extended_data,
-        f->nb_samples
-    );
-    return converted >= 0 ? converted : -3;
+    int64_t ts = f->best_effort_timestamp;
+    if (ts == AV_NOPTS_VALUE) ts = f->pts;
+    if (ts != AV_NOPTS_VALUE) {
+        AVStream *st = ctx->fmt->streams[ctx->audio_stream];
+        int64_t base = (int64_t)rate * ctx->audio_sample_rate;
+        double delay = (double)swr_get_delay(ctx->swr, base) / base;
+        ctx->audio_next_pts = (double)ts * av_q2d(st->time_base) - delay;
+    }
+    return convert_audio(ctx, out_samples, max_frames, out_pts,
+                         (const uint8_t *const *)f->extended_data, f->nb_samples);
 }
 
 int rigili_av_seek(RigiliAv *ctx, double seconds) {
@@ -964,8 +1059,10 @@ int rigili_av_seek(RigiliAv *ctx, double seconds) {
     }
     pktq_clear(&ctx->vq);
     pktq_clear(&ctx->aq);
+    ctx->wait_video_key = 0;
     if (ctx->video_dec) avcodec_flush_buffers(ctx->video_dec);
     if (ctx->audio_dec) avcodec_flush_buffers(ctx->audio_dec);
-    if (ctx->swr) swr_init(ctx->swr);
+    swr_free(&ctx->swr);
+    ctx->swr_pending = 0;
     return ret;
 }

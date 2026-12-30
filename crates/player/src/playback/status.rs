@@ -5,7 +5,7 @@ use std::{
 
 use super::sync::lock;
 
-use crate::VideoSize;
+use crate::{TransferKind, VideoSize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlaybackPhase {
@@ -32,6 +32,13 @@ pub struct BufferedRange {
     pub end: f64,
 }
 
+/// The decoded transfer function and the signal produced by the renderer, before compositing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoSignal {
+    pub source: TransferKind,
+    pub output: TransferKind,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlayerStatus {
     pub stream_id: u64,
@@ -47,7 +54,14 @@ pub struct PlayerStatus {
     pub clock_speed: f64,
     pub buffered: Vec<BufferedRange>,
     pub hwdec: Option<String>,
+    pub video_codec: Option<String>,
+    pub video_signal: Option<VideoSignal>,
     pub audio_codec: Option<String>,
+    pub audio_source_rate: Option<u32>,
+    /// Rate of the stereo float stream sent to the audio backend, before any system resampling.
+    pub audio_output_rate: Option<u32>,
+    pub audio_channels: Option<u32>,
+    pub audio_bit_depth: Option<u32>,
     pub audio_state: AudioState,
     pub video_size: Option<VideoSize>,
     pub error: Option<String>,
@@ -69,7 +83,13 @@ impl Default for PlayerStatus {
             clock_speed: 1.0,
             buffered: Vec::new(),
             hwdec: None,
+            video_codec: None,
+            video_signal: None,
             audio_codec: None,
+            audio_source_rate: None,
+            audio_output_rate: None,
+            audio_channels: None,
+            audio_bit_depth: None,
             audio_state: AudioState::Absent,
             video_size: None,
             error: None,

@@ -30,6 +30,7 @@ typedef struct {
     /* PipeWire state */
     struct pw_thread_loop *pw_loop;
     struct pw_stream *pw_stream;
+    int negotiating;
 
     /* ALSA fallback state */
     snd_pcm_t *alsa;
@@ -58,9 +59,8 @@ static void on_pw_process(void *data) {
 
     uint32_t stride = 2 * sizeof(float);
     uint32_t max_frames = buf->datas[0].maxsize / stride;
-    uint32_t n_frames = b->requested > 0 && b->requested < max_frames
-        ? (uint32_t)b->requested
-        : (max_frames > 1024 ? 1024 : max_frames);
+    uint64_t requested = b->requested ? b->requested : 1024;
+    uint32_t n_frames = requested < max_frames ? (uint32_t)requested : max_frames;
 
     double delay_secs = 0.0;
     struct pw_time pwt;
@@ -91,10 +91,42 @@ static void on_pw_process(void *data) {
     pw_stream_queue_buffer(out->pw_stream, b);
 }
 
+static void on_pw_state_changed(void *data, enum pw_stream_state old,
+                                enum pw_stream_state state, const char *error) {
+    (void)old;
+    (void)state;
+    (void)error;
+    RigiliAudioOut *out = data;
+    if (out->negotiating) pw_thread_loop_signal(out->pw_loop, false);
+}
+
 static const struct pw_stream_events g_pw_events = {
     PW_VERSION_STREAM_EVENTS,
+    .state_changed = on_pw_state_changed,
     .process = on_pw_process,
 };
+
+static int negotiate_pipewire(RigiliAudioOut *out) {
+    /* PAUSED can precede linking. Probe with silence until a sink actually starts the stream. */
+    struct timespec deadline;
+    if (pw_thread_loop_get_time(out->pw_loop, &deadline, 2 * SPA_NSEC_PER_SEC) < 0) return 0;
+    for (;;) {
+        enum pw_stream_state state = pw_stream_get_state(out->pw_stream, NULL);
+        if (state == PW_STREAM_STATE_STREAMING) {
+            return pw_stream_set_active(out->pw_stream, false) >= 0;
+        }
+        if (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED) return 0;
+        if (pw_thread_loop_timed_wait_full(out->pw_loop, &deadline) < 0) return 0;
+    }
+}
+
+static void close_pipewire(RigiliAudioOut *out) {
+    pw_thread_loop_stop(out->pw_loop);
+    pw_stream_destroy(out->pw_stream);
+    pw_thread_loop_destroy(out->pw_loop);
+    out->pw_stream = NULL;
+    out->pw_loop = NULL;
+}
 
 static int try_init_pipewire(RigiliAudioOut *out) {
     pthread_once(&g_pw_init_once, init_pw_once);
@@ -131,7 +163,8 @@ static int try_init_pipewire(RigiliAudioOut *out) {
     struct spa_audio_info_raw info = SPA_AUDIO_INFO_RAW_INIT(
         .format = SPA_AUDIO_FORMAT_F32,
         .channels = 2,
-        .rate = out->sample_rate
+        .rate = out->sample_rate,
+        .position = { SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR }
     );
     const struct spa_pod *params[1];
     params[0] = spa_format_audio_raw_build(&b, SPA_PARAM_EnumFormat, &info);
@@ -142,14 +175,13 @@ static int try_init_pipewire(RigiliAudioOut *out) {
         PW_ID_ANY,
         (enum pw_stream_flags)(
             PW_STREAM_FLAG_AUTOCONNECT |
-            PW_STREAM_FLAG_INACTIVE |
             PW_STREAM_FLAG_MAP_BUFFERS |
             PW_STREAM_FLAG_RT_PROCESS
         ),
         params,
         1
     );
-    if (ret < 0) {
+    if (ret < 0 || pw_thread_loop_start(out->pw_loop) < 0) {
         pw_stream_destroy(out->pw_stream);
         out->pw_stream = NULL;
         pw_thread_loop_unlock(out->pw_loop);
@@ -158,16 +190,14 @@ static int try_init_pipewire(RigiliAudioOut *out) {
         return 0;
     }
 
-    if (pw_thread_loop_start(out->pw_loop) < 0) {
-        pw_stream_destroy(out->pw_stream);
-        out->pw_stream = NULL;
-        pw_thread_loop_unlock(out->pw_loop);
-        pw_thread_loop_destroy(out->pw_loop);
-        out->pw_loop = NULL;
-        return 0;
-    }
-
+    out->negotiating = 1;
+    int ready = negotiate_pipewire(out);
+    out->negotiating = 0;
     pw_thread_loop_unlock(out->pw_loop);
+    if (!ready) {
+        close_pipewire(out);
+        return 0;
+    }
     out->is_pipewire = 1;
     return 1;
 }
@@ -286,11 +316,7 @@ void rigili_audio_close(RigiliAudioOut *out) {
     atomic_store(&out->active, 0);
     atomic_store(&out->stop, 1);
     if (out->is_pipewire && out->pw_loop) {
-        pw_thread_loop_stop(out->pw_loop);
-        if (out->pw_stream) {
-            pw_stream_destroy(out->pw_stream);
-        }
-        pw_thread_loop_destroy(out->pw_loop);
+        close_pipewire(out);
     }
     if (out->alsa_started) {
         pthread_join(out->alsa_thread, NULL);

@@ -65,7 +65,7 @@ const WGSL_VIDEO: &str = r#"
 struct Params {
     rect: vec4<f32>,
     flags: vec4<u32>,
-    extra: vec4<f32>,
+    levels: vec4<f32>,
 };
 
 @group(0) @binding(0) var video_sampler: sampler;
@@ -192,32 +192,18 @@ fn fs_main(input: VsOut) -> @location(0) vec4<f32> {
 
     let mode = params.flags.x;
     let cs = params.flags.y;
-    let trc = params.flags.z;
-    let full = params.flags.w;
-    let shift_scale = params.extra.x;
-    let src_peak_nits = params.extra.y;
-    let passthrough_hdr = params.extra.z > 0.5;
-
-    var y = textureSample(tex_y, video_sampler, uv).r * shift_scale;
-    var cb: f32;
-    var cr: f32;
+    let tonemap_trc = params.flags.z;
+    let src_peak_nits = f32(params.flags.w);
+    let y = textureSample(tex_y, video_sampler, uv).r * params.levels.x + params.levels.y;
+    var chroma: vec2<f32>;
     if (mode == 0u) {
-        let uv_s = textureSample(tex_u, video_sampler, uv).rg * shift_scale;
-        cb = uv_s.x;
-        cr = uv_s.y;
+        chroma = textureSample(tex_u, video_sampler, uv).rg;
     } else {
-        cb = textureSample(tex_u, video_sampler, uv).r * shift_scale;
-        cr = textureSample(tex_v, video_sampler, uv).r * shift_scale;
+        chroma = vec2<f32>(textureSample(tex_u, video_sampler, uv).r,
+                           textureSample(tex_v, video_sampler, uv).r);
     }
-
-    if (full == 0u) {
-        y = (y - 16.0 / 255.0) * (255.0 / 219.0);
-        cb = (cb - 128.0 / 255.0) * (255.0 / 224.0);
-        cr = (cr - 128.0 / 255.0) * (255.0 / 224.0);
-    } else {
-        cb = cb - 0.5;
-        cr = cr - 0.5;
-    }
+    let cb = chroma.x * params.levels.z + params.levels.w;
+    let cr = chroma.y * params.levels.z + params.levels.w;
 
     var rgb: vec3<f32>;
     if (cs == 1u) {
@@ -240,12 +226,10 @@ fn fs_main(input: VsOut) -> @location(0) vec4<f32> {
         );
     }
 
-    if (trc != 0u && passthrough_hdr) {
-        rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
-    } else if (trc == 1u) {
+    if (tonemap_trc == 1u) {
         rgb = tonemap_bt2390_to_sdr(pq_to_nits_vec(rgb), src_peak_nits);
-    } else if (trc == 2u) {
-        rgb = tonemap_bt2390_to_sdr(hlg_to_nits(rgb), 1000.0);
+    } else if (tonemap_trc == 2u) {
+        rgb = tonemap_bt2390_to_sdr(hlg_to_nits(rgb), src_peak_nits);
     } else {
         rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     }
@@ -259,7 +243,37 @@ fn fs_main(input: VsOut) -> @location(0) vec4<f32> {
 struct VideoParams {
     rect: [f32; 4],
     flags: [u32; 4],
-    extra: [f32; 4],
+    levels: [f32; 4],
+}
+
+#[derive(Clone, Copy)]
+enum SamplePacking {
+    EightBit,
+    Planar10,
+    P010,
+}
+
+impl SamplePacking {
+    fn levels(self, full: bool) -> [f32; 4] {
+        // P010 stores the code in the high ten bits, planar YUV420P10 in the low ten.
+        let (codes_per_unorm, step) = match self {
+            Self::EightBit => (255., 1.),
+            Self::Planar10 => (65535., 4.),
+            Self::P010 => (65535. / 64., 4.),
+        };
+        let (black, luma_span, chroma_span) = if full {
+            let max_code = 256. * step - 1.;
+            (0., max_code, max_code)
+        } else {
+            (16. * step, 219. * step, 224. * step)
+        };
+        [
+            codes_per_unorm / luma_span,
+            -black / luma_span,
+            codes_per_unorm / chroma_span,
+            -128. * step / chroma_span,
+        ]
+    }
 }
 
 struct VkBufferAlloc {
@@ -448,7 +462,11 @@ impl VkVideoRenderer {
             0,
             frame,
             output_format,
-            1.0,
+            if imported_y.format == vk::Format::R16_UNORM {
+                SamplePacking::P010
+            } else {
+                SamplePacking::EightBit
+            },
             true,
             &[imported_y.image, imported_uv.image],
         );
@@ -473,7 +491,7 @@ impl VkVideoRenderer {
         let output_format = self.resolve_output_format(frame_transfer(frame), hdr_caps);
         self.ensure_slot(slot_index, viewport, output_format)?;
 
-        let (mode, shift_scale) = match frame.pix_fmt {
+        let (mode, packing) = match frame.pix_fmt {
             PIX_YUV420P => {
                 self.upload_sw_plane(
                     0,
@@ -502,7 +520,7 @@ impl VkVideoRenderer {
                     frame.planes[2],
                     frame.linesize[2],
                 )?;
-                (1u32, 1.0f32)
+                (1u32, SamplePacking::EightBit)
             }
             PIX_YUV420P10 => {
                 self.upload_sw_plane(
@@ -532,7 +550,7 @@ impl VkVideoRenderer {
                     frame.planes[2],
                     frame.linesize[2],
                 )?;
-                (1u32, 64.0f32)
+                (1u32, SamplePacking::Planar10)
             }
             PIX_NV12 => {
                 self.upload_sw_plane(
@@ -553,7 +571,7 @@ impl VkVideoRenderer {
                     frame.planes[1],
                     frame.linesize[1],
                 )?;
-                (0u32, 1.0f32)
+                (0u32, SamplePacking::EightBit)
             }
             PIX_P010 => {
                 self.upload_sw_plane(
@@ -574,7 +592,7 @@ impl VkVideoRenderer {
                     frame.planes[1],
                     frame.linesize[1],
                 )?;
-                (0u32, 1.0f32)
+                (0u32, SamplePacking::P010)
             }
             other => return Err(format!("unsupported software pixel format {other}")),
         };
@@ -595,7 +613,7 @@ impl VkVideoRenderer {
             mode,
             frame,
             output_format,
-            shift_scale,
+            packing,
             false,
             &[],
         )
@@ -628,7 +646,7 @@ impl VkVideoRenderer {
         mode: u32,
         frame: &RawVideoFrame,
         output_format: OutputFormat,
-        shift_scale: f32,
+        packing: SamplePacking,
         transition_external: bool,
         external_images: &[vk::Image],
     ) -> Result<NativeFrame, String> {
@@ -644,15 +662,14 @@ impl VkVideoRenderer {
             flags: [
                 mode,
                 frame.color_space.max(0) as u32,
-                frame.color_trc.max(0) as u32,
-                frame.full_range.max(0) as u32,
-            ],
-            extra: [
-                shift_scale,
+                if passthrough_hdr {
+                    0
+                } else {
+                    frame.color_trc.max(0) as u32
+                },
                 source_peak_nits(frame, transfer),
-                if passthrough_hdr { 1.0 } else { 0.0 },
-                0.0,
             ],
+            levels: packing.levels(frame.full_range != 0),
         };
         // SAFETY: params_buf is persistently mapped for size_of::<VideoParams>().
         unsafe {
@@ -1531,7 +1548,7 @@ fn compile_video_wgsl() -> Result<Vec<u32>, String> {
         .map_err(|error| format!("compile video SPIR-V: {error}"))
 }
 
-fn frame_transfer(frame: &RawVideoFrame) -> TransferKind {
+pub(super) fn frame_transfer(frame: &RawVideoFrame) -> TransferKind {
     match frame.color_trc {
         TRC_PQ => TransferKind::Pq,
         TRC_HLG => TransferKind::Hlg,
@@ -1539,14 +1556,20 @@ fn frame_transfer(frame: &RawVideoFrame) -> TransferKind {
     }
 }
 
-fn source_peak_nits(frame: &RawVideoFrame, transfer: TransferKind) -> f32 {
+fn source_peak_nits(frame: &RawVideoFrame, transfer: TransferKind) -> u32 {
     match transfer {
         TransferKind::Pq => {
-            let peak = frame.max_cll.max(frame.mastering_max_nits);
-            if peak > 203 { peak as f32 } else { 1000.0 }
+            let peak = if (1..=10_000).contains(&frame.max_cll) && frame.max_cll >= frame.max_fall {
+                frame.max_cll
+            } else if (1..=10_000).contains(&frame.mastering_max_nits) {
+                frame.mastering_max_nits
+            } else {
+                1000
+            };
+            peak.max(203)
         }
-        TransferKind::Hlg => 1000.0,
-        TransferKind::Sdr => 203.0,
+        TransferKind::Hlg => 1000,
+        TransferKind::Sdr => 203,
     }
 }
 
@@ -2050,11 +2073,81 @@ fn transition_image(
 #[cfg(test)]
 mod tests {
     use super::{
-        DRM_FORMAT_ABGR2101010, DRM_FORMAT_ARGB8888, VkVideoRenderer, compile_video_wgsl,
-        letterbox_rect,
+        DRM_FORMAT_ABGR2101010, DRM_FORMAT_ARGB8888, SamplePacking, VkVideoRenderer,
+        compile_video_wgsl, letterbox_rect, source_peak_nits,
     };
     use crate::engine::ffmpeg::{PIX_P010, PIX_YUV420P, RawVideoFrame, TRC_PQ};
     use crate::{HdrCapabilities, TransferKind, VideoSize};
+
+    #[test]
+    fn normalizes_luma_and_neutral_chroma_for_each_texture_packing() {
+        for (packing, stored_max, black, white, neutral, uv_min, uv_max, full_white) in [
+            (
+                SamplePacking::EightBit,
+                255.,
+                16.,
+                235.,
+                128.,
+                16.,
+                240.,
+                255.,
+            ),
+            (
+                SamplePacking::Planar10,
+                65535.,
+                64.,
+                940.,
+                512.,
+                64.,
+                960.,
+                1023.,
+            ),
+            (
+                SamplePacking::P010,
+                65535.,
+                4096.,
+                60160.,
+                32768.,
+                4096.,
+                61440.,
+                65472.,
+            ),
+        ] {
+            for full in [false, true] {
+                let [ys, yb, cs, cb] = packing.levels(full);
+                let luma = |value: f32| value / stored_max * ys + yb;
+                let chroma = |value: f32| value / stored_max * cs + cb;
+                assert!(luma(if full { 0. } else { black }).abs() < 1e-6);
+                assert!((luma(if full { full_white } else { white }) - 1.).abs() < 1e-6);
+                assert!(chroma(neutral).abs() < 1e-6);
+                if !full {
+                    assert!((chroma(uv_min) + 0.5).abs() < 1e-6);
+                    assert!((chroma(uv_max) - 0.5).abs() < 1e-6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tone_mapping_prefers_the_content_peak_with_bounded_fallbacks() {
+        let mut frame = RawVideoFrame {
+            max_cll: 600,
+            max_fall: 300,
+            mastering_max_nits: 4000,
+            ..Default::default()
+        };
+        assert_eq!(source_peak_nits(&frame, TransferKind::Pq), 600);
+        assert_eq!(source_peak_nits(&frame, TransferKind::Hlg), 1000);
+        for invalid in [0, 200, 10_001] {
+            frame.max_cll = invalid;
+            assert_eq!(source_peak_nits(&frame, TransferKind::Pq), 4000);
+        }
+        frame.mastering_max_nits = 65_535;
+        assert_eq!(source_peak_nits(&frame, TransferKind::Pq), 1000);
+        frame.max_cll = 180;
+        frame.max_fall = 100;
+        assert_eq!(source_peak_nits(&frame, TransferKind::Pq), 203);
+    }
 
     #[test]
     fn compiles_video_wgsl_to_valid_spirv() {
