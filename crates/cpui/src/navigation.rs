@@ -427,6 +427,9 @@ struct FilterBox {
 impl FilterBox {
     fn ui(&mut self, ui: &mut Ui<'_>, feed: &Feed, local: &str, focus: bool) -> Option<Action> {
         let (label, remote) = match feed {
+            Feed::Folder(crate::feed::Folder::UgcSeason { .. }, _) => {
+                ("筛选已加载的合集视频", false)
+            }
             Feed::Folder(..) => ("搜索收藏、历史与追番", true),
             Feed::Space(_) | Feed::SpaceSearch(..) => (crate::space::SEARCH, true),
             Feed::Following => ("筛选已加载的关注", false),

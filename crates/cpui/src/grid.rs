@@ -8,7 +8,9 @@ use std::{
     time::Duration,
 };
 
-use cpui::{Bitmap, Color, CursorIcon, IconName, Rect, Response, Shortcut, Ui};
+use cpui::{
+    Bitmap, Color, CursorIcon, IconName, Rect, Response, ScrollMetrics, Shortcut, Spring, Ui,
+};
 use rigili_bilibili::Client;
 
 use crate::covers::Covers;
@@ -30,6 +32,7 @@ const COVER_RADIUS: f32 = 6.0;
 const PINK: Color = Color::hex(0xfb7299);
 const MAX_EMPTY_PAGES: u8 = 2;
 const SCROLL_SETTLE: Duration = Duration::from_millis(120);
+const RECOMMEND_SCROLL_MULTIPLIER: f32 = 1.25;
 static NEXT_GRID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct Grid {
@@ -41,11 +44,19 @@ pub(crate) struct Grid {
     seen: HashSet<CardId>,
     next: Option<Cursor>,
     page: RequestAction<Result<feed::Fetched, String>>,
+    history_refresh: HistoryRefresh,
     error: Option<String>,
     empty_pages: u8,
     position: Position,
     selection: Selection,
     preview: Preview,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryRefresh {
+    Idle,
+    Queued,
+    Pending,
 }
 
 struct Filter {
@@ -84,6 +95,7 @@ enum CardId {
     Season(u64),
     Space(u64),
     Folder(u64),
+    UgcSeason(u64),
     Article(u64),
     Post(u64, u64),
     Dynamic(Box<str>),
@@ -109,6 +121,7 @@ impl CardId {
             }
             Target::Space(id) => Self::Space(*id),
             Target::Folder(id) => Self::Folder(*id),
+            Target::UgcSeason(id) => Self::UgcSeason(*id),
             Target::Article(id) => Self::Article(*id),
             _ => return None,
         })
@@ -126,6 +139,7 @@ impl Grid {
             seen: HashSet::new(),
             next: Some(Cursor::default()),
             page: RequestAction::default(),
+            history_refresh: HistoryRefresh::Idle,
             error: None,
             empty_pages: 0,
             position: Position::default(),
@@ -161,12 +175,35 @@ impl Grid {
         *self = fresh;
     }
 
+    pub(crate) fn invalidate_history(&mut self, leaving: bool) {
+        if self.feed != Feed::History {
+            return;
+        }
+        if self.page.is_pending()
+            && (self.history_refresh == HistoryRefresh::Pending || self.items.is_empty())
+        {
+            if !leaving {
+                return;
+            }
+            self.page.cancel();
+        }
+        self.history_refresh = HistoryRefresh::Queued;
+    }
+
     pub(crate) fn remove_later(&mut self, id: &str) {
+        self.remove_card(|card| bvid(card) == Some(id));
+    }
+
+    pub(crate) fn remove_season(&mut self, id: u64) {
+        self.remove_card(|card| card.target == Target::UgcSeason(id));
+    }
+
+    fn remove_card(&mut self, matches: impl Fn(&Card) -> bool) {
         if self.page.is_pending() || self.next.is_some() {
             self.reload();
             return;
         }
-        let Some(removed) = self.items.iter().position(|card| bvid(card) == Some(id)) else {
+        let Some(removed) = self.items.iter().position(matches) else {
             return;
         };
         self.stop_preview();
@@ -197,15 +234,21 @@ impl Grid {
         }
     }
 
-    pub(crate) fn folder(&self, id: u64) -> Option<feed::Folder> {
-        let card = self
+    pub(crate) fn folder(&self, target: &Target) -> Option<feed::Folder> {
+        let title = self
             .items
             .iter()
-            .find(|card| card.target == Target::Folder(id))?;
-        Some(feed::Folder::Named {
-            id,
-            title: card.title.clone(),
-            collected: matches!(self.feed, Feed::CollectedFolders),
+            .find(|card| &card.target == target)?
+            .title
+            .clone();
+        Some(match *target {
+            Target::UgcSeason(id) => feed::Folder::UgcSeason { id, title },
+            Target::Folder(id) => feed::Folder::Named {
+                id,
+                title,
+                collected: matches!(self.feed, Feed::CollectedFolders),
+            },
+            _ => return None,
         })
     }
 
@@ -292,12 +335,99 @@ impl Grid {
         };
     }
 
+    fn history_tail(&self, page: &Page) -> Option<usize> {
+        page.next.as_ref()?;
+        let last = bvid(page.items.last()?)?;
+        let end = self
+            .items
+            .iter()
+            .take(page.items.len())
+            .position(|card| bvid(card) == Some(last))?
+            + 1;
+        let overlap = &page.items[page.items.len() - end..];
+        (end < self.items.len()
+            && overlap
+                .iter()
+                .map(bvid)
+                .eq(self.items[..end].iter().map(bvid)))
+        .then_some(end)
+    }
+
+    fn finish_history_refresh(&mut self, result: Result<Page, String>) {
+        self.history_refresh = HistoryRefresh::Idle;
+        let mut page = match result {
+            Ok(page) => page,
+            Err(error) => {
+                if self.items.is_empty() {
+                    self.next = Some(Cursor::default());
+                    self.error = Some(error);
+                }
+                return;
+            }
+        };
+        self.error = None;
+        self.empty_pages = 0;
+        let tail = self.history_tail(&page);
+        if tail.is_some_and(|end| self.items[..end] == page.items)
+            || (self.items == page.items && self.next == page.next)
+        {
+            return;
+        }
+        let anchor = |index: usize| {
+            (index < self.displayed_len())
+                .then(|| &self.items[self.item_index(index)])
+                .and_then(bvid)
+                .map(str::to_owned)
+        };
+        let selected = self.selection.index.and_then(anchor);
+        let top = anchor(self.position.first);
+        if let Some(start) = tail {
+            page.items.extend(self.items.drain(start..));
+            page.next = self.next.take();
+        }
+        let mut fresh = Self::new(Feed::History);
+        fresh.set_filter(self.filter());
+        fresh.finish(Ok(page));
+        let len = fresh.displayed_len();
+        if len > 0 {
+            let locate = |id: String| {
+                (0..len).find(|&i| bvid(&fresh.items[fresh.item_index(i)]) == Some(&id))
+            };
+            let mut position = std::mem::take(&mut self.position);
+            let columns = position.columns.max(1);
+            if position.first > 0 {
+                if let Some(first) = top.and_then(locate) {
+                    position.first = first / columns * columns;
+                } else {
+                    position = Position::default();
+                }
+            }
+            if let Some(index) = selected.and_then(locate) {
+                fresh.selection = Selection {
+                    active: self.selection.active,
+                    index: Some(index),
+                    column: index % columns,
+                    header: None,
+                };
+            }
+            fresh.position = position;
+        }
+        *self = fresh;
+    }
+
     fn auto_load(&self) -> bool {
         self.filter.is_none() || (self.items.is_empty() && self.empty_pages == 0)
     }
 
     fn request_cursor(&mut self, retry: bool) -> Option<Cursor> {
-        if self.page.is_pending() || (!retry && !self.auto_load()) {
+        if self.page.is_pending() {
+            return None;
+        }
+        if self.history_refresh == HistoryRefresh::Queued {
+            self.history_refresh = HistoryRefresh::Pending;
+            return Some(Cursor::default());
+        }
+        if !retry && !self.auto_load() {
             return None;
         }
         if retry {
@@ -323,15 +453,12 @@ impl Grid {
         });
     }
 
-    pub(crate) fn ui(
+    pub(crate) fn poll(
         &mut self,
         ui: &mut Ui<'_>,
-        client: &Arc<Client>,
-        covers: &mut Covers,
         later: &mut WatchLater,
-        feature: Option<&Feature>,
-        interactive: bool,
-    ) -> Option<Action> {
+        subscriptions: &mut crate::subscriptions::Subscriptions,
+    ) {
         if let Some(result) = self.page.poll() {
             let page = result.map(|batch| {
                 if self.space_total != batch.space_total {
@@ -344,8 +471,39 @@ impl Grid {
                 }
                 batch.page
             });
-            self.finish(page);
+            let collected = page.is_ok() && matches!(self.feed, Feed::CollectedFolders);
+            let before = self.items.len();
+            if self.history_refresh == HistoryRefresh::Pending {
+                self.finish_history_refresh(page);
+            } else {
+                self.finish(page);
+            }
+            if collected {
+                let ids = |card: &Card| match card.target {
+                    Target::UgcSeason(id) => Some(id),
+                    _ => None,
+                };
+                if self.next.is_none() {
+                    subscriptions.replace(self.items.iter().filter_map(ids));
+                } else {
+                    for id in self.items[before..].iter().filter_map(ids) {
+                        subscriptions.remember(id, true);
+                    }
+                }
+                ui.waker().wake();
+            }
         }
+    }
+
+    pub(crate) fn ui(
+        &mut self,
+        ui: &mut Ui<'_>,
+        client: &Arc<Client>,
+        covers: &mut Covers,
+        later: &WatchLater,
+        feature: Option<&Feature>,
+        interactive: bool,
+    ) -> Option<Action> {
         let interaction = self.show(ui, covers, later, feature, interactive);
         if let Some((slot, pixels)) = interaction.hovered
             && let Some(card) = match slot {
@@ -358,7 +516,11 @@ impl Grid {
         } else if self.preview.stop() {
             ui.request_repaint();
         }
-        if interactive && interaction.near_end {
+        if self.feed == Feed::History && !ui.window_focused() {
+            self.invalidate_history(true);
+        } else if interactive
+            && (self.history_refresh == HistoryRefresh::Queued || interaction.near_end)
+        {
             self.load(ui, client, interaction.retry);
         }
         interaction.action
@@ -406,7 +568,7 @@ impl Grid {
                 later,
                 interactive,
                 scrolling: self.scrolling(ui),
-                cached_overscan: recommendations,
+                recommendations,
                 hovered,
                 next_hover: None,
                 interaction,
@@ -496,6 +658,17 @@ impl Grid {
                     .estimated_row_height(layout.height)
                     .row_key(|row| row.checked_sub(header))
                     .show(render)
+            } else if recommendations {
+                let theme = ui
+                    .theme()
+                    .with_motion_effect(cpui::MotionEffect::Feedback, false);
+                ui.with_theme(theme, |ui| {
+                    ui.list(count)
+                        .fill()
+                        .scrollbar(cpui::Scrollbar::Scroll)
+                        .row_height(layout.height)
+                        .show(render)
+                })
             } else {
                 ui.list(count).fill().row_height(layout.height).show(render)
             };
@@ -511,7 +684,8 @@ impl Grid {
                 self.selection.column = index % layout.columns;
             }
             let previous = (self.position.first, self.position.within);
-            self.position.update(ui, &list, layout, interactive, header);
+            self.position
+                .update(ui, &list, layout, interactive, header, recommendations);
             if recommendations && previous != (self.position.first, self.position.within) {
                 self.position.scrolling_until = ui.elapsed() + SCROLL_SETTLE;
             }
@@ -625,6 +799,10 @@ impl Grid {
             card.author.map(|mid| Action::Open(Target::Space(mid)))
         } else if ui.shortcut_pressed(Shortcut::new('n')) {
             queue(card)
+        } else if let Target::UgcSeason(id) = card.target
+            && ui.shortcut_pressed(Shortcut::new('z'))
+        {
+            Some(Action::SeasonFavorite(id, false))
         } else {
             None
         }
@@ -703,6 +881,11 @@ fn menu(ui: &mut Ui<'_>, card: &Card, later: LaterButton) -> Option<Action> {
             action = queue(card);
         }
     }
+    if let Target::UgcSeason(id) = card.target
+        && ui.menu_item("取消收藏合集").clicked()
+    {
+        action = Some(Action::SeasonFavorite(id, false));
+    }
     action
 }
 
@@ -729,7 +912,7 @@ struct CardFrame<'a> {
     later: &'a WatchLater,
     interactive: bool,
     scrolling: bool,
-    cached_overscan: bool,
+    recommendations: bool,
     hovered: Option<(Slot, Hit)>,
     next_hover: Option<(Slot, Hit)>,
     interaction: Interaction,
@@ -856,12 +1039,12 @@ impl CardFrame<'_> {
                 footer_icon,
                 hit: hit.filter(|_| show_hover),
                 interactive: show_hover,
-                scrolling: self.scrolling,
+                recommendation: self.recommendations,
                 playing: frame.is_some(),
                 bitmap: frame.or_else(|| {
                     if !visible {
                         return self
-                            .cached_overscan
+                            .recommendations
                             .then(|| self.covers.peek_thumbnail(&card.cover))
                             .flatten();
                     }
@@ -885,6 +1068,9 @@ impl CardFrame<'_> {
                 let part = layout.hit(card, (x - rect.x) / scale, (y - rect.y) / scale, show_hover);
                 hit = Some(part);
                 self.next_hover = Some((slot, part));
+                if part == Hit::Later {
+                    response.hint(ui, later.label());
+                }
                 if part == Hit::Cover && bvid(card).is_some() && !response.pressed() {
                     self.interaction.hovered = Some((slot, pixels));
                 }
@@ -899,7 +1085,7 @@ struct CardView {
     later: LaterButton,
     profile: bool,
     interactive: bool,
-    scrolling: bool,
+    recommendation: bool,
     footer_icon: Option<IconName>,
     playing: bool,
     hit: Option<Hit>,
@@ -1093,6 +1279,32 @@ impl Layout {
         top..top + self.title_height
     }
 
+    fn title_overflows(self, ui: &Ui<'_>, title: &str) -> bool {
+        let font = cpui::Font::ui(ui.theme().text_size(self.style.title_size));
+        let measure = |line: &str| ui.font_system().measure(font, line.trim_end());
+        let width = self.width + 0.5;
+        let mut remaining = self.style.title_lines;
+        for paragraph in title.trim_end().split('\n') {
+            let mut line = paragraph;
+            while !line.is_empty() && remaining > 1 && measure(line) > width {
+                let Some((end, _)) = unicode_linebreak::linebreaks(line)
+                    .take_while(|&(end, _)| measure(&line[..end]) <= width)
+                    .last()
+                else {
+                    break;
+                };
+                line = &line[end..];
+                remaining -= 1;
+            }
+            let needed = (measure(line) / width).ceil().max(1.) as u32;
+            if needed > remaining {
+                return true;
+            }
+            remaining -= needed;
+        }
+        false
+    }
+
     fn hit(self, card: &Card, x: f32, y: f32, show_hover: bool) -> Hit {
         if (0.0..self.cover_height).contains(&y) {
             if show_hover
@@ -1152,7 +1364,7 @@ impl Layout {
             later,
             profile,
             interactive,
-            scrolling,
+            recommendation,
             footer_icon,
             playing,
             hit,
@@ -1172,8 +1384,8 @@ impl Layout {
                     .size(self.width, self.cover_height)
                     .rounded(COVER_RADIUS)
                     .overflow_hidden()
-                    // CPUI 0.4.3 reuses scrolled pixels on shadowed cards with no floating controls.
-                    .when(scrolling, |s| s.shadow_sm())
+                    // CPUI reuses scrolled pixels on shadowed cards with no floating controls.
+                    .when(recommendation, |s| s.shadow_sm())
                     .bg_muted()
                     .children(|ui| {
                         if profile {
@@ -1187,9 +1399,9 @@ impl Layout {
                             ui.image(&bitmap)
                                 .size(self.width, self.cover_height)
                                 .alt(&card.title);
-                        } else if scrolling {
+                        } else if recommendation {
                             // Keep subsequent paint indices stable when this bitmap arrives.
-                            ui.spacer();
+                            ui.column().size(0, 0);
                         }
                         let over_cover = matches!(hit, Some(Hit::Cover | Hit::Later));
                         if over_cover && !playing && !profile {
@@ -1257,12 +1469,17 @@ impl Layout {
                     .pb(self.style.meta_gap)
                     .overflow_hidden()
                     .children(|ui| {
-                        ui.text(&card.title)
+                        let title = ui
+                            .text(&card.title)
                             .w_fill()
                             .text_size(self.style.title_size)
                             .line_height(self.style.title_line)
                             .text_color(title_color)
-                            .line_clamp(self.style.title_lines);
+                            .line_clamp(self.style.title_lines)
+                            .response();
+                        if hit == Some(Hit::Title) && self.title_overflows(ui, &card.title) {
+                            title.hint(ui, &card.title);
+                        }
                     });
                 if !self.style.footer {
                     return;
@@ -1304,12 +1521,6 @@ impl Layout {
             });
         if interactive && response.hovered() {
             ui.set_cursor(CursorIcon::Pointer);
-            let label = match hit {
-                Some(Hit::Later) => later.label(),
-                Some(Hit::Meta) => &card.subtitle,
-                _ => &card.title,
-            };
-            response.hint(ui, label);
         }
         response
     }
@@ -1395,6 +1606,7 @@ fn cover_overlay(ui: &mut Ui<'_>, overlay: &CardOverlay, layout: Layout) {
 #[derive(Default)]
 struct Position {
     scrolling_until: Duration,
+    wheel_target: Option<f32>,
     profile: crate::space::ProfileScroll,
     viewport: f32,
     first: usize,
@@ -1405,6 +1617,55 @@ struct Position {
 }
 
 impl Position {
+    fn accelerate_scroll(&mut self, ui: &mut Ui<'_>, list: &Response, metrics: ScrollMetrics) {
+        let input = ui.input();
+        let delta = input.scroll;
+        if input.touch_scroll
+            || input.down
+            || input.pressed
+            || input.secondary
+            || !input.shortcuts.is_empty()
+        {
+            self.wheel_target = None;
+            return;
+        }
+        if delta == 0. && self.wheel_target.is_none() {
+            return;
+        }
+        let previous = (self.first / self.columns) as f32 * self.height + self.within;
+        if delta != 0. && !input.scroll_notches {
+            self.wheel_target = None;
+            if (metrics.offset - previous) * delta > 0. {
+                let extra = delta * (RECOMMEND_SCROLL_MULTIPLIER - 1.);
+                ui.set_scroll_offset(list, metrics.offset + extra);
+            }
+            return;
+        }
+        // Setting an offset cancels CPUI's wheel glide. Keep one spring across successive notches.
+        const WHEEL: &str = "recommendation-wheel";
+        if delta != 0. && list.hovered() {
+            let from = match self.wheel_target {
+                Some(end) if (end - previous) * delta > 0. => end,
+                _ => ui.snap_spring(WHEEL, previous),
+            };
+            self.wheel_target =
+                Some((from + delta * RECOMMEND_SCROLL_MULTIPLIER).clamp(0., metrics.max_offset()));
+        }
+        if let Some(target) = self.wheel_target {
+            let offset = if ui.theme().motion_enabled(cpui::MotionEffect::Scroll) {
+                ui.spring_with(WHEEL, target, Spring::critically_damped().frequency(60.))
+            } else {
+                target
+            };
+            if (target - offset).abs() < 0.1 {
+                self.wheel_target = None;
+                ui.set_scroll_offset(list, target);
+            } else {
+                ui.set_scroll_offset(list, offset);
+            }
+        }
+    }
+
     fn visible(&self, layout: Layout, header_height: f32) -> std::ops::Range<usize> {
         let start = self.first / layout.columns;
         let header = if self.on_header { header_height } else { 0. };
@@ -1419,6 +1680,7 @@ impl Position {
         layout: Layout,
         interactive: bool,
         header: usize,
+        recommendations: bool,
     ) {
         // CPUI discards scroll state when the list is absent from a layout pass.
         let metrics = ui.scroll_metrics(list);
@@ -1430,11 +1692,20 @@ impl Position {
             ui.request_repaint();
         }
         // CPUI still accepts wheel input in disabled scopes; keep the saved anchor under overlays.
-        if !interactive
-            || metrics.is_none()
-            || self.columns != layout.columns
-            || self.height != layout.height
+        if let Some(metrics) = metrics
+            && interactive
+            && self.columns == layout.columns
+            && self.height == layout.height
         {
+            if recommendations {
+                self.accelerate_scroll(ui, list, metrics);
+            }
+            let (row, within) = ui.top_row(list);
+            self.on_header = row < header;
+            self.first = row.saturating_sub(header) * layout.columns;
+            self.within = within;
+        } else {
+            self.wheel_target = None;
             if self.columns != 0 {
                 if self.height != layout.height && !(self.on_header && self.profile.height() > 0.) {
                     self.within *= layout.height / self.height;
@@ -1446,11 +1717,6 @@ impl Position {
                 };
                 ui.set_top_row(list, row, self.within);
             }
-        } else {
-            let (row, within) = ui.top_row(list);
-            self.on_header = row < header;
-            self.first = row.saturating_sub(header) * layout.columns;
-            self.within = within;
         }
         self.columns = layout.columns;
         self.height = layout.height;
@@ -1625,6 +1891,62 @@ mod tests {
         assert_eq!(grid.items, [first, second]);
         assert!(grid.seen.is_empty());
         assert!(grid.request_cursor(false).is_none());
+    }
+
+    #[test]
+    fn history_refresh_keeps_the_matching_tail_and_updates_rewatched_parts() {
+        let mut grid = Grid::new(Feed::History);
+        grid.finish(Ok(Page {
+            items: (1..=5).map(|i| video(&format!("BV{i}"), i)).collect(),
+            next: None,
+        }));
+        grid.set_filter("视频");
+        grid.position.columns = 1;
+        grid.position.first = 2;
+        grid.position.within = 8.;
+        grid.selection.active = true;
+        grid.selection.index = Some(3);
+        grid.invalidate_history(true);
+        assert_eq!(grid.request_cursor(false), Some(Cursor::default()));
+        let new = more(vec![video("BV4", 42), video("BV1", 1), video("BV2", 2)]);
+        grid.finish_history_refresh(Ok(new.clone()));
+        assert_eq!(grid.filter(), "视频");
+        assert_eq!(grid.displayed_len(), 5);
+        assert_eq!(grid.items[0].target.video_ids(), Some(("BV4", 42)));
+        assert_eq!(grid.items[4].target.video_ids(), Some(("BV5", 5)));
+        assert_eq!(grid.position.first, 3);
+        assert_eq!(grid.position.within, 8.);
+        assert!(grid.selection.active);
+        assert_eq!(grid.selection.index, Some(0));
+        assert!(grid.next.is_none());
+        let id = grid.id;
+        grid.finish_history_refresh(Ok(new));
+        assert_eq!(grid.id, id);
+        grid.finish_history_refresh(Ok(more(vec![video("BV6", 6), video("BV5", 5)])));
+        assert_eq!(grid.items.len(), 2);
+        assert!(grid.next.is_some());
+        assert_eq!(grid.position.first, 0);
+        assert_eq!(grid.selection.index, None);
+        grid.finish_history_refresh(Ok(Page::default()));
+        assert!(grid.items.is_empty() && grid.next.is_none());
+    }
+
+    #[test]
+    fn history_refresh_waits_for_pagination_and_keeps_cached_items_on_failure() {
+        let mut grid = Grid::new(Feed::History);
+        let first = video("BV1", 1);
+        grid.finish(Ok(more(vec![first.clone()])));
+        grid.page = RequestAction::controlled().1;
+        grid.invalidate_history(true);
+        assert!(grid.request_cursor(false).is_none());
+        grid.page.cancel();
+        assert_eq!(grid.request_cursor(false), Some(Cursor::default()));
+        grid.finish_history_refresh(Err("刷新失败".into()));
+        assert_eq!(grid.items, [first]);
+        assert!(grid.error.is_none());
+        assert_eq!(grid.request_cursor(false), Some(Cursor::default()));
+        grid.finish(Ok(more(vec![video("BV1", 2), video("BV2", 2)])));
+        assert_eq!(grid.items.len(), 2);
     }
 
     #[test]
@@ -2086,6 +2408,140 @@ mod tests {
     }
 
     #[test]
+    fn recommendation_covers_stay_identical_when_scrolling_settles() -> anyhow::Result<()> {
+        let mut grid = Grid::new(Feed::Recommend);
+        let items = (0..12)
+            .map(|i| {
+                let mut card = video(&format!("BV{i}"), i);
+                card.cover = "cover".into();
+                card
+            })
+            .collect();
+        grid.finish(Ok(more(items)));
+        let mut app = TestGrid::new(grid)?;
+        let bitmap = Bitmap::from_rgba(208, 117, [0, 255, 0, 255].repeat(208 * 117))
+            .ok_or_else(|| anyhow::anyhow!("invalid test cover"))?;
+        app.covers.seed_thumbnail("cover", bitmap);
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(430., 420., 1.)?.with_buffers(3);
+        let start = std::time::Instant::now();
+        ctx.input.pointer = Some((215., 100.));
+        for (ms, delta) in [(0, 0.), (8, 0.), (16, 16.), (24, 16.), (96, 0.)] {
+            ctx.input.time = Some(start + Duration::from_millis(ms));
+            ctx.input.scroll = delta;
+            ctx.frame(&mut screen, &mut app);
+        }
+        assert!(app.grid.position.within > 0.);
+        let before = screen.snapshot().pixels.clone();
+        ctx.input.time = Some(start + Duration::from_millis(24) + SCROLL_SETTLE);
+        let out = ctx.frame(&mut screen, &mut app);
+        assert_eq!(out.damaged, 0.);
+        assert!(screen.snapshot().pixels == before);
+        Ok(())
+    }
+
+    #[test]
+    fn hovering_a_recommendation_repaints_only_its_card() -> anyhow::Result<()> {
+        let (width, scale) = (652., 1.75);
+        let layout = Layout::new(width, 1.);
+        let w = layout.cover_pixels(scale);
+        let h = w * 9 / 16;
+        let bitmap = Bitmap::from_rgba(w, h, [0, 255, 0, 255].repeat((w * h) as usize))
+            .ok_or_else(|| anyhow::anyhow!("invalid test cover"))?;
+        let mut app = TestGrid::new(Grid::new(Feed::Recommend))?;
+        let mut items = Vec::new();
+        for i in 0..6 {
+            let mut card = video(&format!("BV{i}"), i);
+            card.cover = format!("cover-{i}");
+            card.overlay = Some(CardOverlay::video("123".into(), "4".into(), "01:20".into()));
+            app.covers.seed_thumbnail(&card.cover, bitmap.clone());
+            items.push(card);
+        }
+        app.grid.finish(Ok(more(items)));
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(width, layout.height * 2., scale)?;
+        ctx.frame(&mut screen, &mut app);
+        ctx.frame(&mut screen, &mut app);
+
+        ctx.input.pointer = Some((layout.width / 2., layout.cover_height / 2.));
+        let right = ((layout.width + COLUMN_GAP) * scale).ceil() as u32;
+        let bottom = (layout.height * scale).ceil() as u32;
+        let mut painted_cover = false;
+        for _ in 0..2 {
+            let out = ctx.frame(&mut screen, &mut app);
+            for rect in out.damaged_rects() {
+                assert!(rect.x + rect.width <= right, "{rect:?}");
+                assert!(rect.y + rect.height <= bottom, "{rect:?}");
+                painted_cover |= rect.x < w && rect.y < h && rect.width > 0 && rect.height > 0;
+            }
+        }
+        assert!(painted_cover);
+        Ok(())
+    }
+
+    #[test]
+    fn only_recommendations_boost_precise_vertical_scrolling() -> anyhow::Result<()> {
+        for (feed, distance) in [(Feed::Recommend, 50.), (Feed::Popular, 40.)] {
+            let mut grid = Grid::new(feed);
+            grid.finish(Ok(more(vec![video("BV1", 1), video("BV2", 2)])));
+            let mut app = TestGrid::new(grid)?;
+            let mut ctx = cpui::Context::new(crate::theme());
+            let mut screen = cpui::Offscreen::new(208., 182., 1.75)?;
+            ctx.input.pointer = Some((60., 30.));
+            ctx.frame(&mut screen, &mut app);
+            for (delta, expected) in [(40., distance), (-20., distance / 2.), (-40., 0.)] {
+                ctx.input.scroll = delta;
+                ctx.frame(&mut screen, &mut app);
+                assert_eq!(app.grid.position.within, expected);
+            }
+            app.interactive = false;
+            ctx.input.scroll = 40.;
+            ctx.frame(&mut screen, &mut app);
+            assert_eq!(app.grid.position.within, 0.);
+            app.interactive = true;
+            ctx.input.touch_scroll = true;
+            ctx.input.scroll = 40.;
+            ctx.frame(&mut screen, &mut app);
+            assert_eq!(app.grid.position.within, 40.);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recommendation_wheel_notches_glide_and_accumulate() -> anyhow::Result<()> {
+        let mut grid = Grid::new(Feed::Recommend);
+        grid.finish(Ok(more(vec![video("BV1", 1), video("BV2", 2)])));
+        let mut app = TestGrid::new(grid)?;
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(208., 182., 1.75)?;
+        let start = std::time::Instant::now();
+        ctx.input.pointer = Some((60., 30.));
+        let mut step = |ms, delta| {
+            ctx.input.time = Some(start + Duration::from_millis(ms));
+            ctx.input.scroll = delta;
+            ctx.input.scroll_notches = delta != 0.;
+            ctx.frame(&mut screen, &mut app);
+            app.grid.position.within
+        };
+        step(0, 0.);
+        let first = step(16, 40.);
+        assert!(first > 0. && first < 50.);
+        assert!(step(32, 40.) > first);
+        for ms in (48..=320).step_by(16) {
+            step(ms, 0.);
+        }
+        assert!((step(336, 0.) - 100.).abs() < 0.01);
+        step(352, 40.);
+        let turning = step(368, 0.);
+        step(384, -40.);
+        for ms in (400..=640).step_by(16) {
+            step(ms, 0.);
+        }
+        assert!((step(656, 0.) - (turning - 50.)).abs() < 0.01);
+        Ok(())
+    }
+
+    #[test]
     fn recommendation_previews_wait_until_scrolling_settles() -> anyhow::Result<()> {
         let mut grid = Grid::new(Feed::Recommend);
         grid.finish(Ok(more(vec![video("BV1", 1), video("BV2", 2)])));
@@ -2138,6 +2594,64 @@ mod tests {
             ctx.frame(&mut screen, &mut app);
             assert!(!app.interaction.near_end);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn card_hints_only_explain_clipped_titles_and_watch_later() -> anyhow::Result<()> {
+        let mut first = video("BV1", 1);
+        first.title = "这是一条长到需要截断的标题".repeat(4);
+        first.subtitle = "示例作者 · 12-22".into();
+        let mut second = video("BV2", 2);
+        second.title = "Git 2.98 发布，接近 Git 3.0".into();
+        let mut grid = Grid::new(Feed::Recommend);
+        grid.finish(Ok(Page {
+            items: vec![first, second],
+            next: None,
+        }));
+        let mut app = TestGrid::new(grid)?;
+        let mut ctx = cpui::Context::new(cpui::Theme {
+            motion: 0.,
+            ..crate::theme()
+        });
+        let mut screen = cpui::Offscreen::new(430., 280., 1.75)?;
+        let mut now = std::time::Instant::now();
+        ctx.input.time = Some(now);
+        ctx.frame(&mut screen, &mut app);
+        for (point, visible) in [
+            ((40., 40.), false),
+            ((40., 177.), false),
+            ((40., 120.), false),
+            ((260., 130.), false),
+            ((40., 130.), true),
+            ((40., 40.), false),
+            ((185., 18.), true),
+            ((40., 40.), false),
+            ((40., 130.), true),
+        ] {
+            ctx.input.pointer = Some(point);
+            for _ in 0..4 {
+                now += Duration::from_millis(300);
+                ctx.input.time = Some(now);
+                ctx.frame(&mut screen, &mut app);
+            }
+            let shown = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.role() == cpui::accesskit::Role::Tooltip);
+            assert_eq!(shown, visible, "at {point:?}");
+        }
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut screen, &mut app);
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(
+            app.actions,
+            [Action::Open(app.grid.items[0].target.clone())]
+        );
         Ok(())
     }
 
@@ -2217,6 +2731,7 @@ mod tests {
         app.client.set_cookies([("DedeUserID".into(), "42".into())]);
         app.navigation.mine = crate::mine::Mine::fixture(42)?;
         app.later = WatchLater::fixture(42);
+        app.subscriptions = crate::subscriptions::Subscriptions::fixture(42, []);
         app.messages = crate::Messages::fixture(42);
         for feed in feeds {
             let directory = matches!(feed, Feed::Folders | Feed::CollectedFolders);
@@ -3035,6 +3550,70 @@ mod tests {
     }
 
     #[test]
+    fn subscribed_season_opens_its_own_grid_and_returns_to_subscriptions() -> anyhow::Result<()> {
+        let detail = Feed::Folder(
+            feed::Folder::UgcSeason {
+                id: 1,
+                title: "测试合集".into(),
+            },
+            String::new(),
+        );
+        let mut app = signed_in_browser([detail.clone(), Feed::CollectedFolders])?;
+        let grid = app.history.back_mut().expect("subscriptions");
+        grid.items.clear();
+        grid.finish(Ok(Page {
+            items: vec![
+                card("测试合集", Target::UgcSeason(1)),
+                card("普通收藏夹", Target::Folder(1)),
+                card("重复合集", Target::UgcSeason(1)),
+            ],
+            next: None,
+        }));
+        assert_eq!(grid.items.len(), 2);
+        assert_eq!(
+            grid.folder(&Target::Folder(1)),
+            Some(feed::Folder::Named {
+                id: 1,
+                title: "普通收藏夹".into(),
+                collected: true,
+            })
+        );
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(980., 660., 1.)?;
+        ctx.frame(&mut screen, &mut app);
+        for key in ['i', 'o'] {
+            ctx.input.push_shortcut(Shortcut::new(key));
+            ctx.frame(&mut screen, &mut app);
+        }
+        assert_eq!(app.history.back().map(Grid::feed), Some(&detail));
+        ctx.frame(&mut screen, &mut app);
+        assert!(
+            ctx.accessibility()
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("取消收藏合集"))
+        );
+        app.subscriptions.respond(1, false, Ok(()));
+        ctx.frame(&mut screen, &mut app);
+        assert!(
+            ctx.accessibility()
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("收藏合集"))
+        );
+        click_control(&mut ctx, &mut screen, &mut app, "← 返回")?;
+        assert_eq!(
+            app.history.back().map(Grid::feed),
+            Some(&Feed::CollectedFolders)
+        );
+        let grid = app.history.back().expect("subscription directory");
+        assert_eq!(grid.items.len(), 1);
+        assert_eq!(grid.items[0].target, Target::Folder(1));
+        assert_eq!(grid.selection.index, Some(0));
+        Ok(())
+    }
+
+    #[test]
     fn guest_mine_offers_login_without_loading_a_private_grid() -> anyhow::Result<()> {
         let mut app = crate::Desktop::with_state(
             Client::with_data_dir(None)?,
@@ -3047,6 +3626,65 @@ mod tests {
         click_control(&mut ctx, &mut screen, &mut app, "扫码登录")?;
         assert!(matches!(app.page, crate::Page::Account(_)));
         assert!(!app.history[1].page.is_pending());
+        Ok(())
+    }
+
+    #[test]
+    fn cached_history_refreshes_on_reentry_and_focus_but_not_every_frame() -> anyhow::Result<()> {
+        let mut app = signed_in_browser([Feed::History, Feed::Popular])?;
+        app.back();
+        let grid = app
+            .history
+            .back_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing history"))?;
+        assert_eq!(grid.request_cursor(false), Some(Cursor::default()));
+        let (tx, page) = RequestAction::controlled();
+        grid.page = page;
+        app.browse(Feed::History);
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(720., 440., 1.)?;
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.history[1].items.len(), 42);
+        let latest = card(
+            "刚刚看过",
+            Target::History {
+                bvid: "BV2".into(),
+                cid: 8,
+            },
+        );
+        assert!(
+            tx.send(Ok(feed::Fetched {
+                page: Page {
+                    items: vec![latest.clone()],
+                    next: None
+                },
+                space_total: None,
+                watch_later: None,
+            }))
+            .is_ok()
+        );
+        for _ in 0..3 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        assert_eq!(app.history[1].items, [latest]);
+        assert!(app.history[1].request_cursor(false).is_none());
+        ctx.set_window_focused(false);
+        ctx.frame(&mut screen, &mut app);
+        ctx.set_window_focused(true);
+        assert_eq!(
+            app.history[1].request_cursor(false),
+            Some(Cursor::default())
+        );
+        let (stale, page) = RequestAction::controlled();
+        app.history[1].page = page;
+        app.browse(Feed::Popular);
+        assert!(stale.send(Err("过期".into())).is_err());
+        app.browse(Feed::History);
+        let grid = app
+            .history
+            .back_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing history"))?;
+        assert_eq!(grid.request_cursor(false), Some(Cursor::default()));
         Ok(())
     }
 

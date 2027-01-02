@@ -630,10 +630,31 @@ pub struct ArchiveRelation {
     pub attention: bool,
     #[serde(default)]
     pub favorite: bool,
+    #[serde(default, deserialize_with = "season_favorite")]
+    pub season_fav: Option<bool>,
     #[serde(default)]
     pub like: bool,
     #[serde(default)]
     pub coin: u32,
+}
+
+fn season_favorite<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    use serde_json::Value;
+
+    Ok(match Value::deserialize(d)? {
+        Value::Bool(value) => Some(value),
+        Value::Number(n) => match n.as_u64() {
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            _ => None,
+        },
+        Value::String(s) => match s.trim() {
+            "1" | "true" => Some(true),
+            "0" | "false" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    })
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -1061,6 +1082,7 @@ mod tests {
                 .unwrap();
         assert!(relation.like);
         assert!(relation.favorite);
+        assert_eq!(relation.season_fav, None);
         assert!(!relation.attention);
         assert_eq!(relation.coin, 2);
 
@@ -1087,6 +1109,26 @@ mod tests {
         assert_eq!((shot.frame_width, shot.frame_height), (160, 90));
         assert_eq!(shot.index, [0., 0., 5., 11.]);
         assert_eq!(shot.frame_at(6.).unwrap().x, 160 * 2);
+    }
+
+    #[test]
+    fn season_favorite_keeps_unknown_separate_from_not_favorited() -> serde_json::Result<()> {
+        for (field, expected) in [
+            ("true", Some(true)),
+            ("false", Some(false)),
+            ("1", Some(true)),
+            ("0", Some(false)),
+            (r#""1""#, Some(true)),
+            (r#""false""#, Some(false)),
+            ("null", None),
+            ("2", None),
+        ] {
+            let relation: ArchiveRelation =
+                serde_json::from_str(&format!(r#"{{"season_fav":{field},"favorite":true}}"#))?;
+            assert_eq!(relation.season_fav, expected);
+            assert!(relation.favorite);
+        }
+        Ok(())
     }
 
     #[test]

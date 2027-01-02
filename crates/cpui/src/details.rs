@@ -11,12 +11,21 @@ use rigili_player::{PlaybackPhase, PlayerStatus};
 use crate::info::{Browser, Group, Rows, Selection};
 use crate::player::{SIDEBAR_FOCUS_WIDTH, sidebar_card, sidebar_expand};
 use crate::queue::{Queue, sync_scroll};
-use crate::request::{ApiAction, Load};
+use crate::request::{ApiAction, Load, ensure_account};
 use crate::source::{Source, video_target};
+use crate::subscriptions::{Button, Subscriptions};
 use crate::tooltip::{self, Hint};
 use crate::{Covers, Target};
 
 const RELATED_PAGE_SIZE: u32 = 10;
+
+pub(crate) struct View<'a> {
+    pub(crate) source: &'a Source,
+    pub(crate) covers: &'a mut Covers,
+    pub(crate) queue: &'a mut Queue,
+    pub(crate) subscriptions: &'a mut Subscriptions,
+    pub(crate) interactive: bool,
+}
 
 #[derive(Default)]
 pub(crate) struct Details {
@@ -96,13 +105,6 @@ impl LikePress {
         }
         result
     }
-}
-
-fn ensure_account(client: &Client, account: u64) -> Result<(), ApiError> {
-    if client.account_uid()? != account {
-        return Err(ApiError::InvalidResponse("登录状态已改变".into()));
-    }
-    Ok(())
 }
 
 async fn triple(
@@ -224,7 +226,13 @@ impl Details {
         self.refresh.is_pending()
     }
 
-    pub(crate) fn refresh(&mut self, ui: &Ui<'_>, client: &Arc<Client>) {
+    pub(crate) fn refresh(
+        &mut self,
+        ui: &Ui<'_>,
+        client: &Arc<Client>,
+        source: &Source,
+        subscriptions: &mut Subscriptions,
+    ) {
         if self.refresh.is_pending() || self.bvid.is_empty() {
             return;
         }
@@ -232,6 +240,10 @@ impl Details {
         self.more.cancel();
         self.more_failed = false;
         self.tags.invalidate();
+        if !self.busy() && Rows::new(source).subscription_id().is_some() {
+            self.relation.invalidate();
+            subscriptions.refresh();
+        }
         let bvid = self.bvid.clone();
         self.refresh.request(ui, client, |client| async move {
             client.video_detail(&bvid).await
@@ -372,20 +384,35 @@ impl Details {
         &mut self,
         ui: &mut Ui<'_>,
         client: &Arc<Client>,
-        source: &Source,
-        covers: &mut Covers,
-        queue: &mut Queue,
-        interactive: bool,
+        view: View<'_>,
     ) -> Option<crate::Action> {
+        let View {
+            source,
+            covers,
+            queue,
+            subscriptions,
+            interactive,
+        } = view;
         let tab = queue.id()?;
         let (browser, playlist) = queue.info()?;
         let rows = Rows::new(source);
+        if self.account.is_some() && self.aid != 0 && !source.bvid.trim().is_empty() {
+            self.load_relation(ui, client);
+        }
+        let subscription = rows.subscription_id().map(|id| {
+            let known = match &mut self.relation {
+                Load::Pending(_) => return subscriptions.cached(id).unwrap_or(Button::Loading),
+                Load::Ready(relation) => relation.season_fav.take(),
+                _ => None,
+            };
+            subscriptions.button(ui, client, id, known)
+        });
         let cancel_picker = interactive && self.picking() && crate::back::page(ui);
         if cancel_picker && !self.busy() {
             self.picker = None;
             ui.request_repaint();
         }
-        let mut action = browser.input(ui, &rows, interactive && !cancel_picker);
+        let mut action = browser.input(ui, &rows, subscription, interactive && !cancel_picker);
         let selection = browser.selected();
         let reveal = browser.take_reveal();
         let outline = browser.color(ui, interactive);
@@ -415,7 +442,7 @@ impl Details {
                                 Selection::Intro => {
                                     let clicked = ui.column().w_fill().py(8).children(|ui| {
                                         sidebar_card(ui, selected).gap(12).children(|ui| {
-                                            self.overview(ui, client, source, covers)
+                                            self.overview(ui, client, source, covers, subscriptions)
                                         })
                                     });
                                     ui.separator();
@@ -428,7 +455,15 @@ impl Details {
                                         reveal,
                                     };
                                     let clicked = ui.key(source.cid, |ui| {
-                                        episode_list(ui, source, &rows, group, browser, focus)
+                                        episode_list(
+                                            ui,
+                                            source,
+                                            &rows,
+                                            group,
+                                            browser,
+                                            focus,
+                                            subscription,
+                                        )
                                     });
                                     ui.separator();
                                     clicked
@@ -500,6 +535,7 @@ impl Details {
         client: &Arc<Client>,
         source: &Source,
         covers: &mut Covers,
+        subscriptions: &mut Subscriptions,
     ) -> Option<crate::Action> {
         if source.bvid.trim().is_empty() {
             ui.text(&source.title).w_fill().text_size(16).selectable();
@@ -535,7 +571,7 @@ impl Details {
         }
         if self.refresh_failed {
             if ui.button("详情加载失败，重试").small().outline().clicked() {
-                self.refresh(ui, client);
+                self.refresh(ui, client, source, subscriptions);
             }
         } else if detail.is_none() {
             ui.text("正在加载详情…").text_sm().muted();
@@ -641,10 +677,6 @@ impl Details {
     }
 
     fn actions(&mut self, ui: &mut Ui<'_>, client: &Arc<Client>, view: Option<&VideoInfo>) {
-        if self.account.is_some() && self.aid != 0 {
-            self.load_relation(ui, client);
-        }
-
         let busy = self.busy();
         let relation = self.relation.value();
         let disabled = busy || relation.is_none();
@@ -1000,6 +1032,7 @@ fn episode_list(
     group: Group,
     browser: &mut Browser,
     focus: EpisodeFocus,
+    subscription: Option<Button>,
 ) -> Option<crate::Action> {
     let t = ui.theme();
     let current = rows.current(group);
@@ -1043,6 +1076,9 @@ fn episode_list(
                         |i| format!("{}/{count}", i + 1),
                     );
                     ui.text(label).text_size(12).muted();
+                    if let Some(button) = subscription {
+                        action = button.ui(ui);
+                    }
                 });
                 let row_height = 34. * t.text_scale;
                 let list = ui
@@ -1676,6 +1712,7 @@ mod tests {
         client: Arc<Client>,
         covers: Covers,
         queue: Queue,
+        subscriptions: Subscriptions,
         action: Option<crate::Action>,
     }
 
@@ -1691,7 +1728,10 @@ mod tests {
                     aid: source.aid,
                     bvid: source.bvid.clone(),
                     account: Some(42),
-                    relation: Load::Ready(ArchiveRelation::default()),
+                    relation: Load::Ready(ArchiveRelation {
+                        season_fav: Some(false),
+                        ..Default::default()
+                    }),
                     following: Load::Ready(false),
                     tags: Load::Ready(vec!["Rust".into()]),
                     ..Default::default()
@@ -1700,6 +1740,7 @@ mod tests {
                 client,
                 covers: Covers::new()?,
                 queue,
+                subscriptions: Subscriptions::fixture(42, []),
                 action: None,
             })
         }
@@ -1719,10 +1760,13 @@ mod tests {
             if let Some(action) = self.details.ui(
                 ui,
                 &self.client,
-                &self.source,
-                &mut self.covers,
-                &mut self.queue,
-                true,
+                View {
+                    source: &self.source,
+                    covers: &mut self.covers,
+                    queue: &mut self.queue,
+                    subscriptions: &mut self.subscriptions,
+                    interactive: true,
+                },
             ) {
                 self.action = Some(action);
             }
@@ -2048,6 +2092,107 @@ mod tests {
         Ok(())
     }
 
+    fn multipart_detail(source: &Source) -> anyhow::Result<VideoDetail> {
+        let mut detail = VideoDetail::default();
+        detail.view.bvid = source.bvid.clone();
+        detail.view.aid = source.aid;
+        detail.view.pages = serde_json::from_value(serde_json::json!([
+            {"cid":42,"page":1,"duration":30}, {"cid":43,"page":2,"duration":60}
+        ]))?;
+        Ok(detail)
+    }
+
+    #[test]
+    fn favorite_targets_only_the_season_card_and_keeps_single_video_parts() -> anyhow::Result<()> {
+        let mut input = source();
+        let mut detail = multipart_detail(&input)?;
+        detail.view.ugc_season = Some(serde_json::from_value(serde_json::json!({
+            "id":91, "title":"课程", "sections":[{"episodes":[
+                {"id":18,"bvid":"BV7","cid":42,"title":"第一讲"}
+            ]}]
+        }))?);
+        assert!(input.update_detail(detail));
+        let mut app = Fixture::new(input)?;
+        let next = video_target("BV7".into(), 43);
+        assert_eq!(app.queue.step(&app.source, true, true), Some(next.clone()));
+        let (reply, job) = crate::request::Job::controlled();
+        app.subscriptions.refresh();
+        app.details.relation = Load::Pending(job);
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(340., 720., 1.)?;
+        ctx.frame(&mut screen, &mut app);
+        for key in ['i', 'j', 'z'] {
+            ctx.input.push_shortcut(cpui::Shortcut::new(key));
+            ctx.frame(&mut screen, &mut app);
+            assert_eq!(app.action.take(), None);
+        }
+        reply.send(Ok(ArchiveRelation {
+            favorite: true,
+            season_fav: Some(false),
+            ..Default::default()
+        }))?;
+        ctx.frame(&mut screen, &mut app);
+        ctx.input.push_shortcut(cpui::Shortcut::new('z'));
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(
+            app.action.take(),
+            Some(crate::Action::SeasonFavorite(91, true))
+        );
+        click_label(&mut ctx, &mut screen, &mut app, "收藏合集")?;
+        assert_eq!(
+            app.action.take(),
+            Some(crate::Action::SeasonFavorite(91, true))
+        );
+        for key in ['z', 'i', 'l', 'z', 'l', 'z', 'j'] {
+            ctx.input.push_shortcut(cpui::Shortcut::new(key));
+            ctx.frame(&mut screen, &mut app);
+            assert_eq!(app.action.take(), None);
+        }
+        ctx.input.push_shortcut(cpui::Shortcut::new('o'));
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.action.take(), Some(crate::Action::Open(next)));
+        assert!(
+            app.details
+                .relation
+                .value()
+                .is_some_and(|r| r.favorite && r.season_fav.is_none())
+        );
+        assert!(!app.details.picking());
+        app.subscriptions.remember(91, true);
+        click_label(&mut ctx, &mut screen, &mut app, "取消收藏合集")?;
+        assert_eq!(
+            app.action.take(),
+            Some(crate::Action::SeasonFavorite(91, false))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_identified_nonempty_ugc_seasons_can_be_favorited() -> anyhow::Result<()> {
+        let mut input = source();
+        let mut detail = multipart_detail(&input)?;
+        detail.view.ugc_season = Some(serde_json::from_value(serde_json::json!({
+            "id":91, "sections":[{"episodes":[{"cid":42}]}]
+        }))?);
+        assert!(input.update_detail(detail.clone()));
+        assert_eq!(Rows::new(&input).group(), Some(Group::Parts));
+        assert_eq!(Rows::new(&input).subscription_id(), None);
+        detail.view.ugc_season = Some(serde_json::from_value(serde_json::json!({
+            "sections":[{"episodes":[{"bvid":"BV7"},{"bvid":"BV8"}]}]
+        }))?);
+        assert!(input.update_detail(detail.clone()));
+        assert_eq!(Rows::new(&input).group(), Some(Group::Season));
+        assert_eq!(Rows::new(&input).subscription_id(), None);
+        detail.view.ugc_season.as_mut().expect("season").id = 91;
+        input.episode = Some(EpisodeId {
+            ep_id: 1,
+            season_id: 91,
+        });
+        assert!(input.update_detail(detail));
+        assert_eq!(Rows::new(&input).subscription_id(), None);
+        Ok(())
+    }
+
     #[test]
     fn keyboard_enters_current_part_and_season_before_recommendations() -> anyhow::Result<()> {
         let mut input = source();
@@ -2175,12 +2320,7 @@ mod tests {
     fn nested_selection_tracks_reordered_pages_and_flattens_with_one_episode() -> anyhow::Result<()>
     {
         let mut input = source();
-        let mut detail = VideoDetail::default();
-        detail.view.bvid = input.bvid.clone();
-        detail.view.aid = input.aid;
-        detail.view.pages = serde_json::from_value(serde_json::json!([
-            {"cid":42,"page":1,"duration":30}, {"cid":43,"page":2,"duration":60}
-        ]))?;
+        let mut detail = multipart_detail(&input)?;
         detail.view.ugc_season = Some(serde_json::from_value(serde_json::json!({
             "sections":[{"episodes":[{"bvid":"BV7","cid":42},{"bvid":"BV8","cid":51}]}]
         }))?);

@@ -2,6 +2,7 @@ use cpui::{Color, Shortcut, Ui};
 use rigili_bilibili::{UgcSeason, UgcSeasonEpisode, VideoPage};
 
 use crate::source::{Source, part_label, video_target};
+use crate::subscriptions::Button;
 use crate::{Action, Target};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -30,7 +31,10 @@ impl<'a> Rows<'a> {
             .as_ref()
             .filter(|_| source.episode.is_none())
             .and_then(|detail| detail.view.ugc_season.as_ref())
-            .filter(|season| season.iter_episodes().nth(1).is_some());
+            .filter(|season| {
+                let mut episodes = season.iter_episodes();
+                episodes.next().is_some() && (season.id != 0 || episodes.next().is_some())
+            });
         Self { source, season }
     }
 
@@ -40,6 +44,10 @@ impl<'a> Rows<'a> {
         } else {
             (self.source.parts.len() > 1).then_some(Group::Parts)
         }
+    }
+
+    pub(crate) fn subscription_id(&self) -> Option<u64> {
+        self.season.map(|s| s.id).filter(|&id| id != 0)
     }
 
     fn episodes(&self) -> impl Iterator<Item = &'a UgcSeasonEpisode> {
@@ -356,6 +364,7 @@ impl Browser {
         &mut self,
         ui: &mut Ui<'_>,
         rows: &Rows<'_>,
+        subscription: Option<Button>,
         interactive: bool,
     ) -> Option<Action> {
         if rows.len() == 1 && self.selected.is_none() {
@@ -405,6 +414,8 @@ impl Browser {
             } else if back {
                 self.active = false;
             }
+        } else if key('z') && selected == Selection::Group(Group::Season, None) {
+            return subscription?.action();
         } else if key('n') {
             let (title, target) = rows.item(selected)?;
             return Some(Action::Queue(title, target));

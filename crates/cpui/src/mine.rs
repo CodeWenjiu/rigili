@@ -30,6 +30,7 @@ const FAVORITES: &[(Feed, &str)] = &[
 fn favorite_tab(feed: &Feed) -> Option<Feed> {
     match feed {
         Feed::Folder(Folder::Default, _) => Some(Feed::FAVORITES),
+        Feed::Folder(Folder::UgcSeason { .. }, _) => Some(Feed::CollectedFolders),
         Feed::Folder(Folder::Named { collected, .. }, _) => Some(if *collected {
             Feed::CollectedFolders
         } else {
@@ -171,7 +172,8 @@ impl Mine {
                     .gap(0)
                     .pt(if compact { 0 } else { 4 })
                     .children(|ui| {
-                        let next = tabs(ui, TABS, current, true).filter(|tab| tab != current);
+                        let next = tabs(ui, TABS, current, true)
+                            .filter(|tab| tab != current || *tab == Feed::History);
                         ui.separator();
                         next
                     });
@@ -388,7 +390,13 @@ fn favorite_tabs(
             ui.spacer();
             library.folder_actions(ui);
         }
-        next.filter(|tab| tab != current || matches!(feed, Feed::Folder(Folder::Named { .. }, _)))
+        next.filter(|tab| {
+            tab != current
+                || matches!(
+                    feed,
+                    Feed::Folder(Folder::Named { .. } | Folder::UgcSeason { .. }, _)
+                )
+        })
     })
 }
 
@@ -481,6 +489,13 @@ mod tests {
     fn favorite_search_keeps_its_parent_tab() {
         for (folder, tab) in [
             (Folder::Default, Feed::FAVORITES),
+            (
+                Folder::UgcSeason {
+                    id: 7,
+                    title: "合集".into(),
+                },
+                Feed::CollectedFolders,
+            ),
             (
                 Folder::Named {
                     id: 7,

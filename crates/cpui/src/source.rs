@@ -95,7 +95,7 @@ pub(crate) async fn resolve(
                 .await
                 .map_err(|_| "无法读取本地文件")?
         }
-        Target::Space(_) | Target::Folder(_) | Target::Article(_) => {
+        Target::Space(_) | Target::Folder(_) | Target::UgcSeason(_) | Target::Article(_) => {
             Err("该页面不能直接播放".into())
         }
         _ => Err("无效的播放目标".into()),

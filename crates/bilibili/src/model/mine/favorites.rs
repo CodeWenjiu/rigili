@@ -1,5 +1,7 @@
 use serde::Deserialize;
 
+use crate::model::null_or_default;
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct FavItems {
     #[serde(default)]
@@ -16,7 +18,7 @@ impl FavItems {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct FavItem {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_or_default")]
     pub bvid: String,
     #[serde(default)]
     pub title: String,
@@ -24,19 +26,19 @@ pub struct FavItem {
     pub cover: String,
     #[serde(default)]
     pub duration: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_or_default")]
     pub pubtime: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_or_default")]
     pub upper: FavUpper,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_or_default")]
     pub cnt_info: FavCounts,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct FavUpper {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_or_default")]
     pub mid: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_or_default")]
     pub name: String,
 }
 

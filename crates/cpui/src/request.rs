@@ -13,6 +13,13 @@ use cpui::Ui;
 use rigili_bilibili::{ApiError, Client};
 use tokio::task::{JoinError, JoinHandle};
 
+pub(crate) fn ensure_account(client: &Client, account: u64) -> Result<(), ApiError> {
+    if client.account_uid()? != account {
+        return Err(ApiError::InvalidResponse("登录状态已改变".into()));
+    }
+    Ok(())
+}
+
 struct Redraw {
     ui: cpui::Waker,
     notified: AtomicBool,

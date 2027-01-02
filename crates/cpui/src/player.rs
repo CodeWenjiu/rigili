@@ -14,7 +14,7 @@ use crate::{
     Action, Target,
     clipboard::PictureCopy,
     comments::{Comments, Event as CommentEvent},
-    details::Details,
+    details::{Details, View as DetailsView},
     info::{Group, Rows, Selection},
     preferences::{Preferences, Style},
     queue::{Queue, Sound},
@@ -981,6 +981,7 @@ impl Playback {
         client: &Arc<Client>,
         covers: &mut crate::Covers,
         later: &mut crate::watch_later::WatchLater,
+        subscriptions: &mut crate::subscriptions::Subscriptions,
         interactive: bool,
     ) -> Option<Action> {
         self.picture_copy.poll(ui);
@@ -1223,7 +1224,7 @@ impl Playback {
                             if panel == Panel::Comments {
                                 self.comments.reload();
                             } else {
-                                self.details.refresh(ui, client);
+                                self.details.refresh(ui, client, source, subscriptions);
                             }
                             ui.request_repaint();
                         }
@@ -1263,10 +1264,13 @@ impl Playback {
                             if let Some(selected) = self.details.ui(
                                 ui,
                                 client,
-                                source,
-                                covers,
-                                &mut self.queue,
-                                interactive,
+                                DetailsView {
+                                    source,
+                                    covers,
+                                    queue: &mut self.queue,
+                                    subscriptions,
+                                    interactive,
+                                },
                             ) {
                                 action = Some(selected);
                             }

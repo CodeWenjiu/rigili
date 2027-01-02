@@ -1687,10 +1687,12 @@ mod tests {
                 if self.panel == Panel::Playlist {
                     self.queue.playlist_ui(ui, true)
                 } else {
-                    self.queue
-                        .info()?
-                        .0
-                        .input(ui, &crate::info::Rows::new(&self.source), true)
+                    self.queue.info()?.0.input(
+                        ui,
+                        &crate::info::Rows::new(&self.source),
+                        None,
+                        true,
+                    )
                 }
             }) {
                 assert!(self.action.replace(action).is_none());

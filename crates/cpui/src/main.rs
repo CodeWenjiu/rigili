@@ -27,6 +27,7 @@ rigili_macro::mod_prv!(
     search,
     source,
     space,
+    subscriptions,
     surface,
     timed,
     tooltip,
@@ -70,6 +71,7 @@ enum Target {
     Episode(u64),
     Space(u64),
     Folder(u64),
+    UgcSeason(u64),
     Article(u64),
     Local(String),
 }
@@ -91,6 +93,8 @@ enum Action {
     Filter(String),
     Queue(String, Target),
     Later(String),
+    SeasonFavorite(u64, bool),
+    RetrySubscriptions,
     SearchFollow(u64),
     Compose(u64, String),
     SpaceDynamics(u64, String),
@@ -202,6 +206,7 @@ struct Desktop {
     playback: Playback,
     notice: Option<(Window, &'static str, Instant)>,
     later: watch_later::WatchLater,
+    subscriptions: subscriptions::Subscriptions,
     windows: Windows,
     player_help: bool,
 }
@@ -228,6 +233,7 @@ impl Desktop {
             playback,
             notice: None,
             later: watch_later::WatchLater::default(),
+            subscriptions: subscriptions::Subscriptions::default(),
             windows: Windows::desktop(),
             player_help: false,
         })
@@ -251,6 +257,7 @@ impl Desktop {
         self.library = Library::default();
         self.messages = Messages::default();
         self.later = watch_later::WatchLater::default();
+        self.subscriptions = subscriptions::Subscriptions::default();
         self.notice = None;
     }
 
@@ -331,6 +338,14 @@ impl Desktop {
             Action::Reload => match &mut self.page {
                 Page::Grid => {
                     if let Some(grid) = self.history.back_mut() {
+                        if matches!(
+                            grid.feed(),
+                            Feed::CollectedFolders
+                                | Feed::Folder(feed::Folder::UgcSeason { .. }, _)
+                        ) || self.library.in_collections()
+                        {
+                            self.subscriptions.refresh();
+                        }
                         if grid.feed().space_mid().is_some() {
                             self.library.reload_space();
                             if self.library.in_collections() {
@@ -356,6 +371,12 @@ impl Desktop {
                     self.notify(ui.window(), message);
                 }
             }
+            Action::SeasonFavorite(id, add) => {
+                if let Some(message) = self.subscriptions.set(ui, &self.client, id, add) {
+                    self.notify(ui.window(), message);
+                }
+            }
+            Action::RetrySubscriptions => self.subscriptions.retry(),
             Action::Queue(title, target) => {
                 self.playback.enqueue(title, target);
                 self.notify(ui.window(), "已加入播放列表");
@@ -364,8 +385,12 @@ impl Desktop {
                 self.browse(Feed::Space(mid));
                 self.windows.raise(ui, self.windows.browser);
             }
-            Action::Open(Target::Folder(id)) | Action::NewTab(Target::Folder(id)) => {
-                if let Some(folder) = self.history.back().and_then(|grid| grid.folder(id)) {
+            Action::Open(target @ (Target::Folder(_) | Target::UgcSeason(_)))
+            | Action::NewTab(target @ (Target::Folder(_) | Target::UgcSeason(_))) => {
+                if let Some(folder) = self.history.back().and_then(|grid| grid.folder(&target)) {
+                    if let Target::UgcSeason(id) = target {
+                        self.subscriptions.remember(id, true);
+                    }
                     self.browse(Feed::Folder(folder, String::new()));
                     self.windows.raise(ui, self.windows.browser);
                 }
@@ -482,12 +507,14 @@ impl Desktop {
         if interactive && !matches!(grid.feed(), Feed::WatchLater) {
             self.later.ensure(ui, &self.client);
         }
+        grid.poll(ui, &mut self.later, &mut self.subscriptions);
         let (hidden, action) = self.library.ui(
             ui,
             &self.client,
             grid.library_view(self.navigation.mine.profile(), interactive),
             &mut self.covers,
             &self.later,
+            &mut self.subscriptions,
         );
         if hidden || matches!(grid.feed(), Feed::Offline) {
             grid.stop_preview();
@@ -512,7 +539,7 @@ impl Desktop {
                         ui,
                         &self.client,
                         &mut self.covers,
-                        &mut self.later,
+                        &self.later,
                         self.search.feature(grid.feed()),
                         interactive,
                     );
@@ -660,6 +687,28 @@ impl App for Desktop {
             ui.waker().wake();
         }
         self.covers.poll();
+        if let Some((window, result)) = self.subscriptions.poll(ui, &self.client) {
+            let directory = self
+                .history
+                .iter_mut()
+                .find(|grid| grid.feed() == &Feed::CollectedFolders);
+            let message = match result {
+                Ok(subscriptions::Update::Added) => {
+                    if let Some(grid) = directory {
+                        grid.reload();
+                    }
+                    "已收藏合集"
+                }
+                Ok(subscriptions::Update::Removed(id)) => {
+                    if let Some(grid) = directory {
+                        grid.remove_season(id);
+                    }
+                    "已取消收藏合集"
+                }
+                Err(message) => message,
+            };
+            self.notify(window, message);
+        }
         if let Some((window, result)) = self.later.poll(ui, &self.client) {
             let grid = self
                 .history
@@ -700,6 +749,7 @@ impl App for Desktop {
                         &self.client,
                         &mut self.covers,
                         &mut self.later,
+                        &mut self.subscriptions,
                         !self.player_help,
                     )
                 });
@@ -762,8 +812,12 @@ impl App for Desktop {
 }
 
 fn visit(history: &mut VecDeque<Grid>, feed: Feed) {
-    if history.back().is_some_and(|grid| grid.feed() == &feed) {
-        return;
+    if let Some(current) = history.back_mut() {
+        let leaving = current.feed() != &feed;
+        current.invalidate_history(leaving);
+        if !leaving {
+            return;
+        }
     }
     let cached = history
         .iter()
@@ -788,6 +842,7 @@ fn help(ui: &mut Ui<'_>, media: Option<&str>, live: bool, memory: &str) {
         ("打开 / 在新标签播放", "O / Shift+O"),
         ("打开 UP 主空间", "A"),
         ("加入播放列表", "N"),
+        ("收藏或取消收藏选中的合集", "Z"),
         ("切换到播放器", "S"),
         ("刷新当前页面", "R"),
         ("退出选择或返回上一级", "B"),
@@ -811,6 +866,7 @@ fn help(ui: &mut Ui<'_>, media: Option<&str>, live: bool, memory: &str) {
         ("侧栏键盘导航 / 下移 / 上移", "I / J / K"),
         ("播放选中项 / 在新标签播放", "O / Shift+O"),
         ("将选中的分集、合集视频或推荐加入播放列表", "N"),
+        ("选中合集卡片时收藏或取消收藏", "Z"),
         ("打开 UP 主空间 / 展开简介", "A / E"),
         ("点赞 / 三连（最多投 2 枚硬币）", "U / 长按 U 2 秒"),
         ("发弹幕（聚焦评论区时写评论）", "/"),

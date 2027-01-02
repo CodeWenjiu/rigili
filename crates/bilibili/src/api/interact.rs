@@ -5,6 +5,8 @@ const RELATION_URL: &str = "https://api.bilibili.com/x/web-interface/archive/rel
 const LIKE_URL: &str = "https://api.bilibili.com/x/web-interface/archive/like";
 const COIN_URL: &str = "https://api.bilibili.com/x/web-interface/coin/add";
 const FAVORITE_URL: &str = "https://api.bilibili.com/x/v3/fav/resource/deal";
+const SEASON_FAV_URL: &str = "https://api.bilibili.com/x/v3/fav/season/fav";
+const SEASON_UNFAV_URL: &str = "https://api.bilibili.com/x/v3/fav/season/unfav";
 
 // The video page posts these alongside the action itself; risk control rejects
 // a bare csrf form on some accounts.
@@ -84,6 +86,27 @@ impl Client {
                     "del_media_ids",
                     if favorite { String::new() } else { folder },
                 ),
+                ("csrf", self.csrf()?),
+            ],
+        )
+        .await
+    }
+
+    pub async fn set_season_favorite(
+        &self,
+        season_id: u64,
+        favorite: bool,
+    ) -> Result<(), ApiError> {
+        let url = if favorite {
+            SEASON_FAV_URL
+        } else {
+            SEASON_UNFAV_URL
+        };
+        self.post_form_ack(
+            url,
+            &[
+                ("season_id", season_id.to_string()),
+                ("platform", "web".into()),
                 ("csrf", self.csrf()?),
             ],
         )

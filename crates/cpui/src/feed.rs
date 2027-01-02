@@ -131,6 +131,10 @@ pub(crate) fn format_duration(seconds: u64) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Folder {
     Default,
+    UgcSeason {
+        id: u64,
+        title: String,
+    },
     Named {
         id: u64,
         title: String,
@@ -269,6 +273,7 @@ fn card(title: String, subtitle: String, cover: &str, target: Target, mid: u64) 
         }
         Target::Live(0)
         | Target::Season(0)
+        | Target::UgcSeason(0)
         | Target::Space(0)
         | Target::Folder(0)
         | Target::Article(0) => return None,
@@ -418,24 +423,32 @@ async fn load(client: &Client, feed: &Feed, cursor: Cursor) -> Result<Fetched, A
         Feed::WatchLater => return Ok(watch_later_page(client.watch_later().await?)),
         Feed::Folders => {
             let mid = client.account_uid()?;
-            folders_page(client.fav_folders(mid).await?, Some(mid))
+            folders_page(client.fav_folders(mid).await?, Some(mid), page)
         }
         Feed::CollectedFolders => {
-            folders_page(client.collected_folders(client.account_uid()?).await?, None)
+            let result = client
+                .collected_folders(client.account_uid()?, page)
+                .await?;
+            folders_page(result, None, page)
         }
-        Feed::Folder(folder, keyword) => {
-            let id = match folder {
-                Folder::Named { id, .. } => Some(*id),
-                Folder::Default => match cursor.folder_id {
+        Feed::Folder(folder, keyword) => match folder {
+            Folder::UgcSeason { id, .. } => {
+                folder_page(client.fav_season_items(*id, page).await?, page, *id)
+            }
+            Folder::Named { id, .. } => {
+                folder_page(client.fav_items(*id, page, keyword).await?, page, *id)
+            }
+            Folder::Default => {
+                let id = match cursor.folder_id {
                     Some(id) => Some(id),
                     None => default_folder(client.fav_folders(client.account_uid()?).await?),
-                },
-            };
-            match id {
-                Some(id) => folder_page(client.fav_items(id, page, keyword).await?, page, id),
-                None => Page::default(),
+                };
+                match id {
+                    Some(id) => folder_page(client.fav_items(id, page, keyword).await?, page, id),
+                    None => Page::default(),
+                }
             }
-        }
+        },
         Feed::FollowedBangumi | Feed::FollowedCinema => {
             let kind = if matches!(feed, Feed::FollowedBangumi) {
                 1
@@ -634,24 +647,42 @@ fn media_page(result: MediaSearch, page: u32) -> Page {
     })
 }
 
-fn folders_page(result: FavFolders, owner: Option<u64>) -> Page {
-    Page::numbered(1, false, result.into_items(), |folder| {
+fn folders_page(result: FavFolders, owner: Option<u64>, page: u32) -> Page {
+    let more = owner.is_none() && result.has_more;
+    Page::numbered(page, more, result.into_items(), |folder| {
         if !folder.is_valid() {
             return None;
         }
-        let count = format!("{} 个内容", folder.media_count);
+        let season = owner.is_none() && folder.is_ugc_season();
+        let count = if season {
+            format!("{} 个视频", folder.media_count)
+        } else {
+            format!("{} 个内容", folder.media_count)
+        };
         let meta = if owner.is_some() {
             count
         } else {
             subtitle(folder.upper.name, count)
         };
-        card(
+        let target = if season {
+            Target::UgcSeason(folder.id)
+        } else {
+            Target::Folder(folder.id)
+        };
+        let mut card = card(
             folder.title,
             meta,
             &folder.cover,
-            Target::Folder(folder.id),
+            target,
             owner.unwrap_or(folder.upper.mid),
-        )
+        )?;
+        if season {
+            card.overlay = Some(CardOverlay {
+                badge: Some("合集".into()),
+                ..Default::default()
+            });
+        }
+        Some(card)
     })
 }
 
@@ -1058,12 +1089,44 @@ mod tests {
             {"id": 2, "upper": {"mid": 7, "name": "UP"}},
             {"id": 3}
         ]}))?;
-        let page = folders_page(result, None);
+        let page = folders_page(result, None, 1);
         assert_eq!(page.items.len(), 2);
         assert_eq!(page.items[0].target, Target::Folder(2));
         assert_eq!(page.items[0].author, Some(7));
         assert_eq!(page.items[1].author, None);
         assert_eq!(page.next, None);
+        Ok(())
+    }
+
+    #[test]
+    fn subscriptions_page_distinguishes_ugc_seasons_and_paginates_before_filtering()
+    -> serde_json::Result<()> {
+        let result = serde_json::from_value(json!({"has_more": true, "list": [
+            {"id": 8, "type": 11, "title":"收藏夹"},
+            {"id": 8, "type": 21, "title":"合集", "media_count": 17, "upper":{"mid":42,"name":"UP"}},
+            {"id": 0, "type": 21}, {"id": 7, "type": 21, "state": 1}
+        ]}))?;
+        let page = folders_page(result, None, 6);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].target, Target::Folder(8));
+        assert_eq!(page.items[1].target, Target::UgcSeason(8));
+        assert_eq!(page.items[1].subtitle, "UP · 17 个视频");
+        assert_eq!(page.items[1].author, Some(42));
+        assert_eq!(
+            page.items[1]
+                .overlay
+                .as_ref()
+                .and_then(|o| o.badge.as_deref()),
+            Some("合集")
+        );
+        assert_eq!(page.next.map(|cursor| cursor.page), Some(7));
+
+        let invalid = serde_json::from_value(json!({"has_more": true, "list": [
+            {"id": 9, "type": 21, "state": 1}
+        ]}))?;
+        let page = folders_page(invalid, None, 7);
+        assert!(page.items.is_empty());
+        assert_eq!(page.next.map(|cursor| cursor.page), Some(8));
         Ok(())
     }
 

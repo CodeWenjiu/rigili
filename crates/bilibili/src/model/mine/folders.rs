@@ -1,11 +1,15 @@
 use serde::Deserialize;
 
-use crate::FavUpper;
+use crate::{FavUpper, model::null_or_default};
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct FavFolders {
     #[serde(default)]
     pub list: Option<Vec<FavFolder>>,
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub count: u64,
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub has_more: bool,
 }
 
 impl FavFolders {
@@ -17,6 +21,8 @@ impl FavFolders {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct FavFolder {
     pub id: u64,
+    #[serde(default, rename = "type", deserialize_with = "null_or_default")]
+    pub kind: u32,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -31,11 +37,15 @@ pub struct FavFolder {
     pub state: u64,
     #[serde(default)]
     pub fav_state: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_or_default")]
     pub upper: FavUpper,
 }
 
 impl FavFolder {
+    pub fn is_ugc_season(&self) -> bool {
+        self.kind == 21
+    }
+
     pub fn is_private(&self) -> bool {
         self.attr & 1 != 0
     }
@@ -82,6 +92,7 @@ mod tests {
         assert_eq!(folders[0].id, 1);
         assert_eq!(folders[0].title, "默认收藏夹");
         assert_eq!(folders[0].media_count, 42);
+        assert!(!folders[0].is_ugc_season());
         assert!(folders[0].is_default());
         assert!(!folders[0].is_private());
         assert!(!folders[1].is_default());
@@ -99,16 +110,22 @@ mod tests {
     #[test]
     fn filters_invalid_collected_folders() {
         let folders: FavFolders = serde_json::from_str(
-            r#"{"list":[
-                {"id":1,"title":"该合集已失效","state":1,"attr":1},
-                {"id":2,"title":"正常合集","state":0,"attr":22,
-                 "upper":{"mid":7,"name":"订阅来源"}}
+            r#"{"count":26,"has_more":true,"list":[
+                {"id":1,"type":21,"title":"该合集已失效","state":1,"attr":1,"upper":null},
+                {"id":2,"type":21,"title":"正常合集","state":0,"attr":22,
+                 "upper":{"mid":7,"name":"订阅来源"}},
+                {"id":3,"type":11,"title":"普通收藏夹"}
             ]}"#,
         )
         .expect("collected folders");
+        assert!(folders.has_more);
+        assert_eq!(folders.count, 26);
         let folders = folders.into_items();
         assert!(!folders[0].is_valid());
         assert!(folders[1].is_valid());
+        assert!(folders[1].is_ugc_season());
+        assert_eq!(folders[1].id, 2);
         assert_eq!(folders[1].owner(), "订阅来源");
+        assert!(!folders[2].is_ugc_season());
     }
 }

@@ -11,6 +11,7 @@ use crate::{
     navigation::{self, inset},
     request::{ApiAction, Load},
     space::{self, Profile, Tab},
+    subscriptions::{Button as SeasonButton, Subscriptions},
     tooltip::Hint,
     watch_later::{Button as LaterButton, WatchLater},
 };
@@ -22,6 +23,12 @@ pub(crate) struct View<'a> {
     pub(crate) keyword: &'a str,
     pub(crate) interactive: bool,
     pub(crate) scroll: &'a mut space::ProfileScroll,
+}
+
+struct Media<'a> {
+    covers: &'a mut Covers,
+    later: &'a WatchLater,
+    subscriptions: &'a mut Subscriptions,
 }
 
 #[derive(Default)]
@@ -140,11 +147,12 @@ impl Library {
         view: View<'_>,
         covers: &mut Covers,
         later: &WatchLater,
+        subscriptions: &mut Subscriptions,
     ) -> (bool, Option<Action>) {
         let feed = view.feed;
         let scope = match feed {
             Feed::Space(mid) | Feed::SpaceSearch(mid, ..) | Feed::Dynamics(mid) => *mid,
-            Feed::Folder(Folder::Named { id, .. }, _) => *id,
+            Feed::Folder(Folder::Named { id, .. } | Folder::UgcSeason { id, .. }, _) => *id,
             Feed::Folders => 0,
             _ => {
                 if self.feed.is_some() {
@@ -160,10 +168,20 @@ impl Library {
             Feed::Folders => ui.with_theme(ui.theme().compact(), |ui| {
                 self.folders.ui(ui, client, account)
             }),
-            Feed::Folder(..) => {
-                ui.with_theme(ui.theme().compact(), |ui| (false, toolbar(ui, feed)))
-            }
-            _ => self.space(ui, client, scope, view, covers, later),
+            Feed::Folder(folder, _) => ui.with_theme(ui.theme().compact(), |ui| {
+                (false, toolbar(ui, folder, client, subscriptions))
+            }),
+            _ => self.space(
+                ui,
+                client,
+                scope,
+                view,
+                Media {
+                    covers,
+                    later,
+                    subscriptions,
+                },
+            ),
         })
     }
 
@@ -192,8 +210,7 @@ impl Library {
         client: &Arc<Client>,
         mid: u64,
         view: View<'_>,
-        covers: &mut Covers,
-        later: &WatchLater,
+        media: Media<'_>,
     ) -> (bool, Option<Action>) {
         let View {
             feed,
@@ -226,7 +243,7 @@ impl Library {
                 self.profile.ui(
                     ui,
                     client,
-                    covers,
+                    media.covers,
                     space::Header {
                         mid,
                         account: self.account,
@@ -277,7 +294,7 @@ impl Library {
         let Some(browser) = &mut self.browser else {
             return (false, action);
         };
-        let result = browser.ui(ui, client, mid, Some((covers, later)), interactive);
+        let result = browser.ui(ui, client, mid, Some(media), interactive);
         if matches!(result, Some(Action::Open(Target::Space(_)))) {
             self.browser = None;
         }
@@ -303,7 +320,20 @@ fn uploads(mid: u64, order: SpaceVideoOrder, keyword: &str) -> Feed {
     }
 }
 
-fn toolbar(ui: &mut Ui<'_>, feed: &Feed) -> Option<Action> {
+fn toolbar(
+    ui: &mut Ui<'_>,
+    folder: &Folder,
+    client: &Arc<Client>,
+    subscriptions: &mut Subscriptions,
+) -> Option<Action> {
+    let (title, button) = match folder {
+        Folder::Default => return None,
+        Folder::Named { title, .. } => (title, None),
+        Folder::UgcSeason { id, title } => (
+            title,
+            (*id != 0).then(|| subscriptions.button(ui, client, *id, None)),
+        ),
+    };
     let pad = inset(ui.window_size().0);
     let action = ui
         .row()
@@ -313,18 +343,15 @@ fn toolbar(ui: &mut Ui<'_>, feed: &Feed) -> Option<Action> {
         .gap(8)
         .items_center()
         .children(|ui| {
-            if let Feed::Folder(Folder::Named { title, .. }, _) = feed {
-                let back = ui
-                    .button("← 返回")
-                    .ghost()
-                    .response()
-                    .hint(ui, "返回上一页  B")
-                    .clicked()
-                    .then_some(Action::Back);
-                ui.text(title).w_fill().truncate();
-                return back;
-            }
-            None
+            let back = ui
+                .button("← 返回")
+                .ghost()
+                .response()
+                .hint(ui, "返回上一页  B")
+                .clicked()
+                .then_some(Action::Back);
+            ui.text(title).w_fill().truncate();
+            back.or(button.and_then(|button| button.ui(ui)))
         });
     ui.separator();
     action
@@ -346,6 +373,20 @@ enum Collection {
     Series(u64),
 }
 
+impl Collection {
+    fn button(
+        self,
+        ui: &Ui<'_>,
+        client: &Arc<Client>,
+        media: Option<&mut Media<'_>>,
+    ) -> Option<SeasonButton> {
+        match self {
+            Self::Season(id) if id != 0 => Some(media?.subscriptions.button(ui, client, id, None)),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ItemId {
     Collection(Collection),
@@ -360,12 +401,61 @@ struct Item {
 }
 
 impl Item {
+    fn ui(
+        &self,
+        ui: &mut Ui<'_>,
+        client: &Arc<Client>,
+        width: f32,
+        selected: bool,
+        mut media: Option<&mut Media<'_>>,
+        menu_open: &mut bool,
+    ) -> Option<Intent> {
+        let button = match self.id {
+            ItemId::Collection(kind) => kind.button(ui, client, media.as_deref_mut()),
+            ItemId::Video(_) => None,
+        };
+        let pixels = (width * ui.scale_factor() * ui.subtree_scale()).ceil() as u32;
+        let bitmap = media
+            .as_mut()
+            .and_then(|m| m.covers.get(ui, &self.cover, pixels));
+        let response = self.card(
+            ui,
+            width,
+            bitmap,
+            selected,
+            button.is_some_and(SeasonButton::active),
+        );
+        if response.hovered() {
+            ui.set_cursor(CursorIcon::Pointer);
+            response.hint(ui, &self.title);
+        }
+        let menu = match &self.id {
+            ItemId::Video(bvid) => crate::back::context_menu(ui, &response, |ui| {
+                video_menu(ui, media.map(|m| m.later.button(bvid)).unwrap_or_default())
+            }),
+            ItemId::Collection(_) => button.and_then(|button| {
+                crate::back::context_menu(ui, &response, |ui| season_menu(ui, button))
+            }),
+        };
+        if let Some(intent) = menu {
+            *menu_open = true;
+            intent
+        } else if response.clicked() {
+            Some(Intent::Open)
+        } else if response.middle_clicked() {
+            Some(Intent::NewTab)
+        } else {
+            None
+        }
+    }
+
     fn card(
         &self,
         ui: &mut Ui<'_>,
         width: f32,
         bitmap: Option<cpui::Bitmap>,
         selected: bool,
+        subscribed: bool,
     ) -> cpui::Response {
         let theme = ui.theme();
         let height = (width * 9.0 / 16.0).round();
@@ -413,12 +503,19 @@ impl Item {
                             .line_height(22.5)
                             .line_clamp(2);
                     });
-                ui.text(&self.meta)
-                    .w_fill()
-                    .text_size(12)
-                    .line_height(18)
-                    .muted()
-                    .truncate();
+                ui.row().w_fill().items_center().gap(4).children(|ui| {
+                    if subscribed {
+                        ui.icon(cpui::IconName::Star)
+                            .size(14)
+                            .text_color(theme.accent);
+                    }
+                    ui.text(&self.meta)
+                        .w_fill()
+                        .text_size(12)
+                        .line_height(18)
+                        .muted()
+                        .truncate();
+                });
             });
         response
     }
@@ -566,7 +663,7 @@ impl Browser {
         ui: &mut Ui<'_>,
         client: &Arc<Client>,
         mid: u64,
-        media: Option<(&mut Covers, &WatchLater)>,
+        mut media: Option<Media<'_>>,
         interactive: bool,
     ) -> Option<Action> {
         let (route, title, listing) = match &mut self.detail {
@@ -575,6 +672,7 @@ impl Browser {
         };
 
         let pad = inset(ui.window_size().0);
+        let mut action = None;
         if let Some(kind) = route {
             let back = ui
                 .row()
@@ -594,13 +692,16 @@ impl Browser {
                             .truncate();
                     });
                     heading.hint(ui, title);
-                    let kind = match kind {
+                    let label = match kind {
                         Collection::Season(_) => "合集",
                         Collection::Series(_) => "系列",
                     };
                     if listing.page != 0 {
-                        ui.text(format_args!("{kind} · {} 个视频", listing.total))
+                        ui.text(format_args!("{label} · {} 个视频", listing.total))
                             .muted();
+                    }
+                    if let Some(button) = kind.button(ui, client, media.as_mut()) {
+                        action = button.ui(ui);
                     }
                     back.clicked()
                 });
@@ -621,17 +722,20 @@ impl Browser {
             .overflow_hidden()
             .children(|ui| {
                 picked = ui.key(route, |ui| {
-                    listing.ui(ui, client, mid, route, media, interactive)
+                    listing.ui(ui, client, mid, route, media.as_mut(), interactive)
                 });
                 navigation::refresh(ui)
             });
-        if refresh.is_some() {
-            return refresh;
+        if action.is_some() || refresh.is_some() {
+            return action.or(refresh);
         }
         let (index, intent) = picked?;
         let item = listing.items.get(index)?;
         match &item.id {
             ItemId::Collection(id) => {
+                if matches!(intent, Intent::Favorite) {
+                    return id.button(ui, client, media.as_mut())?.action();
+                }
                 listing.selected = None;
                 self.detail = Some((*id, item.title.clone(), Listing::default()));
                 ui.request_repaint();
@@ -649,6 +753,7 @@ impl Browser {
                     Intent::Queue => Action::Queue(item.title.clone(), target),
                     Intent::Author => Action::Open(Target::Space(mid)),
                     Intent::Later => Action::Later(bvid.clone()),
+                    Intent::Favorite => return None,
                 })
             }
         }
@@ -662,6 +767,7 @@ enum Intent {
     Queue,
     Author,
     Later,
+    Favorite,
 }
 
 #[derive(Default)]
@@ -759,10 +865,9 @@ impl Listing {
         client: &Arc<Client>,
         mid: u64,
         route: Option<Collection>,
-        media: Option<(&mut Covers, &WatchLater)>,
+        mut media: Option<&mut Media<'_>>,
         interactive: bool,
     ) -> Option<(usize, Intent)> {
-        let (mut covers, later) = media.unzip();
         if let Some(result) = self.loading.poll() {
             match result {
                 Ok(batch) => self.append(batch),
@@ -839,37 +944,17 @@ impl Listing {
                         .children(|ui| {
                             for &index in &self.visible[range] {
                                 let item = &self.items[index];
-                                let response = ui.key(&item.id, |ui| {
-                                    let pixels = (width * ui.scale_factor() * ui.subtree_scale())
-                                        .ceil()
-                                        as u32;
-                                    let bitmap = covers
-                                        .as_deref_mut()
-                                        .and_then(|cache| cache.get(ui, &item.cover, pixels));
-                                    item.card(ui, width, bitmap, self.selected == Some(index))
-                                });
-                                if response.hovered() {
-                                    ui.set_cursor(CursorIcon::Pointer);
-                                    response.hint(ui, &item.title);
-                                }
-                                if response.clicked() {
-                                    choice = Some((index, Intent::Open));
-                                } else if response.middle_clicked() {
-                                    choice = Some((index, Intent::NewTab));
-                                }
-                                if let ItemId::Video(bvid) = &item.id
-                                    && let Some(intent) =
-                                        crate::back::context_menu(ui, &response, |ui| {
-                                            video_menu(
-                                                ui,
-                                                later
-                                                    .map(|state| state.button(bvid))
-                                                    .unwrap_or_default(),
-                                            )
-                                        })
-                                {
-                                    menu_open = true;
-                                    choice = intent.map(|intent| (index, intent));
+                                if let Some(intent) = ui.key(&item.id, |ui| {
+                                    item.ui(
+                                        ui,
+                                        client,
+                                        width,
+                                        self.selected == Some(index),
+                                        media.as_deref_mut(),
+                                        &mut menu_open,
+                                    )
+                                }) {
+                                    choice = Some((index, intent));
                                 }
                             }
                         });
@@ -949,6 +1034,8 @@ impl Listing {
                     Some(Intent::Queue)
                 } else if videos && pressed('a') {
                     Some(Intent::Author)
+                } else if !videos && pressed('z') {
+                    Some(Intent::Favorite)
                 } else {
                     return None;
                 };
@@ -963,6 +1050,19 @@ impl Listing {
         ui.request_repaint();
         None
     }
+}
+
+fn season_menu(ui: &mut Ui<'_>, button: SeasonButton) -> Option<Intent> {
+    let label = if button.active() && !button.busy() {
+        "取消收藏合集"
+    } else {
+        button.label()
+    };
+    ui.menu_item(label)
+        .shortcut(Shortcut::new('z'))
+        .disabled(button.busy())
+        .clicked()
+        .then_some(Intent::Favorite)
 }
 
 fn video_menu(ui: &mut Ui<'_>, later: LaterButton) -> Option<Intent> {
@@ -1444,6 +1544,133 @@ mod tests {
         for shortcut in [Shortcut::new('f').ctrl(), Shortcut::new('/')] {
             search_and_open_series(shortcut)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn season_favorites_are_independent_of_series_with_the_same_id() -> anyhow::Result<()> {
+        struct View {
+            browser: Browser,
+            client: Arc<Client>,
+            covers: Covers,
+            subscriptions: Subscriptions,
+            action: Option<Action>,
+        }
+        impl cpui::App for View {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                crate::back::begin(ui);
+                let media = Media {
+                    covers: &mut self.covers,
+                    later: &WatchLater::default(),
+                    subscriptions: &mut self.subscriptions,
+                };
+                if let Some(action) = self.browser.ui(ui, &self.client, 42, Some(media), true) {
+                    self.action = Some(action);
+                }
+            }
+        }
+        let mut app = View {
+            browser: Browser::default(),
+            client: Arc::new(Client::with_data_dir(None)?),
+            covers: Covers::new()?,
+            subscriptions: Subscriptions::fixture(9, [7]),
+            action: None,
+        };
+        let mut response = SpaceCollections::default();
+        let mut season = SeasonEntry::default();
+        season.meta.season_id = 7;
+        season.meta.name = "已收藏的课程".into();
+        let mut series = SeriesEntry::default();
+        series.meta.series_id = 7;
+        series.meta.name = "普通系列".into();
+        response.items_lists.seasons_list.push(season);
+        response.items_lists.series_list.push(series);
+        app.browser.directory.append(Batch::directory(response));
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(640., 820., 1.)?;
+        ctx.frame(&mut screen, &mut app);
+        for key in ['i', 'z'] {
+            ctx.input.push_shortcut(Shortcut::new(key));
+            ctx.frame(&mut screen, &mut app);
+        }
+        assert_eq!(app.action.take(), Some(Action::SeasonFavorite(7, false)));
+        for key in ['j', 'z'] {
+            ctx.input.push_shortcut(Shortcut::new(key));
+            ctx.frame(&mut screen, &mut app);
+        }
+        assert_eq!(app.browser.directory.selected, Some(1));
+        assert!(app.action.is_none());
+        assert!(app.browser.detail.is_none());
+
+        let bounds = ctx
+            .accessibility()
+            .nodes
+            .into_iter()
+            .find(|(_, node)| node.value() == Some("已收藏的课程"))
+            .and_then(|(_, node)| node.bounds())
+            .ok_or_else(|| anyhow::anyhow!("未找到合集卡片"))?;
+        ctx.input.pointer = Some(((bounds.x0 + 4.) as f32, (bounds.y0 + 4.) as f32));
+        ctx.input.secondary = true;
+        ctx.frame(&mut screen, &mut app);
+        crate::tests::click_label(&mut ctx, &mut screen, &mut app, "取消收藏合集")?;
+        assert_eq!(app.action.take(), Some(Action::SeasonFavorite(7, false)));
+        assert!(app.browser.detail.is_none());
+
+        app.subscriptions.remember(7, false);
+        app.browser.detail = Some((
+            Collection::Season(7),
+            "课程".into(),
+            Listing {
+                page: 1,
+                done: true,
+                ..Default::default()
+            },
+        ));
+        crate::tests::click_label(&mut ctx, &mut screen, &mut app, "收藏合集")?;
+        assert_eq!(app.action.take(), Some(Action::SeasonFavorite(7, true)));
+        Ok(())
+    }
+
+    #[test]
+    fn subscribed_season_toolbar_keeps_actions_visible_and_scoped() -> anyhow::Result<()> {
+        struct View(Folder, Arc<Client>, Subscriptions, Option<Action>);
+        impl cpui::App for View {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if let Some(action) = toolbar(ui, &self.0, &self.1, &mut self.2) {
+                    self.3 = Some(action);
+                }
+            }
+        }
+        let mut app = View(
+            Folder::UgcSeason {
+                id: 7,
+                title: "很长的合集标题".repeat(20),
+            },
+            Arc::new(Client::with_data_dir(None)?),
+            Subscriptions::fixture(42, [7]),
+            None,
+        );
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(360., 110., 1.)?;
+        crate::tests::click_label(&mut ctx, &mut screen, &mut app, "取消收藏合集")?;
+        assert_eq!(app.3.take(), Some(Action::SeasonFavorite(7, false)));
+        app.2.remember(7, false);
+        crate::tests::click_label(&mut ctx, &mut screen, &mut app, "收藏合集")?;
+        assert_eq!(app.3.take(), Some(Action::SeasonFavorite(7, true)));
+        crate::tests::click_label(&mut ctx, &mut screen, &mut app, "← 返回")?;
+        assert_eq!(app.3.take(), Some(Action::Back));
+        app.0 = Folder::Named {
+            id: 7,
+            title: "普通收藏夹".into(),
+            collected: true,
+        };
+        ctx.frame(&mut screen, &mut app);
+        assert!(
+            !ctx.accessibility()
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("收藏合集"))
+        );
         Ok(())
     }
 
