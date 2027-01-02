@@ -1182,40 +1182,28 @@ pub(crate) fn collection_layout(ui: &mut Ui<'_>, directory: bool) -> (usize, f32
 
 impl Layout {
     fn for_feed(available: f32, text_scale: f32, feed: &Feed) -> Self {
-        let (minimum, style) = match feed {
-            Feed::Folders | Feed::CollectedFolders => (
-                260.,
-                CardStyle {
-                    title_lines: 1,
-                    ..CardStyle::LARGE
-                },
-            ),
-            Feed::Dynamics(_) => {
-                return Self {
-                    style: CardStyle::LARGE,
-                    columns: 1,
-                    width: available.min(840.),
-                    cover_height: 90.,
-                    title_height: 45.,
-                    height: 224. * text_scale.max(1.),
-                };
-            }
-            Feed::Search(_, SearchTab::User | SearchTab::Article, _) => {
-                return Self {
-                    style: CardStyle::LARGE,
-                    columns: 1,
-                    width: available,
-                    cover_height: 72.,
-                    title_height: 20.,
-                    height: 96. * text_scale.max(1.) + CardStyle::LARGE.row_gap,
-                };
-            }
+        match feed {
+            Feed::Dynamics(_) => Self {
+                style: CardStyle::LARGE,
+                columns: 1,
+                width: available.min(840.),
+                cover_height: 90.,
+                title_height: 45.,
+                height: 224. * text_scale.max(1.),
+            },
+            Feed::Search(_, SearchTab::User | SearchTab::Article, _) => Self {
+                style: CardStyle::LARGE,
+                columns: 1,
+                width: available,
+                cover_height: 72.,
+                title_height: 20.,
+                height: 96. * text_scale.max(1.) + CardStyle::LARGE.row_gap,
+            },
             _ if feed.is_mine() || feed.is_search() || feed.space_mid().is_some() => {
-                (200., CardStyle::LARGE)
+                Self::sized(available, text_scale, 200., 200., CardStyle::LARGE)
             }
-            _ => return Self::new(available, text_scale),
-        };
-        Self::sized(available, text_scale, minimum, minimum, style)
+            _ => Self::new(available, text_scale),
+        }
     }
 
     fn uploads(available: f32, text_scale: f32) -> Self {
@@ -2169,7 +2157,7 @@ mod tests {
         assert_eq!(position.visible(layout, 0.), 2..4);
         position.within = 1.;
         assert_eq!(position.visible(layout, 0.), 2..5);
-        assert_eq!(Layout::for_feed(1134., 1., &Feed::Folders).columns, 4);
+        assert_eq!(Layout::for_feed(1134., 1., &Feed::Folders).columns, 5);
         assert_eq!(Layout::for_feed(1134., 1., &Feed::Popular).columns, 6);
         assert!(Layout::new(1134., 1.5).columns < layout.columns);
     }
@@ -3145,9 +3133,27 @@ mod tests {
         assert_eq!(layout.width, 206.);
         assert_eq!(layout.cover_height, 116.);
         assert_eq!(layout.height, 215.);
-        let folders = Layout::for_feed(1316., 1., &Feed::Folders);
-        assert_eq!(folders.columns, 4);
-        assert_eq!(folders.style.title_lines, 1);
+    }
+
+    #[test]
+    fn favorite_directories_keep_the_video_grid_when_resized() {
+        for (width, scale) in [
+            (648., 1.),
+            (631., 1.),
+            (632., 1.),
+            (1316., 1.),
+            (1316., 1.25),
+        ] {
+            let videos = Layout::for_feed(width, scale, &Feed::FAVORITES);
+            for feed in [Feed::Folders, Feed::CollectedFolders] {
+                let folders = Layout::for_feed(width, scale, &feed);
+                assert_eq!(folders.columns, videos.columns);
+                assert_eq!(folders.width, videos.width);
+                assert_eq!(folders.cover_height, videos.cover_height);
+                assert_eq!(folders.title_range(), videos.title_range());
+                assert_eq!(folders.height, videos.height);
+            }
+        }
     }
 
     fn click_control(
@@ -3596,11 +3602,13 @@ mod tests {
         assert_eq!(app.history.back().map(Grid::feed), Some(&Feed::FAVORITES));
         click_control(&mut ctx, &mut screen, &mut app, "我创建的收藏夹")?;
         assert_eq!(app.history.back().map(Grid::feed), Some(&Feed::Folders));
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.history.back().map(|g| g.position.columns), Some(6));
         let mut screen = cpui::Offscreen::with_fonts(720., 440., 1., &crate::options(false).fonts)?;
         for _ in 0..3 {
             ctx.frame(&mut screen, &mut app);
         }
-        assert_eq!(app.history.back().map(|g| g.position.columns), Some(2));
+        assert_eq!(app.history.back().map(|g| g.position.columns), Some(3));
         click_control(&mut ctx, &mut screen, &mut app, "+ 新建收藏夹")?;
         click_control(&mut ctx, &mut screen, &mut app, "取消")?;
         ctx.input.push_shortcut(Shortcut::new('[').shift());
