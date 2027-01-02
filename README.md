@@ -6,7 +6,7 @@
 
 ## 状态
 
-当前为早期公开测试版（0.1.x）。
+当前为早期公开测试版。[查看发布记录](CHANGELOG.md)
 
 建议在 Wayland 会话下使用，以获得 DMA-BUF 零拷贝视频呈现；X11 会话会退回软件回读，4K 性能较低。
 
@@ -17,6 +17,7 @@
 - 二维码登录；Cookie 仅保存在本地
 - 「我的」：历史记录、收藏夹、稍后再看、订阅、追番/追剧
 - 每次进入「历史记录」、再次点击该标签或切回停留在历史页的主窗口时，都会尝试更新最近观看记录。刷新期间仍可浏览原列表，刷新失败时保留已加载的内容。
+- 在播放器简介点击星形图标，可将视频加入或移出收藏夹。收藏夹列表最多显示 6 行，超出后可独立滚动。
 - 独立播放窗口：点击视频或按 `O` 播放，`Shift+O` 在播放器中新建标签，`S` 切换主窗口和播放器，`Ctrl+W` 关闭当前播放标签
 - 播放器新窗口自动全屏。按 `F` 切换全屏，切换视频、标签或重新加载时保留当前窗口状态。
 - 关闭主窗口会停止所有播放并退出应用。单独关闭播放器会保留主窗口。用 `--file` 单独播放本地视频时，关闭最后一个窗口即退出。
@@ -68,11 +69,11 @@
 
 从 [GitHub Releases](https://github.com/CodeWenjiu/rigili/releases) 选择版本，复制 `rigili-x86_64-linux.tar.gz` 的下载地址。Nix 会复用本机已有的相同依赖，补齐缺少的运行库并生成启动器，无需编译 Rust。
 
-以下命令以 v0.3.0 为例，分别用于试用和安装。
+以下命令以 v0.3.1 为例，分别用于试用和安装。
 
 ```bash
-nix run https://github.com/CodeWenjiu/rigili/releases/download/v0.3.0/rigili-x86_64-linux.tar.gz
-nix profile install https://github.com/CodeWenjiu/rigili/releases/download/v0.3.0/rigili-x86_64-linux.tar.gz
+nix run https://github.com/CodeWenjiu/rigili/releases/download/v0.3.1/rigili-x86_64-linux.tar.gz
+nix profile install https://github.com/CodeWenjiu/rigili/releases/download/v0.3.1/rigili-x86_64-linux.tar.gz
 ```
 
 ### 源码版（x86_64 和 aarch64 Linux）
