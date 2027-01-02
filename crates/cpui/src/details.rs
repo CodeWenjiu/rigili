@@ -823,10 +823,16 @@ impl Details {
                 ui.text("暂无可用收藏夹").text_sm().muted();
             }
             Load::Ready(folders) => {
-                for folder in folders {
-                    ui.key(("folder", folder.id), |ui| {
-                        ui.row().w_fill().gap(6).children(|ui| {
-                            ui.text(&folder.title).w_fill().text_sm();
+                let height = ui.theme().row_height * folders.len().min(6) as f32;
+                ui.list(folders.len())
+                    .h(height)
+                    .scrollbar(cpui::Scrollbar::Auto)
+                    .scrollbar_gutter()
+                    .row_key(|i| folders[i].id)
+                    .show(|ui, i| {
+                        let folder = &folders[i];
+                        ui.row().fill().items_center().gap(6).children(|ui| {
+                            ui.text(&folder.title).w_fill().text_sm().truncate();
                             let on = folder.is_favorited();
                             let label = if on { "移除" } else { "加入" };
                             if ui
@@ -840,7 +846,6 @@ impl Details {
                             }
                         });
                     });
-                }
             }
             Load::Failed(_) => {
                 if action_button(ui, "收藏夹加载失败，重试", false) {
@@ -2575,6 +2580,70 @@ mod tests {
         ctx.frame(&mut screen, &mut app);
         assert!(!app.details.picking());
         assert!(!app.details.action.is_pending());
+        Ok(())
+    }
+
+    #[test]
+    fn folder_picker_scrolls_without_pushing_recommendations_away() -> anyhow::Result<()> {
+        let mut app = intro_fixture()?;
+        let folders = |count| {
+            Load::Ready(
+                (1..=count)
+                    .map(|id| FavFolder {
+                        id,
+                        title: format!("收藏夹 {id}"),
+                        fav_state: u64::from(id == count),
+                        ..Default::default()
+                    })
+                    .collect(),
+            )
+        };
+        app.details.folders = folders(100);
+        let theme = crate::theme();
+        let row = f64::from(theme.row_height);
+        let mut ctx = cpui::Context::new(theme);
+        let mut screen = cpui::Offscreen::new(340., 620., 1.75)?;
+        let bounds = |ctx: &cpui::Context, text: &str| {
+            ctx.accessibility()
+                .nodes
+                .into_iter()
+                .find(|(_, n)| n.value() == Some(text) || n.label() == Some(text))
+                .and_then(|(_, n)| n.bounds())
+                .ok_or_else(|| anyhow::anyhow!("missing {text}"))
+        };
+        click_label(&mut ctx, &mut screen, &mut app, "收藏")?;
+        for _ in 0..3 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        let first = bounds(&ctx, "收藏夹 1")?;
+        let related = bounds(&ctx, &app.source.related()[0].title)?;
+        assert!(bounds(&ctx, "收藏夹 100").is_err());
+        ctx.input.pointer = Some((100., ((first.y0 + first.y1) / 2.) as f32));
+        ctx.input.scroll = 3000.;
+        for _ in 0..3 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        let last = bounds(&ctx, "收藏夹 100")?;
+        assert!((last.y0 - first.y0 - 5. * row).abs() < 1.);
+        assert!(last.y1 < related.y0 && last.x1 < bounds(&ctx, "移除")?.x0);
+        assert_eq!(related, bounds(&ctx, &app.source.related()[0].title)?);
+        ctx.input.scroll_began = true;
+        ctx.input.scroll = 80.;
+        for _ in 0..3 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        let scrolled = bounds(&ctx, &app.source.related()[0].title)?;
+        assert!(scrolled.y0 < related.y0);
+        app.details.folders = folders(2);
+        for _ in 0..3 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        assert!(bounds(&ctx, "收藏夹 1").is_ok());
+        let short = bounds(&ctx, &app.source.related()[0].title)?;
+        assert!((scrolled.y0 - short.y0 - 4. * row).abs() < 1.);
+        ctx.input.push_shortcut(cpui::Shortcut::new('b'));
+        ctx.frame(&mut screen, &mut app);
+        assert!(!app.details.picking());
         Ok(())
     }
 
