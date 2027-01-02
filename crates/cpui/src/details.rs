@@ -913,8 +913,8 @@ fn video_action(
 }
 
 fn copy_link(ui: &mut Ui<'_>, bvid: &str) {
-    ui.copy_text(format_args!("https://www.bilibili.com/video/{bvid}"));
-    ui.toast("已复制视频链接");
+    crate::clipboard::Text::VideoLink
+        .copy(ui, format_args!("https://www.bilibili.com/video/{bvid}"));
 }
 
 struct EpisodeFocus {
@@ -2408,6 +2408,7 @@ mod tests {
         for label in ["展开简介", "复制链接", "收起简介"] {
             let output = click_label(&mut ctx, &mut screen, &mut app, label)?;
             if label == "复制链接" {
+                assert!(output.copy_id.is_some());
                 assert_eq!(
                     output.clipboard.as_deref(),
                     Some("https://www.bilibili.com/video/BV7")

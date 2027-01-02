@@ -70,7 +70,7 @@ in
   preFixup = ''
     wrapProgram $out/bin/rigili \
       --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath appLibs} \
-      --prefix PATH : ${lib.makeBinPath [ pkgs.wl-clipboard pkgs.xdg-utils ]} \
+      --prefix PATH : ${lib.makeBinPath [ pkgs.xdg-utils ]} \
       --run 'source ${vulkanDrivers}'
   '';
 

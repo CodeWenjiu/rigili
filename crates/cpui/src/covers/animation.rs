@@ -25,7 +25,7 @@ pub(super) struct Frame {
 pub(super) struct Animation {
     pub window: Window,
     pub visible: bool,
-    source: Arc<[u8]>,
+    pub(super) source: Arc<[u8]>,
     deadline: Instant,
     next: Option<Box<Decoder>>,
     decoding: Action<Option<Frame>>,

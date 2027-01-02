@@ -1,24 +1,27 @@
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[cfg(test)]
-use cpui::Bitmap;
-use cpui::{ClipboardImage, IconName, Key, Place, Rect, Shortcut, Ui};
-use rigili_bilibili::api::comment::{CommentReply, CommentSort};
+use cpui::{Bitmap, IconName, Key, Rect, Shortcut, Ui};
+use rigili_bilibili::api::comment::{CommentDialogPage, CommentReply, CommentSort};
 use rigili_bilibili::{ApiError, Client, Comment, CommentPage, CommentPicture, original_image};
-use tokio::sync::Semaphore;
 
 use crate::tooltip::{self, Hint};
 use crate::{
-    Covers, Target,
+    Covers, Target, clipboard,
     covers::Picture,
     player::{sidebar_card, sidebar_expand},
-    request::{Action as RequestAction, ApiAction, Job},
+    request::{ApiAction, Job},
 };
 
 const MAX_CHARS: usize = 1000;
 const PREVIEWS: usize = 2;
+const REPLY_BATCH: usize = 12;
+const CHAIN_LIMIT: usize = 8;
+const REPLY_PAGE_BUDGET: u8 = 3;
+const REPLY_DWELL: Duration = Duration::from_millis(500);
+const RECENT_THREADS: usize = 8;
+const CACHED_REPLIES: usize = 160;
 const COLLAPSED_LINES: usize = 6;
 const LINE_HEIGHT: f32 = 22.0;
 const EMOTE_SIZE: f32 = 20.;
@@ -30,7 +33,6 @@ const PREVIEW_PADDING: f32 = 12.;
 const PREVIEW_GAP: f32 = 8.;
 const PREVIEW_MIN: (f32, f32) = (260., 96.);
 const THUMB_LIMIT: usize = 32;
-static IMAGE_WORKER: Semaphore = Semaphore::const_new(1);
 
 #[derive(Default)]
 pub(crate) struct Comments {
@@ -39,6 +41,10 @@ pub(crate) struct Comments {
     sort: CommentSort,
     roots: Feed,
     thread: Option<Feed>,
+    recent: VecDeque<Feed>,
+    preview_counts: HashMap<u64, ReplyCount>,
+    lookup: Option<ReplyLookup>,
+    attempted: HashSet<(u64, PageRequest)>,
     restore: Option<(usize, f32)>,
     top: Option<(usize, f32)>,
     focus_draft: bool,
@@ -46,9 +52,18 @@ pub(crate) struct Comments {
     navigating: bool,
     expanded: HashSet<u64>,
     reveal_card: Option<u64>,
+    reveal_row: Option<(usize, u64)>,
     like: Option<Like>,
-    post: ApiAction<Option<Comment>>,
+    post: ApiAction<(Option<CommentReply>, Option<Comment>)>,
     viewer: Option<Viewer>,
+}
+
+pub(crate) enum Event {
+    Open(Target),
+    CopyPicture {
+        bitmap: Bitmap,
+        gif: Option<Arc<[u8]>>,
+    },
 }
 
 struct Like {
@@ -57,27 +72,122 @@ struct Like {
     job: Job<Result<(), ApiError>>,
 }
 
+struct ReplyLookup {
+    root: u64,
+    request: PageRequest,
+    load: ApiAction<LoadedPage>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplyCount {
+    Exact(u64),
+    AtLeast(u64),
+    Unknown,
+}
+
+impl ReplyCount {
+    fn direct(count: usize, complete: bool) -> Self {
+        match (count, complete) {
+            (n, true) => Self::Exact(n as u64),
+            (0, false) => Self::Unknown,
+            (n, false) => Self::AtLeast(n as u64),
+        }
+    }
+
+    fn labels(self) -> (String, String) {
+        match self {
+            Self::Unknown => (String::new(), "查看回复".into()),
+            Self::Exact(0) => (String::new(), "进入讨论".into()),
+            Self::Exact(n) => (n.to_string(), format!("{n} 条回复")),
+            Self::AtLeast(n) => (format!("{n}+"), format!("至少 {n} 条回复")),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Feed {
     root: u64,
     items: HashMap<u64, Comment>,
     order: Vec<u64>,
     children: HashMap<u64, Vec<u64>>,
+    dialogs: HashMap<u64, DialogCursor>,
     preview_roots: HashMap<u64, u64>,
     view: Discussion,
     history: Vec<Discussion>,
+    saved_drafts: HashMap<u64, String>,
     page: u32,
     total: u64,
     more: bool,
     failed: bool,
-    load: ApiAction<CommentPage>,
+    load: ApiAction<LoadedPage>,
+}
+
+enum DialogCursor {
+    Next(u64),
+    Complete(u64),
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum PageRequest {
+    Number(u32),
+    Dialog { id: u64, min_floor: u64 },
+}
+
+impl PageRequest {
+    async fn load(
+        self,
+        client: Arc<Client>,
+        aid: u64,
+        root: u64,
+        sort: CommentSort,
+    ) -> Result<LoadedPage, ApiError> {
+        match self {
+            Self::Number(page) => {
+                let page = if root == 0 {
+                    client.comments(1, &aid.to_string(), page, sort).await?
+                } else {
+                    client.comment_replies(aid, root, page).await?
+                };
+                Ok(LoadedPage::Numbered(page))
+            }
+            Self::Dialog { id, min_floor } => {
+                let page = client.comment_dialog(aid, root, id, min_floor).await?;
+                Ok(LoadedPage::Dialog {
+                    id,
+                    min_floor,
+                    page,
+                })
+            }
+        }
+    }
+}
+
+enum LoadedPage {
+    Numbered(CommentPage),
+    Dialog {
+        id: u64,
+        min_floor: u64,
+        page: Option<CommentDialogPage>,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct DiscussionRow {
+    id: u64,
+    depth: usize,
 }
 
 #[derive(Default)]
 struct Discussion {
     parent: u64,
+    preview_dialog: u64,
+    target: usize,
+    pages_left: u8,
     position: (usize, f32),
     selected: Option<usize>,
+    rows: Vec<DiscussionRow>,
+    draft_parent: u64,
     draft: String,
 }
 
@@ -85,36 +195,169 @@ impl Discussion {
     fn new(root: u64, parent: u64) -> Self {
         Self {
             parent,
+            target: REPLY_BATCH,
+            pages_left: REPLY_PAGE_BUDGET,
             selected: (root != 0).then_some(usize::from(parent != root)),
+            rows: Self::prefix(root, parent),
+            draft_parent: parent,
             ..Self::default()
         }
+    }
+
+    fn prefix(root: u64, parent: u64) -> Vec<DiscussionRow> {
+        let mut rows = Vec::new();
+        if root != 0 {
+            rows.push(DiscussionRow { id: root, depth: 0 });
+            if parent != root {
+                rows.push(DiscussionRow {
+                    id: parent,
+                    depth: 0,
+                });
+            }
+        }
+        rows
+    }
+
+    fn replace_rows(&mut self, rows: Vec<DiscussionRow>) {
+        let relocate = |mut index: usize| {
+            while let Some(previous) = self.rows.get(index) {
+                if let Some(current) = rows.iter().position(|row| row.id == previous.id) {
+                    return current;
+                }
+                if previous.depth <= 1 {
+                    break;
+                }
+                index -= 1;
+            }
+            index.min(rows.len().saturating_sub(1))
+        };
+        self.selected = self.selected.map(relocate);
+        self.position.0 = relocate(self.position.0);
+        self.rows = rows;
     }
 }
 
 impl Feed {
     fn thread(root: &Comment, parent: u64) -> Self {
+        let mut view = Discussion::new(root.rpid, parent);
+        if let Some(reply) = root.replies().iter().find(|reply| reply.rpid == parent) {
+            view.preview_dialog = reply.dialog;
+        }
         Self {
             root: root.rpid,
             total: root.rcount,
-            view: Discussion::new(root.rpid, parent),
+            view,
             ..Self::default()
         }
     }
 
-    fn fetch(&mut self, ui: &Ui<'_>, client: &Arc<Client>, aid: u64, sort: CommentSort) {
-        if self.load.is_pending() || (self.page != 0 && !self.more) {
-            return;
+    fn save_draft(&mut self) {
+        if !self.view.draft.is_empty() {
+            self.saved_drafts
+                .insert(self.view.draft_parent, std::mem::take(&mut self.view.draft));
         }
-        let root = self.root;
-        let page = self.page.saturating_add(1);
-        self.failed = false;
-        self.load.request(ui, client, |client| async move {
-            if root == 0 {
-                client.comments(1, &aid.to_string(), page, sort).await
-            } else {
-                client.comment_replies(aid, root, page).await
+    }
+
+    fn set_draft_parent(&mut self, id: u64) {
+        self.save_draft();
+        self.view.draft = self.saved_drafts.remove(&id).unwrap_or_default();
+        self.view.draft_parent = id;
+    }
+
+    fn switch(&mut self, mut next: Discussion) -> Discussion {
+        let request = self.next_page();
+        self.save_draft();
+        next.draft = self
+            .saved_drafts
+            .remove(&next.draft_parent)
+            .unwrap_or_default();
+        let previous = std::mem::replace(&mut self.view, next);
+        self.rebuild_rows();
+        if request != self.next_page() {
+            self.load.cancel();
+            self.failed = false;
+        }
+        previous
+    }
+
+    fn dialog_id(&self) -> u64 {
+        self.cached_dialog(self.view.parent, self.view.preview_dialog)
+    }
+
+    fn cached_dialog(&self, id: u64, fallback: u64) -> u64 {
+        self.items
+            .get(&id)
+            .filter(|c| c.dialog != 0)
+            .map_or(fallback, |c| c.dialog)
+    }
+
+    fn next_page(&self) -> Option<PageRequest> {
+        let numbered = (self.page == 0 || self.more)
+            .then_some(PageRequest::Number(self.page.saturating_add(1)));
+        let id = self.dialog_id();
+        match self.dialogs.get(&id) {
+            Some(DialogCursor::Complete(_)) => None,
+            Some(DialogCursor::Next(floor)) => Some(PageRequest::Dialog {
+                id,
+                min_floor: *floor,
+            }),
+            None if id != 0 && numbered.is_some() => Some(PageRequest::Dialog { id, min_floor: 0 }),
+            _ => numbered,
+        }
+    }
+
+    fn page_after_post(&mut self, dialog: u64) -> PageRequest {
+        if dialog != 0 && !matches!(self.dialogs.get(&dialog), Some(DialogCursor::Unavailable)) {
+            let min_floor = match self.dialogs.get(&dialog) {
+                Some(DialogCursor::Complete(floor) | DialogCursor::Next(floor)) => *floor,
+                _ => 0,
+            };
+            self.dialogs.insert(dialog, DialogCursor::Next(min_floor));
+            return PageRequest::Dialog {
+                id: dialog,
+                min_floor,
+            };
+        }
+        if !self.more {
+            self.page = self.page.saturating_sub(1);
+            self.more = true;
+        }
+        PageRequest::Number(self.page.saturating_add(1))
+    }
+
+    fn extend_replies(&mut self) {
+        self.view.target = self.visible().len() + REPLY_BATCH;
+        self.view.pages_left = REPLY_PAGE_BUDGET;
+    }
+
+    fn can_prefetch(&self) -> bool {
+        self.root != 0
+            && !self.failed
+            && !self.load.is_pending()
+            && self.visible().len() >= self.view.target
+            && self.next_page().is_some()
+    }
+
+    fn take_request(&mut self, manual: bool) -> Option<PageRequest> {
+        if self.load.is_pending() || (self.failed && !manual) {
+            return None;
+        }
+        let request = self.next_page()?;
+        if self.root == 0 {
+            if !manual && self.page != 0 {
+                return None;
             }
-        });
+        } else {
+            if manual {
+                self.extend_replies();
+            }
+            if self.visible().len() >= self.view.target || self.view.pages_left == 0 {
+                return None;
+            }
+            self.view.pages_left -= 1;
+        }
+        self.failed = false;
+        Some(request)
     }
 
     fn poll(&mut self) -> bool {
@@ -125,19 +368,62 @@ impl Feed {
             self.failed = true;
             return false;
         };
-        self.append(page);
+        self.apply(page);
         true
+    }
+
+    fn apply(&mut self, page: LoadedPage) {
+        match page {
+            LoadedPage::Numbered(page) => self.append(page),
+            LoadedPage::Dialog {
+                id,
+                min_floor,
+                page,
+            } => self.append_dialog(id, min_floor, page),
+        }
+    }
+
+    fn append_dialog(&mut self, id: u64, min_floor: u64, page: Option<CommentDialogPage>) {
+        let Some(page) = page else {
+            self.dialogs.insert(id, DialogCursor::Unavailable);
+            return;
+        };
+        for mut reply in page.replies {
+            if reply.parent == 0
+                || reply.parent == self.root
+                || (reply.dialog != 0 && reply.dialog != id)
+            {
+                continue;
+            }
+            reply.dialog = id;
+            self.insert(reply, self.root);
+        }
+        self.total = self.total.max(self.order.len() as u64);
+        self.dialogs.insert(
+            id,
+            page.next_floor
+                .map_or(DialogCursor::Complete(min_floor), DialogCursor::Next),
+        );
+        self.replies_changed();
     }
 
     fn append(&mut self, page: CommentPage) {
         let replies = page.replies.unwrap_or_default();
         let count = replies.len();
+        let previous = self.order.len();
         for comment in replies {
             self.insert(comment, self.root);
         }
+        if self.order.len() == previous {
+            self.view.pages_left = 0;
+        }
         self.page = self.page.saturating_add(1).max(page.page.num);
         let loaded = self.order.len() as u64;
-        let reported = page.page.count.max(page.page.acount);
+        let reported = if self.root == 0 || page.page.count == 0 {
+            page.page.count.max(page.page.acount)
+        } else {
+            page.page.count
+        };
         if reported > 0 {
             self.total = reported;
         }
@@ -145,15 +431,24 @@ impl Feed {
             0 => 20,
             size => size as usize,
         };
+        let limit = if page.page.count == 0 {
+            self.total
+        } else {
+            page.page.count
+        };
         self.more = count > 0
             && self.page < u32::MAX
-            && (loaded < self.total || (reported == 0 && count >= page_size));
+            && (loaded < limit || (reported == 0 && count >= page_size));
         self.total = if count == 0 {
             loaded
         } else {
             self.total.max(loaded)
         };
-        if self.root != 0 && !self.more {
+        self.replies_changed();
+    }
+
+    fn replies_changed(&mut self) {
+        if self.root != 0 && self.page != 0 && !self.more {
             let top = self.children.entry(self.root).or_default();
             top.retain(|id| self.items[id].parent == self.root);
             top.extend(self.order.iter().copied().filter(|id| {
@@ -161,6 +456,7 @@ impl Feed {
                 parent != self.root && !self.items.contains_key(&parent)
             }));
         }
+        self.rebuild_rows();
     }
 
     fn insert(&mut self, mut comment: Comment, container: u64) {
@@ -176,7 +472,12 @@ impl Feed {
         } else {
             None
         };
-        if let Entry::Vacant(slot) = self.items.entry(id) {
+        let entry = self.items.entry(id).and_modify(|cached| {
+            if cached.dialog == 0 {
+                cached.dialog = comment.dialog;
+            }
+        });
+        if let Entry::Vacant(slot) = entry {
             self.order.push(id);
             if self.root != 0 {
                 self.children.entry(comment.parent).or_default().push(id);
@@ -199,15 +500,20 @@ impl Feed {
             && !self.history.iter().any(|view| view.parent == id)
     }
 
-    fn reply_count(&self, c: &Comment) -> u64 {
-        let loaded = self.children.get(&c.rpid).map_or(0, Vec::len);
-        c.rcount.max(loaded.max(c.replies().len()) as u64)
+    fn direct_count(&self, c: &Comment) -> ReplyCount {
+        let dialog = self.cached_dialog(c.rpid, c.dialog);
+        let complete = match self.dialogs.get(&dialog) {
+            Some(DialogCursor::Complete(_)) => true,
+            Some(DialogCursor::Next(_)) => false,
+            _ => self.page > 0 && !self.more,
+        };
+        ReplyCount::direct(self.children.get(&c.rpid).map_or(0, Vec::len), complete)
     }
 
     fn reply_to(&self) -> Option<CommentReply> {
         (self.root != 0).then_some(CommentReply {
             root: self.root,
-            parent: self.view.parent,
+            parent: self.view.draft_parent,
         })
     }
 
@@ -221,16 +527,45 @@ impl Feed {
         }
     }
 
+    fn rebuild_rows(&mut self) {
+        if self.root == 0 || self.view.parent == 0 {
+            return;
+        }
+        let mut rows = Discussion::prefix(self.root, self.view.parent);
+        for &first in self.visible() {
+            let mut id = first;
+            for depth in 1..=CHAIN_LIMIT {
+                if id == self.root || id == self.view.parent {
+                    break;
+                }
+                rows.push(DiscussionRow { id, depth });
+                let Some(&[child]) = self.children.get(&id).map(Vec::as_slice) else {
+                    break;
+                };
+                id = child;
+            }
+        }
+        self.view.replace_rows(rows);
+    }
+
     fn rows(&self) -> impl Iterator<Item = u64> + '_ {
-        (self.root != 0)
-            .then_some(self.root)
-            .into_iter()
-            .chain((self.view.parent != self.root).then_some(self.view.parent))
-            .chain(self.visible().iter().copied())
+        let roots = if self.root == 0 {
+            self.order.as_slice()
+        } else {
+            &[]
+        };
+        roots
+            .iter()
+            .copied()
+            .chain(self.view.rows.iter().map(|row| row.id))
     }
 
     fn row_count(&self) -> usize {
-        self.rows().count()
+        if self.root == 0 {
+            self.order.len()
+        } else {
+            self.view.rows.len()
+        }
     }
 
     fn step(&mut self, first: usize, delta: isize) -> Option<usize> {
@@ -249,7 +584,11 @@ impl Feed {
     }
 
     fn row_id(&self, index: usize) -> Option<u64> {
-        self.rows().nth(index)
+        if self.root == 0 {
+            self.order.get(index).copied()
+        } else {
+            self.view.rows.get(index).map(|row| row.id)
+        }
     }
 
     fn tail(&self, ui: &mut Ui<'_>) -> bool {
@@ -260,12 +599,12 @@ impl Feed {
             .py(12)
             .gap(6)
             .children(|ui| {
-                if self.load.is_pending() || (self.page == 0 && !self.failed) {
+                if self.load.is_pending() || (self.root == 0 && self.page == 0 && !self.failed) {
                     ui.text("加载中…").text_sm().muted();
                 } else if self.failed {
                     ui.text("加载失败").text_sm().muted();
                     fetch = ui.button("重试").small().outline().clicked();
-                } else if self.more {
+                } else if self.next_page().is_some() {
                     let label = if self.root == 0 {
                         "加载更多评论"
                     } else {
@@ -291,27 +630,6 @@ struct Viewer {
     id: u64,
     index: usize,
     view: PictureView,
-    copy: RequestAction<Option<ClipboardImage>>,
-}
-
-// CPUI's dialog has a fixed width. Keep its input handling and size the visible panel independently.
-fn picture_dialog<'a>(ui: &mut Ui<'a>, key: impl std::hash::Hash, show: impl FnOnce(&mut Ui<'a>)) {
-    let theme = ui.theme();
-    let transparent = theme.surface.alpha(0.);
-    let shell = cpui::Theme {
-        spacing: 0.,
-        surface: transparent,
-        border: transparent,
-        shadow: transparent,
-        ..theme
-    };
-    ui.with_theme(shell, |ui| {
-        ui.dialog(&key).children(|ui| {
-            if ui.is_dialog_open(&key) {
-                ui.with_theme(theme, show);
-            }
-        });
-    });
 }
 
 #[derive(Default)]
@@ -489,16 +807,6 @@ fn tile_bounds(available: f32, picture: &CommentPicture, single: bool) -> (f32, 
     )
 }
 
-fn clipboard_available(ui: &mut Ui<'_>) -> bool {
-    if cfg!(target_os = "linux")
-        && std::env::var_os("DISPLAY").is_none_or(|display| display.is_empty())
-    {
-        ui.toast("复制需要 X11 或 XWayland 剪贴板").danger();
-        return false;
-    }
-    true
-}
-
 fn picture_source(picture: &CommentPicture) -> Option<String> {
     let src = picture.img_src.trim();
     if src.len() > 2048 || src.is_empty() || src.starts_with(['?', '#', '@']) {
@@ -515,18 +823,6 @@ fn fit_scale((w, h): (u32, u32), (width, height): (f32, f32)) -> f32 {
 fn fit_picture((w, h): (u32, u32), bounds: (f32, f32)) -> (f32, f32) {
     let scale = fit_scale((w, h), bounds);
     ((w as f32 * scale).max(1.0), (h as f32 * scale).max(1.0))
-}
-
-async fn image_work<T: Send + 'static>(
-    f: impl FnOnce() -> Option<T> + Send + 'static,
-) -> Option<T> {
-    let permit = IMAGE_WORKER.acquire().await.ok()?;
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        f()
-    })
-    .await
-    .ok()?
 }
 
 fn visible_pictures(tiles: Vec<(Rect, &CommentPicture)>, view: Rect) -> Vec<String> {
@@ -729,9 +1025,18 @@ impl MessageLines {
     }
 }
 
+fn message_menu(ui: &mut Ui<'_>, target: &cpui::Response, message: &str) {
+    crate::back::context_menu(ui, target, |ui| {
+        if ui.menu_item("复制评论").clicked() {
+            clipboard::Text::Comment.copy(ui, message);
+        }
+    });
+}
+
 fn message_line(
     ui: &mut Ui<'_>,
     covers: &mut Covers,
+    message: &str,
     parts: &[(&str, Option<&str>)],
     range: std::ops::Range<usize>,
 ) {
@@ -750,7 +1055,8 @@ fn message_line(
             covers.emote(ui, url, text, size);
         } else {
             let text = &text[range.start.saturating_sub(start)..range.end.min(offset) - start];
-            ui.text(text).selectable();
+            let target = ui.text(text).selectable().response();
+            message_menu(ui, &target, message);
         }
     }
 }
@@ -798,17 +1104,23 @@ fn message_body(
             let mut first = 0;
             if plain {
                 if !toggle {
-                    ui.text(message)
+                    let target = ui
+                        .text(message)
                         .w_fill()
                         .selectable()
-                        .when(preview, |t| t.line_clamp(COLLAPSED_LINES as u32));
+                        .when(preview, |t| t.line_clamp(COLLAPSED_LINES as u32))
+                        .response();
+                    message_menu(ui, &target, &comment.content.message);
                     return None;
                 }
                 first = shown - 1;
                 let prefix = &message[..lines.starts[first]];
-                ui.text(prefix.strip_suffix('\n').unwrap_or(prefix))
+                let target = ui
+                    .text(prefix.strip_suffix('\n').unwrap_or(prefix))
                     .w_fill()
-                    .selectable();
+                    .selectable()
+                    .response();
+                message_menu(ui, &target, &comment.content.message);
             }
             let mut clicked = None;
             for index in first..shown {
@@ -832,7 +1144,7 @@ fn message_body(
                     .gap(0)
                     .when(last && expanded, |row| row.flex_wrap())
                     .children(|ui| {
-                        message_line(ui, covers, &parts, start..end);
+                        message_line(ui, covers, &comment.content.message, &parts, start..end);
                         if last {
                             clicked = Some(sidebar_expand(ui, "评论", expanded));
                         }
@@ -861,38 +1173,22 @@ fn author_like_badge(ui: &mut Ui<'_>) {
     comment_badge(ui, AUTHOR_LIKE, theme.muted, theme.muted_foreground);
 }
 
-fn inline_author_like(ui: &mut Ui<'_>) -> bool {
-    ui.column().w_fill().min_w(0).items_start().children(|ui| {
-        let font = cpui::Font::ui(ui.theme().text_size(12));
-        let label = ui.font_system().measure(font, AUTHOR_LIKE).ceil();
-        if ui.available_width() < label + 2. * BADGE_PADDING {
-            return false;
-        }
-        author_like_badge(ui);
-        true
-    })
-}
-
-fn discussion_button(ui: &mut Ui<'_>, count: u64, sending: bool) -> bool {
+fn discussion_button(ui: &mut Ui<'_>, count: ReplyCount, sending: bool) -> bool {
     let style = cpui::Theme {
         control_height_sm: 20.,
+        spacing: 2.,
         foreground: ui.theme().muted_foreground,
         ..ui.theme()
     };
     ui.with_theme(style, |ui| {
-        if count == 0 {
-            tooltip::small_button(ui, "进入讨论", IconName::ChevronRight, |b| {
-                b.disabled(sending).response()
-            })
+        let (text, label) = count.labels();
+        ui.button(text)
+            .icon_end(IconName::ChevronRight)
+            .small()
+            .ghost()
+            .aria_label(label)
+            .disabled(sending)
             .clicked()
-        } else {
-            ui.button(format_args!("{} 条回复", compact_count(count)))
-                .icon_end(IconName::ChevronRight)
-                .small()
-                .ghost()
-                .disabled(sending)
-                .clicked()
-        }
     })
 }
 
@@ -927,6 +1223,7 @@ enum Action {
 
 impl Comments {
     pub(crate) fn leave_tab(&mut self) {
+        self.lookup = None;
         self.restore = self.restore.or(self.top);
         self.viewer = None;
         self.focus_draft = false;
@@ -947,6 +1244,16 @@ impl Comments {
     }
 
     pub(crate) fn focus_composer(&mut self) {
+        if self.post.is_pending() {
+            return;
+        }
+        if let Some(thread) = &mut self.thread
+            && let Some(id) = thread.selected_id()
+            && thread.view.draft_parent != id
+        {
+            thread.set_draft_parent(id);
+            self.draft_input = None;
+        }
         self.navigating = false;
         self.focus_draft = true;
     }
@@ -967,7 +1274,7 @@ impl Comments {
         covers: &mut Covers,
         author: Option<u64>,
         interactive: bool,
-    ) -> Option<Target> {
+    ) -> Option<Event> {
         if aid == 0 {
             *self = Self {
                 focus_draft: self.focus_draft,
@@ -987,7 +1294,16 @@ impl Comments {
                 ..Self::default()
             };
         }
+        let position = self.restore.or(self.top);
+        if let (Some(thread), Some(top)) = (&mut self.thread, position) {
+            thread.view.position = top;
+        }
         self.poll(ui, client);
+        if let (Some(thread), Some(top)) = (&self.thread, position)
+            && thread.view.position != top
+        {
+            self.restore = Some(thread.view.position);
+        }
         let signed_in = account.is_some_and(|id| id != 0);
         if interactive && (ui.input().pressed || ui.key_pressed(Key::Tab)) {
             self.navigating = false;
@@ -1010,11 +1326,10 @@ impl Comments {
                 ui.separator();
                 self.header(ui);
                 let sort = self.sort;
-                let feed = self.active_mut();
-                if feed.page == 0 && !feed.failed {
-                    feed.fetch(ui, client, aid, sort);
+                if self.thread.is_none() || (interactive && self.viewer.is_none()) {
+                    self.fetch(ui, client, false);
                 }
-                self.list(
+                let target = self.list(
                     ui,
                     client,
                     &mut CardContext {
@@ -1023,10 +1338,15 @@ impl Comments {
                         author,
                         signed_in,
                     },
-                )
+                );
+                if let Some(lookup) = &mut self.lookup {
+                    lookup.load.request(ui, client, |client| {
+                        lookup.request.load(client, aid, lookup.root, sort)
+                    });
+                }
+                target
             });
-            self.preview(ui, covers);
-            target
+            self.preview(ui, covers).or_else(|| target.map(Event::Open))
         })
     }
 
@@ -1036,6 +1356,155 @@ impl Comments {
 
     fn active_mut(&mut self) -> &mut Feed {
         self.thread.as_mut().unwrap_or(&mut self.roots)
+    }
+
+    fn adopt_lookup(&mut self) {
+        if let Some(thread) = &mut self.thread
+            && !thread.load.is_pending()
+            && let Some(lookup) = &self.lookup
+            && lookup.root == thread.root
+            && thread.next_page() == Some(lookup.request)
+            && let Some(lookup) = self.lookup.take()
+        {
+            thread.load = lookup.load;
+            thread.view.pages_left = thread.view.pages_left.saturating_sub(1);
+        }
+    }
+
+    fn fetch(&mut self, ui: &Ui<'_>, client: &Arc<Client>, manual: bool) {
+        self.adopt_lookup();
+        let (aid, sort) = (self.aid, self.sort);
+        let feed = self.active_mut();
+        if let Some(request) = feed.take_request(manual) {
+            let root = feed.root;
+            feed.load
+                .request(ui, client, |client| request.load(client, aid, root, sort));
+        }
+    }
+
+    fn cached_thread(&self, root: u64) -> Option<&Feed> {
+        self.thread
+            .iter()
+            .chain(&self.recent)
+            .find(|feed| feed.root == root)
+    }
+
+    fn take_thread(&mut self, root: u64, parent: u64) -> Option<Feed> {
+        let mut thread = Feed::thread(self.roots.items.get(&root)?, parent);
+        if let Some(index) = self.recent.iter().position(|feed| feed.root == root) {
+            let mut cached = self.recent.remove(index)?;
+            cached.switch(thread.view);
+            thread = cached;
+        }
+        Some(thread)
+    }
+
+    fn remember(&mut self, mut thread: Feed) {
+        if let Some(root) = self.roots.items.get_mut(&thread.root) {
+            root.rcount = thread.total;
+            for preview in root.replies().iter().take(PREVIEWS) {
+                self.preview_counts
+                    .insert(preview.rpid, thread.direct_count(preview));
+            }
+        }
+        if thread.items.len() > CACHED_REPLIES {
+            return;
+        }
+        thread.load.cancel();
+        thread.failed = false;
+        thread.save_draft();
+        thread.view = Discussion::default();
+        thread.history.clear();
+        self.recent.push_front(thread);
+        while self.recent.len() > RECENT_THREADS
+            || self
+                .recent
+                .iter()
+                .map(|feed| feed.items.len())
+                .sum::<usize>()
+                > CACHED_REPLIES
+        {
+            self.recent.pop_back();
+        }
+    }
+
+    fn reply_count(&self, root: &Comment, c: &Comment) -> ReplyCount {
+        if let Some(thread) = &self.thread {
+            return thread.direct_count(c);
+        }
+        let previews = root.replies();
+        if c.rpid == root.rpid {
+            return ReplyCount::Exact(root.rcount.max(previews.len() as u64));
+        }
+        let cached = self.cached_thread(root.rpid);
+        if cached.is_none()
+            && let Some(count @ (ReplyCount::Exact(_) | ReplyCount::AtLeast(_))) =
+                self.preview_counts.get(&c.rpid)
+        {
+            return *count;
+        }
+        let loaded = match cached.map(|feed| feed.direct_count(c)) {
+            Some(exact @ ReplyCount::Exact(_)) => return exact,
+            Some(ReplyCount::AtLeast(n)) => n as usize,
+            _ => 0,
+        };
+        let mut direct = loaded;
+        for (i, reply) in previews.iter().enumerate() {
+            if reply.parent == c.rpid
+                && reply.rpid != 0
+                && reply.rpid != c.rpid
+                && !cached.is_some_and(|feed| feed.items.contains_key(&reply.rpid))
+                && !previews[..i].iter().any(|prev| prev.rpid == reply.rpid)
+            {
+                direct += 1;
+            }
+        }
+        ReplyCount::direct(direct, root.rcount == previews.len() as u64)
+    }
+
+    fn lookup_request(&self, id: u64) -> Option<(u64, PageRequest)> {
+        let c = self.comment(id)?;
+        let root = self
+            .thread
+            .as_ref()
+            .map(|feed| feed.root)
+            .or_else(|| self.roots.preview_roots.get(&id).copied())?;
+        let cached = self.cached_thread(root);
+        let dialog = cached.map_or(c.dialog, |feed| feed.cached_dialog(id, c.dialog));
+        let request = if dialog != 0 {
+            if cached.is_some_and(|feed| feed.dialogs.contains_key(&dialog)) {
+                return None;
+            }
+            PageRequest::Dialog {
+                id: dialog,
+                min_floor: 0,
+            }
+        } else if cached.is_none_or(|feed| feed.page == 0) {
+            PageRequest::Number(1)
+        } else {
+            return None;
+        };
+        (!self.attempted.contains(&(root, request))).then_some((root, request))
+    }
+
+    fn poll_lookup(&mut self) {
+        let Some(result) = self.lookup.as_mut().and_then(|lookup| lookup.load.poll()) else {
+            return;
+        };
+        let (Some(lookup), Ok(page)) = (self.lookup.take(), result) else {
+            return;
+        };
+        if let Some(thread) = &mut self.thread
+            && thread.root == lookup.root
+        {
+            thread.apply(page);
+            if let Some(root) = self.roots.items.get_mut(&thread.root) {
+                root.rcount = thread.total;
+            }
+        } else if let Some(mut thread) = self.take_thread(lookup.root, lookup.root) {
+            thread.apply(page);
+            self.remember(thread);
+        }
     }
 
     fn comment(&self, id: u64) -> Option<&Comment> {
@@ -1055,17 +1524,13 @@ impl Comments {
     }
 
     fn poll(&mut self, ui: &mut Ui<'_>, client: &Arc<Client>) {
+        self.poll_lookup();
         self.roots.poll();
         if let Some(thread) = &mut self.thread
             && thread.poll()
             && let Some(root) = self.roots.items.get_mut(&thread.root)
         {
             root.rcount = thread.total;
-            for preview in root.replies.iter_mut().flatten().take(PREVIEWS) {
-                if let Some(reply) = thread.items.get(&preview.rpid) {
-                    preview.rcount = thread.reply_count(reply);
-                }
-            }
         }
         if let Some(result) = self.like.as_mut().and_then(|like| like.job.poll())
             && let Some(like) = self.like.take()
@@ -1083,14 +1548,13 @@ impl Comments {
         let Some(result) = self.post.poll() else {
             return;
         };
-        let Ok(reply) = result else {
+        let Ok((target, reply)) = result else {
             ui.toast("发布失败，请检查登录状态后重试").danger();
             return;
         };
-        if self.thread.is_some() {
-            if self.apply_posted_reply(reply) {
-                let (aid, sort) = (self.aid, self.sort);
-                self.active_mut().fetch(ui, client, aid, sort);
+        if let Some(target) = target {
+            if self.apply_posted_reply(target.parent, reply) {
+                self.fetch(ui, client, true);
             }
             ui.toast("回复已发布").success();
         } else {
@@ -1100,30 +1564,50 @@ impl Comments {
         }
     }
 
-    fn apply_posted_reply(&mut self, reply: Option<Comment>) -> bool {
+    fn apply_posted_reply(&mut self, parent: u64, reply: Option<Comment>) -> bool {
         let Some(thread) = &mut self.thread else {
             return false;
         };
-        thread.view.draft.clear();
+        if thread.view.draft_parent == parent {
+            thread.view.draft.clear();
+        } else {
+            thread.saved_drafts.remove(&parent);
+        }
         if reply
             .as_ref()
             .is_some_and(|c| thread.items.contains_key(&c.rpid))
         {
             return false;
         }
-        let parent = thread.view.parent;
-        let loaded = thread.visible().len() as u64;
+        let loaded = thread.children.get(&parent).map_or(0, Vec::len) as u64;
         thread.total = thread.total.saturating_add(1);
         if let Some(comment) = self.roots.items.get_mut(&thread.root) {
             comment.rcount = thread.total;
         }
-        let refresh = reply.is_none() && !thread.more;
-        if let Some(reply) = reply {
+        let dialog = if parent == thread.view.parent {
+            thread.dialog_id()
+        } else {
+            thread.cached_dialog(parent, 0)
+        };
+        let mut refresh = false;
+        if let Some(mut reply) = reply {
+            if reply.dialog == 0 {
+                reply.dialog = dialog;
+            }
             thread.insert(reply, parent);
-        } else if refresh {
-            thread.load.cancel();
-            thread.page = thread.page.saturating_sub(1);
-            thread.more = true;
+            thread.replies_changed();
+        } else {
+            let request = thread.page_after_post(dialog);
+            if thread.next_page() == Some(request) {
+                thread.load.cancel();
+                refresh = true;
+            } else {
+                self.lookup = Some(ReplyLookup {
+                    root: thread.root,
+                    request,
+                    load: ApiAction::default(),
+                });
+            }
         }
         if parent != thread.root {
             self.update_comment(parent, |c| {
@@ -1140,7 +1624,12 @@ impl Comments {
     fn update_comment(&mut self, id: u64, update: impl Fn(&mut Comment)) {
         if let Some(comment) = self.roots.items.get_mut(&id) {
             update(comment);
-        } else if let Some(comment) = self.thread.as_mut().and_then(|t| t.items.get_mut(&id)) {
+        } else if let Some(comment) = self
+            .thread
+            .iter_mut()
+            .chain(&mut self.recent)
+            .find_map(|thread| thread.items.get_mut(&id))
+        {
             update(comment);
         }
         if let Some(root) = self.roots.preview_roots.get(&id)
@@ -1156,9 +1645,17 @@ impl Comments {
     }
 
     pub(crate) fn reload(&mut self) {
+        self.lookup = None;
+        self.attempted.clear();
+        if self.thread.is_none() {
+            self.recent.clear();
+            self.preview_counts.clear();
+        }
         let feed = self.active_mut();
+        feed.set_draft_parent(feed.root);
         *feed = Feed {
             root: feed.root,
+            saved_drafts: std::mem::take(&mut feed.saved_drafts),
             view: Discussion {
                 draft: std::mem::take(&mut feed.view.draft),
                 ..Discussion::new(feed.root, feed.root)
@@ -1182,7 +1679,7 @@ impl Comments {
             .py(7)
             .gap(6)
             .children(|ui| {
-                if self.thread.is_some() {
+                if let Some(thread) = &self.thread {
                     let back = ui
                         .button("返回")
                         .small()
@@ -1190,6 +1687,12 @@ impl Comments {
                         .disabled(sending)
                         .clicked();
                     ui.text("讨论").font_semibold();
+                    let visible = thread.visible().len();
+                    if visible > 0 {
+                        ui.text(format!("已显示 {visible} 条直接回复"))
+                            .text_size(12)
+                            .muted();
+                    }
                     if back {
                         self.back();
                     }
@@ -1226,18 +1729,18 @@ impl Comments {
             thread.view.position = position;
             thread.view.selected = Some(row);
             let next = Discussion::new(thread.root, id);
-            thread
-                .history
-                .push(std::mem::replace(&mut thread.view, next));
+            let previous = thread.switch(next);
+            thread.history.push(previous);
         } else {
             let root_id = self.roots.preview_roots.get(&id).copied().unwrap_or(id);
-            let Some(root) = self.roots.items.get(&root_id) else {
+            let Some(thread) = self.take_thread(root_id, id) else {
                 return;
             };
             self.roots.view.position = position;
             self.roots.view.selected = self.roots.order.iter().position(|&row| row == root_id);
-            self.thread = Some(Feed::thread(root, id));
+            self.thread = Some(thread);
         }
+        self.adopt_lookup();
         self.restore = None;
         self.top = None;
         self.draft_input = None;
@@ -1260,9 +1763,9 @@ impl Comments {
         if let Some(thread) = &mut self.thread
             && let Some(previous) = thread.history.pop()
         {
-            thread.view = previous;
-        } else {
-            self.thread = None;
+            thread.switch(previous);
+        } else if let Some(thread) = self.thread.take() {
+            self.remember(thread);
         }
         self.restore = Some(self.active().view.position);
     }
@@ -1278,7 +1781,7 @@ impl Comments {
             _ if !self.navigating() => None,
             'b' | 'h' if self.thread.is_none() => Some(Action::Navigate),
             'h' if !self.post.is_pending() => Some(Action::Back),
-            'j' if (feed.more || feed.failed)
+            'j' if (feed.next_page().is_some() || feed.failed)
                 && feed.view.selected == feed.row_count().checked_sub(1) =>
             {
                 (!feed.load.is_pending()).then_some(Action::More)
@@ -1309,6 +1812,9 @@ impl Comments {
     ) -> Option<Target> {
         let feed = self.active();
         let count = feed.row_count();
+        let selected = feed.view.selected;
+        let mut candidate = None;
+        let mut reveal_row = None;
         let mut tiles = Vec::new();
         let mut action = None;
         let key = (
@@ -1325,10 +1831,22 @@ impl Comments {
                 .show(|ui, i| {
                     if let Some(id) = feed.row_id(i) {
                         if let Some(comment) = self.comment(id) {
-                            ui.column().w_fill().px(16).pt(8).gap(8).children(|ui| {
-                                self.card(ui, comment, context, &mut action, &mut tiles);
+                            let depth = feed.view.rows.get(i).map_or(0, |row| row.depth);
+                            let indent = depth.min(2) as f32 * 10.;
+                            let row = ui.column().w_fill().pl(16. + indent).pr(16).pt(8).gap(8);
+                            row.children(|ui| {
+                                if let Some(hit) =
+                                    self.card(ui, comment, depth, context, &mut action, &mut tiles)
+                                    && (candidate.is_none()
+                                        || (self.navigating && selected == Some(i)))
+                                {
+                                    candidate = Some(hit);
+                                }
                                 ui.separator();
                             });
+                            if self.reveal_card == Some(id) {
+                                reveal_row = Some((i, id));
+                            }
                         }
                     } else if feed.tail(ui) {
                         action = Some(Action::More);
@@ -1355,8 +1873,29 @@ impl Comments {
                 context.covers.request_picture(ui, src);
             }
         }
-        let selected = feed.view.selected;
+        let scrolling = self.restore.is_some()
+            || ui.input().scroll != 0.
+            || ui.input().scroll_x != 0.
+            || self.top.is_some_and(|top| ui.top_row(&list) != top);
+        let prefetch = context.interactive
+            && self.viewer.is_none()
+            && self.restore.is_none()
+            && feed.can_prefetch()
+            && self.top.is_some_and(|top| ui.top_row(&list) > top)
+            && ui
+                .scroll_metrics(&list)
+                .is_some_and(|m| m.max_offset() - m.offset < 300.);
+        // scroll_to_row uses the last measured height, so wait for the expanded row's layout.
+        if let Some((row, id)) = self.reveal_row.take()
+            && self.active().row_id(row) == Some(id)
+        {
+            ui.scroll_to_row(&list, row);
+        }
         self.reveal_card = None;
+        self.reveal_row = reveal_row;
+        if reveal_row.is_some() {
+            ui.request_repaint();
+        }
         if let Some((row, offset)) = self.restore.take() {
             ui.set_top_row(&list, row, offset);
             self.top = Some((row, offset));
@@ -1376,8 +1915,45 @@ impl Comments {
                 .and_then(|key| self.shortcut(key, context.signed_in))
         });
         let aid = self.aid;
-        let sort = self.sort;
         let mut step = None;
+        if action.is_none()
+            && !prefetch
+            && context.interactive
+            && ui.window_focused()
+            && self.viewer.is_none()
+            && !self.focus_draft
+            && !ui.input().down
+            && !self.post.is_pending()
+            && !self.active().load.is_pending()
+            && self.lookup.is_none()
+            && let Some((id, rect)) = candidate
+            && ui
+                .scroll_viewport(&list)
+                .is_some_and(|v| v.intersect(rect).h > 0.)
+            && let Some((root, request)) = self.lookup_request(id)
+        {
+            let now = ui.elapsed();
+            let due = ui.local_mut(
+                ("reply-dwell", key, id),
+                || now + REPLY_DWELL,
+                |due| {
+                    if scrolling {
+                        *due = now + REPLY_DWELL;
+                    }
+                    *due
+                },
+            );
+            if now < due {
+                ui.request_repaint_after(due - now);
+            } else {
+                self.attempted.insert((root, request));
+                self.lookup = Some(ReplyLookup {
+                    root,
+                    request,
+                    load: ApiAction::default(),
+                });
+            }
+        }
         match action {
             Some(Action::Space(mid)) => return Some(Target::Space(mid)),
             Some(Action::Navigate) => {
@@ -1391,7 +1967,7 @@ impl Comments {
                 self.show_picture(id, index);
                 ui.open_dialog(("comment-picture", aid));
             }
-            Some(Action::More) => self.active_mut().fetch(ui, client, aid, sort),
+            Some(Action::More) => self.fetch(ui, client, true),
             Some(Action::Toggle(id)) => {
                 if !self.expanded.remove(&id) {
                     self.expanded.insert(id);
@@ -1408,6 +1984,7 @@ impl Comments {
                 });
             }
             Some(Action::Open(id)) => self.open(id, ui.top_row(&list)),
+            None if prefetch => self.active_mut().extend_replies(),
             None if self.navigating && self.active().view.selected.is_none() && count > 0 => {
                 step = Some(0)
             }
@@ -1436,11 +2013,7 @@ impl Comments {
         if !c.content.message.is_empty() {
             let expanded = !preview && self.expanded.contains(&id);
             let (clicked, body) = message_body(ui, covers, c, preview, expanded);
-            crate::back::context_menu(ui, &body, |ui| {
-                if ui.menu_item("复制评论").clicked() && clipboard_available(ui) {
-                    ui.copy_text(&c.content.message);
-                }
-            });
+            message_menu(ui, &body, &c.content.message);
             toggle = clicked;
         }
         let pictures = &c.content.pictures;
@@ -1470,11 +2043,13 @@ impl Comments {
         &self,
         ui: &mut Ui<'_>,
         c: &'a Comment,
+        depth: usize,
         context: &mut CardContext<'_>,
         action: &mut Option<Action>,
         tiles: &mut Vec<(Rect, &'a CommentPicture)>,
-    ) {
+    ) -> Option<(u64, Rect)> {
         let id = c.rpid;
+        let mut candidate = None;
         let feed = self.active();
         let sending = self.post.is_pending();
         let theme = ui.theme();
@@ -1491,18 +2066,20 @@ impl Comments {
             && self.viewer.is_none()
             && ui.shortcut_pressed(Shortcut::new('e'));
         let card = sidebar_card(ui, selected.then_some(theme.accent)).gap(8);
-        let (_, response) = card.children_with_response(|ui| {
+        card.children(|ui| {
             let narrow = ui.available_width() < 240.0 * theme.text_scale;
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs() as i64;
-            let mut render = |ui: &mut Ui<'_>, c: &'a Comment, preview: bool| {
+            let mut render = |ui: &mut Ui<'_>, item: &'a Comment, preview: bool| {
+                let replies = self.reply_count(c, item);
+                let c = item;
                 let id = c.rpid;
                 let nested = preview || (feed.root != 0 && id != feed.root);
                 let can_open = feed.can_open(id);
-                let replies = feed.reply_count(c);
-                ui.row().w_fill().items_start().gap(8).children(|ui| {
+                let row = ui.row().w_fill().items_start().gap(8);
+                let (_, hit) = row.children_with_response(|ui| {
                     if !narrow {
                         let avatar = context.avatar(ui, c, if nested { 20 } else { 28 });
                         profile_link(ui, c, avatar, action);
@@ -1534,18 +2111,54 @@ impl Comments {
                                     theme.accent,
                                 );
                             }
-                            if c.up_action.like {
-                                like_in_header = inline_author_like(ui);
-                            }
-                            if can_open && replies == 0 {
-                                if !c.up_action.like {
-                                    ui.spacer();
-                                }
-                                if discussion_button(ui, replies, sending) {
-                                    *action = Some(Action::Open(id));
-                                }
-                            }
+                            let reserved = if !can_open {
+                                0.
+                            } else if !nested && c.up_action.like && replies == ReplyCount::Exact(0)
+                            {
+                                20.
+                            } else {
+                                (ui.available_width() * 0.4).min(64. * theme.text_scale)
+                            };
+                            ui.row()
+                                .w_fill()
+                                .min_w(reserved)
+                                .items_center()
+                                .gap(0)
+                                .children(|ui| {
+                                    if c.up_action.like {
+                                        let font = cpui::Font::ui(theme.text_size(12));
+                                        let badge =
+                                            ui.font_system().measure(font, AUTHOR_LIKE).ceil()
+                                                + 2. * BADGE_PADDING
+                                                + 8.;
+                                        if ui.available_width() >= badge + reserved {
+                                            author_like_badge(ui);
+                                            like_in_header = true;
+                                        }
+                                    }
+                                    if can_open {
+                                        ui.spacer();
+                                        if discussion_button(ui, replies, sending) {
+                                            *action = Some(Action::Open(id));
+                                        }
+                                    }
+                                });
                         });
+                        if depth > 1
+                            && let Some(parent) = self.comment(c.parent)
+                            && !parent.member.uname.is_empty()
+                            && !c
+                                .content
+                                .message
+                                .trim_start()
+                                .strip_prefix("回复")
+                                .is_some_and(|text| text.trim_start().starts_with('@'))
+                        {
+                            ui.text(format!("回复 @{}", parent.member.uname))
+                                .text_size(12)
+                                .muted()
+                                .truncate();
+                        }
                         if let Some(clicked) =
                             self.content(ui, c, context.covers, preview, action, tiles)
                             && (clicked || toggle_pressed)
@@ -1588,24 +2201,23 @@ impl Comments {
                                         *action = Some(Action::Like(id, !c.liked()));
                                     }
                                 }
-                                if can_open
-                                    && replies > 0
-                                    && (preview || previews.is_empty())
-                                    && discussion_button(ui, replies, sending)
-                                {
-                                    *action = Some(Action::Open(id));
-                                }
                                 if c.up_action.like && !like_in_header {
                                     author_like_badge(ui);
                                 }
                             });
                     });
                 });
+                if nested
+                    && can_open
+                    && !matches!(replies, ReplyCount::Exact(_))
+                    && (hit.hovered() || (selected && !preview))
+                {
+                    candidate = Some((id, hit.rect()));
+                }
             };
             render(ui, c, false);
             if !previews.is_empty() {
-                let open = ui
-                    .column()
+                ui.column()
                     .w_fill()
                     .pl(if narrow { 10 } else { 36 })
                     .gap(8)
@@ -1613,16 +2225,11 @@ impl Comments {
                         for (index, reply) in previews.iter().enumerate() {
                             ui.key(("preview", index, reply.rpid), |ui| render(ui, reply, true));
                         }
-                        discussion_button(ui, feed.reply_count(c), sending)
                     });
-                if open {
-                    *action = Some(Action::Open(id));
-                }
             }
         });
-        if self.reveal_card == Some(id) {
-            ui.scroll_into_view(&response);
-        }
+
+        candidate
     }
 
     fn picture_groups(&self, id: u64) -> PictureGroups {
@@ -1661,17 +2268,14 @@ impl Comments {
             id,
             index,
             view: PictureView::default(),
-            copy: RequestAction::default(),
         });
     }
 
-    fn preview(&mut self, ui: &mut Ui<'_>, covers: &mut Covers) {
-        let Some(mut viewer) = self.viewer.take() else {
-            return;
-        };
+    fn preview(&mut self, ui: &mut Ui<'_>, covers: &mut Covers) -> Option<Event> {
+        let mut viewer = self.viewer.take()?;
         let key = ("comment-picture", self.aid);
         if crate::back::dialog(ui, key) {
-            return;
+            return None;
         }
         let pictures = self
             .comment(viewer.id)
@@ -1680,122 +2284,110 @@ impl Comments {
         let count = pictures.len();
         let Some(metadata) = pictures.get(viewer.index) else {
             ui.close_dialog(key);
-            return;
+            return None;
         };
         let mut next = None;
         let mut group = None;
-        picture_dialog(ui, key, |ui| {
-            let image = match &viewer.source {
-                Some(src) => covers.preview_picture(ui, src),
-                None => Some(Err(())),
-            };
-            let dimensions = match &image {
-                Some(Ok(picture)) => picture.original.size(),
-                None if metadata.img_width > 0 && metadata.img_height > 0 => {
-                    (metadata.img_width, metadata.img_height)
-                }
-                _ => (1, 1),
-            };
-            let header = ui.theme().control_height;
-            let bounds = viewer.view.viewport(dimensions, ui.window_size(), header);
-            let closed = ui
-                .overlay(Place::Center)
-                .w(bounds.0 + 2. * PREVIEW_PADDING)
-                .p(PREVIEW_PADDING)
-                .gap(PREVIEW_GAP)
-                .bg_surface()
-                .bordered()
-                .rounded_lg()
-                .shadow_md()
-                .children(|ui| {
-                    let close = ui.row().w_fill().h(header).items_center().children(|ui| {
-                        ui.text(format_args!("评论图片  {} / {count}", viewer.index + 1))
-                            .font_semibold();
-                        ui.spacer();
-                        tooltip::button(ui, "关闭图片预览", IconName::Close, |b| b.response())
-                            .clicked()
-                    });
-                    ui.column()
-                        .size(bounds.0, bounds.1)
-                        .center()
-                        .children(|ui| match &image {
-                            Some(Ok(picture)) => {
-                                ui.key((viewer.id, viewer.index), |ui| {
-                                    viewer.view.show(ui, picture, bounds);
-                                });
-                            }
-                            None => {
-                                if let Some(src) = &viewer.source
-                                    && let Some(Ok(tile)) = covers.picture(src)
-                                {
-                                    let (width, height) = fit_picture(tile.size(), bounds);
-                                    ui.image(tile).size(width, height).alt("评论图片预览");
-                                } else {
-                                    ui.text("正在加载预览…").muted();
-                                }
-                            }
-                            Some(Err(())) => {
-                                ui.text("图片加载失败").text_sm();
-                                if let Some(src) = &viewer.source
-                                    && ui.button("重新加载原图").small().clicked()
-                                {
-                                    covers.retry_picture(ui, src);
-                                }
-                            }
-                        });
-                    close
+        let mut copy = None;
+        let image = match &viewer.source {
+            Some(src) => covers.preview_picture(ui, src),
+            None => Some(Err(())),
+        };
+        let dimensions = match &image {
+            Some(Ok(picture)) => picture.original.size(),
+            None if metadata.img_width > 0 && metadata.img_height > 0 => {
+                (metadata.img_width, metadata.img_height)
+            }
+            _ => (1, 1),
+        };
+        let header = ui.theme().control_height;
+        let bounds = viewer.view.viewport(dimensions, ui.window_size(), header);
+        ui.dialog(key)
+            .w(bounds.0 + 2. * PREVIEW_PADDING)
+            .panel(|style| style.p(PREVIEW_PADDING).gap(PREVIEW_GAP))
+            .children(|ui| {
+                let close = ui.row().w_fill().h(header).items_center().children(|ui| {
+                    ui.text(format_args!("评论图片  {} / {count}", viewer.index + 1))
+                        .font_semibold();
+                    ui.spacer();
+                    tooltip::button(ui, "关闭图片预览", IconName::Close, |b| b.response()).clicked()
                 });
-            if closed {
-                ui.close_dialog(key);
-                return;
-            }
-            if ui.shortcut_pressed(Shortcut::new('k')) {
-                group = self.picture_groups(viewer.id).previous;
-            } else if ui.shortcut_pressed(Shortcut::new('j')) {
-                group = self.picture_groups(viewer.id).next;
-            } else if count > 1 && ui.shortcut_pressed(Shortcut::new('h')) {
-                next = Some((viewer.index + count - 1) % count);
-            } else if count > 1 && ui.shortcut_pressed(Shortcut::new('l')) {
-                next = Some((viewer.index + 1) % count);
-            }
-            if !viewer.copy.is_pending()
-                && ui.shortcut_pressed(Shortcut::command('c'))
-                && let Some(Ok(picture)) = &image
-            {
-                let bitmap = picture.original.clone();
-                viewer
-                    .copy
-                    .start(ui, image_work(move || ClipboardImage::from_bitmap(&bitmap)));
-                ui.request_repaint();
-            }
-        });
+                ui.column()
+                    .size(bounds.0, bounds.1)
+                    .center()
+                    .children(|ui| match &image {
+                        Some(Ok(picture)) => {
+                            ui.key((viewer.id, viewer.index), |ui| {
+                                viewer.view.show(ui, picture, bounds);
+                            });
+                        }
+                        None => {
+                            if let Some(src) = &viewer.source
+                                && let Some(Ok(tile)) = covers.picture(src)
+                            {
+                                let (width, height) = fit_picture(tile.size(), bounds);
+                                ui.image(tile).size(width, height).alt("评论图片预览");
+                            } else {
+                                ui.text("正在加载预览…").muted();
+                            }
+                        }
+                        Some(Err(())) => {
+                            ui.text("图片加载失败").text_sm();
+                            if let Some(src) = &viewer.source
+                                && ui.button("重新加载原图").small().clicked()
+                            {
+                                covers.retry_picture(ui, src);
+                            }
+                        }
+                    });
+                if close {
+                    ui.close_dialog(key);
+                    return;
+                }
+                if ui.shortcut_pressed(Shortcut::new('k')) {
+                    group = self.picture_groups(viewer.id).previous;
+                } else if ui.shortcut_pressed(Shortcut::new('j')) {
+                    group = self.picture_groups(viewer.id).next;
+                } else if count > 1 && ui.shortcut_pressed(Shortcut::new('h')) {
+                    next = Some((viewer.index + count - 1) % count);
+                } else if count > 1 && ui.shortcut_pressed(Shortcut::new('l')) {
+                    next = Some((viewer.index + 1) % count);
+                }
+                if ui.shortcut_pressed(Shortcut::command('c')) {
+                    match image {
+                        Some(Ok(picture)) => {
+                            let gif = viewer
+                                .source
+                                .as_deref()
+                                .and_then(|src| covers.picture_gif(src));
+                            copy = Some(Event::CopyPicture {
+                                bitmap: picture.original,
+                                gif,
+                            });
+                        }
+                        Some(Err(())) => {
+                            ui.toast("原图加载失败，请重新加载后再复制").danger();
+                        }
+                        None => {
+                            ui.toast("原图加载中，请稍后再复制");
+                        }
+                    }
+                }
+            });
         if !ui.is_dialog_open(key) {
             ui.request_repaint();
-            return;
-        }
-        if let Some((row, id)) = group {
+        } else if let Some((row, id)) = group {
             self.active_mut().view.selected = Some(row);
             self.restore = Some((row, 0.0));
             self.show_picture(id, 0);
             ui.request_repaint();
-            return;
-        }
-        if let Some(index) = next {
+        } else if let Some(index) = next {
             self.show_picture(viewer.id, index);
             ui.request_repaint();
-            return;
+        } else {
+            self.viewer = Some(viewer);
         }
-        if let Some(result) = viewer.copy.poll() {
-            if let Some(image) = result {
-                if clipboard_available(ui) {
-                    ui.copy_image(image);
-                    ui.toast("已请求复制预览图");
-                }
-            } else {
-                ui.toast("图片复制失败").danger();
-            }
-        }
-        self.viewer = Some(viewer);
+        copy
     }
 
     fn draft_editor(&mut self, ui: &mut Ui<'_>) -> (cpui::Response, bool) {
@@ -1845,7 +2437,8 @@ impl Comments {
 
     fn composer(&mut self, ui: &mut Ui<'_>, client: &Arc<Client>) {
         let sending = self.post.is_pending();
-        ui.key(("composer", self.active().view.parent), |ui| {
+        let view = &self.active().view;
+        ui.key(("composer", view.parent, view.draft_parent), |ui| {
             ui.column().w_fill().px(16).py(12).gap(8).children(|ui| {
                 let theme = ui.theme();
                 let (input, enter) = ui.with_theme(
@@ -1909,7 +2502,21 @@ impl Comments {
                                 counter.muted();
                             }
                         }
-                        ui.spacer();
+                        if count > 0
+                            && let Some(target) = reply
+                            && target.parent != feed.view.parent
+                            && let Some(parent) = self.comment(target.parent)
+                            && !parent.member.uname.is_empty()
+                        {
+                            ui.column().min_w(0).w_fill().children(|ui| {
+                                ui.text(format!("回复 @{}", parent.member.uname))
+                                    .text_size(12)
+                                    .muted()
+                                    .truncate();
+                            });
+                        } else {
+                            ui.spacer();
+                        }
                         let label = if reply.is_some() { "回复" } else { "发布" };
                         let button = cpui::Theme {
                             font_size_sm: 14.,
@@ -1937,7 +2544,8 @@ impl Comments {
                     let aid = self.aid;
                     let message = message.to_owned();
                     self.post.request(ui, client, |client| async move {
-                        client.add_comment(aid, &message, reply).await
+                        let submitted = client.add_comment(aid, &message, reply).await?;
+                        Ok((reply, submitted))
                     });
                     ui.request_repaint();
                 }
@@ -2037,7 +2645,11 @@ mod tests {
         comments.roots.load = pending;
         assert!(comments.refreshing());
         assert!(!comments.roots.poll());
-        assert!(first.send(Ok(page(2, vec![comment(1, 0)]))).is_ok());
+        assert!(
+            first
+                .send(Ok(LoadedPage::Numbered(page(2, vec![comment(1, 0)]))))
+                .is_ok()
+        );
         assert!(comments.roots.poll());
         assert!(!comments.roots.poll());
         assert_eq!(comments.roots.page, 1);
@@ -2047,7 +2659,10 @@ mod tests {
         let (next, pending) = ApiAction::controlled();
         comments.roots.load = pending;
         comments.reload();
-        assert!(next.send(Ok(page(2, vec![comment(2, 0)]))).is_err());
+        assert!(
+            next.send(Ok(LoadedPage::Numbered(page(2, vec![comment(2, 0)]))))
+                .is_err()
+        );
         assert!(!comments.roots.poll());
         assert!(comments.roots.order.is_empty());
         assert_eq!(comments.roots.page, 0);
@@ -2187,7 +2802,8 @@ mod tests {
                 illustrated(14, 12),
             ],
         ));
-        assert_eq!(comments.picture_groups(12).next, Some((2, 13)));
+        assert_eq!(comments.picture_groups(12).next, Some((2, 14)));
+        assert_eq!(comments.picture_groups(14).next, Some((3, 13)));
         comments.open(12, (1, 0.0));
         let group = comments.picture_groups(12);
         assert_eq!(group.previous, Some((0, 10)));
@@ -2225,6 +2841,7 @@ mod tests {
             self.comments.card(
                 ui,
                 &self.root,
+                0,
                 &mut CardContext {
                     interactive: true,
                     covers: &mut self.covers,
@@ -2241,6 +2858,34 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    fn copying_a_comment_from_the_menu_requests_feedback() -> anyhow::Result<()> {
+        let mut root = comment(1, 0);
+        root.content.message = "原始评论内容\n".into();
+        let mut app = CardFixture::new(root)?;
+        let mut ctx = cpui::Context::new(cpui::Theme {
+            motion: 0.,
+            ..crate::theme()
+        });
+        let mut screen = cpui::Offscreen::new(420., 320., 1.)?;
+        ctx.frame(&mut screen, &mut app);
+        let message = app.root.content.message.clone();
+        let body = ctx
+            .accessibility()
+            .nodes
+            .into_iter()
+            .find(|(_, node)| node.value() == Some(message.trim_end()))
+            .and_then(|(_, node)| node.bounds())
+            .ok_or_else(|| anyhow::anyhow!("missing comment body"))?;
+        ctx.input.pointer = Some(((body.x0 + 4.) as f32, (body.y0 + 4.) as f32));
+        ctx.input.secondary = true;
+        ctx.frame(&mut screen, &mut app);
+        let output = crate::tests::click_label(&mut ctx, &mut screen, &mut app, "复制评论")?;
+        assert_eq!(output.clipboard, Some(message));
+        assert!(output.copy_id.is_some());
+        Ok(())
     }
 
     #[test]
@@ -2342,7 +2987,8 @@ mod tests {
                 assert!(badge.y0 >= body.y1);
             }
             if expandable {
-                assert!(bounds("1 条回复")?.y0 >= body.y1);
+                let button = bounds("至少 1 条回复")?;
+                assert!(button.y0 < user.y1 && button.y1 > user.y0);
             }
         }
         Ok(())
@@ -2440,6 +3086,90 @@ mod tests {
     }
 
     #[test]
+    fn changing_reply_counts_keeps_the_button_and_following_comment_in_place() -> anyhow::Result<()>
+    {
+        for (width, scale) in [(224., 1.), (340., 1.75), (480., 1.)] {
+            let mut root = comment(10, 0);
+            root.rcount = 50;
+            let mut first = comment(11, 10);
+            first.member.uname = "第一位用户".into();
+            first.member.level_info.current_level = 6;
+            first.up_action.like = true;
+            first.content.message = "正文位置保持不变".into();
+            first.reply_control.time_desc = "昨天".into();
+            let mut second = comment(12, 10);
+            second.member.uname = "第二位用户".into();
+            root.replies = Some(vec![first, second]);
+            let mut comments = Comments::default();
+            comments.roots.append(page(1, vec![root]));
+            let mut app = CommentList(
+                comments,
+                Arc::new(Client::with_data_dir(None)?),
+                Covers::new()?,
+            );
+            let mut ctx = cpui::Context::new(crate::theme());
+            let mut screen =
+                cpui::Offscreen::with_fonts(width, 520., scale, &crate::options(true).fonts)?;
+            let mut previous = None;
+            let mut now = std::time::Instant::now();
+            for (count, text, label) in [
+                (ReplyCount::Unknown, "", "查看回复"),
+                (ReplyCount::AtLeast(12), "12+", "至少 12 条回复"),
+                (ReplyCount::Exact(18), "18", "18 条回复"),
+                (ReplyCount::AtLeast(123), "123+", "至少 123 条回复"),
+                (ReplyCount::Exact(12345), "12345", "12345 条回复"),
+                (ReplyCount::Exact(0), "", "进入讨论"),
+            ] {
+                assert_eq!(count.labels().0, text);
+                ctx.input.time = Some(now);
+                ctx.input.pointer = None;
+                app.0.preview_counts.insert(11, count);
+                for _ in 0..3 {
+                    ctx.frame(&mut screen, &mut app);
+                }
+                let nodes = ctx.accessibility().nodes;
+                let bounds = |text: &str| {
+                    nodes
+                        .iter()
+                        .find(|(_, n)| n.value() == Some(text) || n.label() == Some(text))
+                        .and_then(|(_, n)| n.bounds())
+                        .ok_or_else(|| anyhow::anyhow!("missing {text}"))
+                };
+                let user = bounds("第一位用户")?;
+                let button = bounds(label)?;
+                assert!(button.x0 >= user.x1 && button.x1 <= f64::from(width));
+                assert!(button.y0 < user.y1 && button.y1 > user.y0);
+                let positions = [
+                    button.x1,
+                    button.y0,
+                    bounds("正文位置保持不变")?.y0,
+                    bounds(AUTHOR_LIKE)?.y0,
+                    bounds("第二位用户")?.y0,
+                ];
+                if let Some(before) = previous.replace(positions) {
+                    assert_eq!(before, positions, "{width} {label}");
+                }
+                ctx.input.pointer = Some((
+                    ((button.x0 + button.x1) / 2.) as f32,
+                    ((button.y0 + button.y1) / 2.) as f32,
+                ));
+                for _ in 0..3 {
+                    now += Duration::from_millis(300);
+                    ctx.input.time = Some(now);
+                    ctx.frame(&mut screen, &mut app);
+                }
+                assert!(
+                    !ctx.accessibility()
+                        .nodes
+                        .iter()
+                        .any(|(_, n)| n.role() == cpui::accesskit::Role::Tooltip)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn every_comment_has_one_discussion_entry_even_without_replies() -> anyhow::Result<()> {
         let mut root = comment(1, 0);
         root.replies = Some(vec![comment(2, 1), comment(3, 1)]);
@@ -2458,7 +3188,8 @@ mod tests {
             };
             assert_eq!(count("回复"), 0);
             assert_eq!(count("展开回复"), 0);
-            assert_eq!(count("进入讨论"), 2);
+            assert_eq!(count("进入讨论"), if total == 2 { 2 } else { 0 });
+            assert_eq!(count("查看回复"), if total == 2 { 0 } else { 2 });
             assert_eq!(count("0 条回复"), 0);
             assert_eq!(count(&format!("{total} 条回复")), 1);
         }
@@ -2467,8 +3198,241 @@ mod tests {
 
     struct CommentList(Comments, Arc<Client>, Covers);
 
+    fn preview_thread() -> Comments {
+        let mut comments = Comments::default();
+        let mut root = comment(10, 0);
+        root.rcount = 100;
+        let mut first = comment(11, 10);
+        first.dialog = 11;
+        first.content.message = "第一条预览".into();
+        let mut second = comment(12, 11);
+        second.dialog = 11;
+        second.content.message = "第二条预览".into();
+        root.replies = Some(vec![first, second]);
+        comments.roots.append(page(1, vec![root]));
+        comments
+    }
+
     #[test]
-    fn preview_chevron_enters_the_discussion_without_a_reply_menu() -> anyhow::Result<()> {
+    fn fallback_reuses_the_numbered_lookup_without_skipping_the_second_page() {
+        let mut comments = preview_thread();
+        let (tx, pending) = ApiAction::controlled();
+        comments.lookup = Some(ReplyLookup {
+            root: 10,
+            request: PageRequest::Number(1),
+            load: pending,
+        });
+        comments.open(11, (0, 0.));
+        assert!(comments.lookup.is_some());
+        comments.active_mut().append_dialog(11, 0, None);
+        comments.adopt_lookup();
+        assert!(comments.lookup.is_none());
+        assert_eq!(comments.active_mut().take_request(false), None);
+        assert!(
+            tx.send(Ok(LoadedPage::Numbered(page(
+                40,
+                vec![comment(11, 10), comment(12, 11)]
+            ))))
+            .is_ok()
+        );
+        assert!(comments.active_mut().poll());
+        assert_eq!(comments.active().next_page(), Some(PageRequest::Number(2)));
+        comments.back();
+        assert_eq!(comments.roots.items[&10].rcount, 40);
+    }
+
+    #[test]
+    fn cached_dialog_ids_and_direct_counts_survive_repeated_previews() {
+        let mut comments = preview_thread();
+        comments.update_comment(12, |c| c.dialog = 0);
+        let mut cached = Feed::thread(&comments.roots.items[&10], 10);
+        cached.append_dialog(
+            11,
+            0,
+            Some(CommentDialogPage {
+                replies: vec![comment(12, 11), comment(12, 11), comment(13, 12)],
+                next_floor: Some(91),
+            }),
+        );
+        comments.remember(cached);
+        let mut preview = comment(12, 11);
+        preview.rcount = 900;
+        let root = &comments.roots.items[&10];
+        assert_eq!(
+            comments.reply_count(root, &root.replies()[0]),
+            ReplyCount::AtLeast(1)
+        );
+        assert_eq!(comments.reply_count(root, &preview), ReplyCount::AtLeast(1));
+        assert_eq!(comments.lookup_request(12), None);
+        comments.open(12, (0, 0.));
+        assert_eq!(
+            comments.active().next_page(),
+            Some(PageRequest::Dialog {
+                id: 11,
+                min_floor: 91
+            })
+        );
+        comments.back();
+        for i in 0..RECENT_THREADS {
+            comments.remember(Feed::thread(&comment(20 + i as u64, 0), 20 + i as u64));
+        }
+        assert!(comments.cached_thread(10).is_none());
+        assert_eq!(
+            comments.reply_count(&comments.roots.items[&10], &preview),
+            ReplyCount::AtLeast(1)
+        );
+        comments.reload();
+        assert!(comments.recent.is_empty());
+        assert!(comments.preview_counts.is_empty());
+    }
+
+    #[test]
+    fn hovering_a_preview_waits_for_a_stable_target_and_shares_the_result() -> anyhow::Result<()> {
+        let mut app = CommentList(
+            preview_thread(),
+            Arc::new(Client::with_data_dir(None)?),
+            Covers::new()?,
+        );
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(340., 560., 1.)?;
+        let start = std::time::Instant::now();
+        for _ in 0..3 {
+            ctx.input.time = Some(start);
+            ctx.frame(&mut screen, &mut app);
+        }
+        let point = |text: &str| -> anyhow::Result<_> {
+            let bounds = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .find(|(_, node)| node.value() == Some(text))
+                .and_then(|(_, node)| node.bounds())
+                .ok_or_else(|| anyhow::anyhow!("missing {text}"))?;
+            Ok(((bounds.x0 + 3.) as f32, (bounds.y0 + 3.) as f32))
+        };
+        let first = point("第一条预览")?;
+        let second = point("第二条预览")?;
+        for (ms, pointer, scroll) in [
+            (10, first, 0.),
+            (509, first, 0.),
+            (510, second, 0.),
+            (900, second, 12.),
+            (910, second, 0.),
+            (1399, second, 0.),
+            (1400, second, 0.),
+        ] {
+            ctx.input.time = Some(start + Duration::from_millis(ms));
+            ctx.input.pointer = Some(pointer);
+            ctx.input.scroll = scroll;
+            ctx.frame(&mut screen, &mut app);
+            assert_eq!(app.0.lookup.is_some(), ms == 1400, "at {ms} ms");
+        }
+        let lookup = app
+            .0
+            .lookup
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing lookup"))?;
+        assert_eq!(
+            lookup.request,
+            PageRequest::Dialog {
+                id: 11,
+                min_floor: 0
+            }
+        );
+        let (tx, pending) = ApiAction::controlled();
+        lookup.load = pending;
+        assert!(
+            tx.send(Ok(LoadedPage::Dialog {
+                id: 11,
+                min_floor: 0,
+                page: Some(CommentDialogPage {
+                    replies: vec![comment(12, 11), comment(13, 12), comment(14, 11)],
+                    next_floor: None,
+                }),
+            }))
+            .is_ok()
+        );
+        app.0.poll_lookup();
+        ctx.frame(&mut screen, &mut app);
+        for label in ["2 条回复", "1 条回复"] {
+            assert!(
+                ctx.accessibility()
+                    .nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some(label))
+            );
+        }
+        app.0.open(12, (0, 0.));
+        assert_eq!(app.0.active().visible(), &[13]);
+        assert_eq!(app.0.active().next_page(), None);
+        app.0.back();
+        app.0.open(11, (0, 0.));
+        assert_eq!(app.0.active().visible(), &[12, 14]);
+        assert_eq!(app.0.active().next_page(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn keyboard_dwell_transfers_the_running_lookup_when_opening_the_reply() -> anyhow::Result<()> {
+        let mut comments = preview_thread();
+        comments.open(10, (0, 0.));
+        let mut child = comment(11, 10);
+        child.dialog = 11;
+        comments
+            .active_mut()
+            .append(page(100, vec![child, comment(12, 11)]));
+        let mut app = CommentList(
+            comments,
+            Arc::new(Client::with_data_dir(None)?),
+            Covers::new()?,
+        );
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(340., 560., 1.)?;
+        let start = std::time::Instant::now();
+        for ms in [0, 1, 2, 10, 12, 509, 510] {
+            ctx.input.time = Some(start + Duration::from_millis(ms));
+            if ms == 10 {
+                ctx.input.push_shortcut(Shortcut::new('j'));
+            }
+            ctx.frame(&mut screen, &mut app);
+            assert_eq!(app.0.lookup.is_some(), ms == 510, "at {ms} ms");
+        }
+        let (tx, pending) = ApiAction::controlled();
+        app.0
+            .lookup
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing lookup"))?
+            .load = pending;
+        app.0.open(11, (1, 0.));
+        assert!(app.0.lookup.is_none());
+        assert!(app.0.active().load.is_pending());
+        assert_eq!(app.0.active_mut().take_request(false), None);
+        assert!(
+            tx.send(Ok(LoadedPage::Dialog {
+                id: 11,
+                min_floor: 0,
+                page: Some(CommentDialogPage {
+                    replies: vec![comment(12, 11), comment(13, 11)],
+                    next_floor: Some(91),
+                }),
+            }))
+            .is_ok()
+        );
+        assert!(app.0.active_mut().poll());
+        assert_eq!(app.0.active().visible(), &[12, 13]);
+        assert_eq!(
+            app.0.active().next_page(),
+            Some(PageRequest::Dialog {
+                id: 11,
+                min_floor: 91
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preview_with_unknown_count_enters_the_discussion_without_a_reply_menu() -> anyhow::Result<()>
+    {
         let mut root = comment(10, 0);
         root.rcount = 3;
         let mut child = comment(11, 10);
@@ -2490,7 +3454,7 @@ mod tests {
         for _ in 0..3 {
             ctx.frame(&mut screen, &mut app);
         }
-        crate::tests::click_label(&mut ctx, &mut screen, &mut app, "进入讨论")?;
+        crate::tests::click_label(&mut ctx, &mut screen, &mut app, "查看回复")?;
         for _ in 0..3 {
             ctx.frame(&mut screen, &mut app);
         }
@@ -2782,6 +3746,172 @@ mod tests {
     }
 
     #[test]
+    fn continuous_replies_are_readable_in_one_view_and_continue_at_eight() -> anyhow::Result<()> {
+        let mut comments = Comments::default();
+        comments.roots.append(page(1, vec![comment(10, 0)]));
+        comments.open(10, (0, 0.));
+        let mut replies: Vec<_> = (11..=20)
+            .map(|id| {
+                let mut reply = comment(id, id - 1);
+                reply.member.uname = format!("作者{id}");
+                reply.content.message = format!("内容{id}");
+                reply
+            })
+            .collect();
+        replies.extend([comment(21, 10), comment(22, 21), comment(23, 21)]);
+        comments.active_mut().append(page(13, replies));
+        assert_eq!(comments.active().visible(), &[11, 21]);
+        assert!(comments.active().rows().eq((10..=18).chain([21])));
+        let mut app = CommentList(
+            comments,
+            Arc::new(Client::with_data_dir(None)?),
+            Covers::new()?,
+        );
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(340., 1560., 1.)?;
+        for _ in 0..4 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        let nodes = ctx.accessibility().nodes;
+        let bounds = |value: &str| {
+            nodes
+                .iter()
+                .find(|(_, n)| n.value() == Some(value))
+                .and_then(|(_, node)| node.bounds())
+                .ok_or_else(|| anyhow::anyhow!("missing {value}"))
+        };
+        assert!(bounds("回复 @作者11")?.y0 < bounds("内容12")?.y0);
+        assert!(bounds("内容11")?.x0 < bounds("内容12")?.x0);
+        assert_eq!(bounds("内容12")?.x0, bounds("内容18")?.x0);
+        assert!(bounds("内容19").is_err());
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|(_, n)| n.label() == Some("1 条回复"))
+                .count(),
+            CHAIN_LIMIT
+        );
+        let mut key = |app: &mut CommentList, key: char| {
+            ctx.input.push_shortcut(Shortcut::new(key));
+            ctx.frame(&mut screen, app);
+            ctx.frame(&mut screen, app);
+            app.0.active().selected_id()
+        };
+        for id in 11..=18 {
+            assert_eq!(key(&mut app, 'j'), Some(id));
+        }
+        assert_eq!(key(&mut app, 'l'), Some(18));
+        assert!(app.0.active().rows().eq([10, 18, 19, 20]));
+        assert_eq!(key(&mut app, 'j'), Some(19));
+        assert_eq!(key(&mut app, 'h'), Some(18));
+        assert_eq!(key(&mut app, 'j'), Some(21));
+        assert_eq!(key(&mut app, 'l'), Some(21));
+        assert!(app.0.active().rows().eq([10, 21, 22, 23]));
+        assert_eq!(key(&mut app, 'b'), Some(21));
+        assert_eq!(key(&mut app, 'k'), Some(18));
+        assert_eq!(key(&mut app, 'b'), Some(10));
+        assert!(app.0.thread.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn arrival_of_a_fork_keeps_anchors_and_preserves_the_selected_reply_draft() {
+        let mut comments = Comments::default();
+        comments.roots.append(page(1, vec![comment(10, 0)]));
+        comments.open(10, (0, 0.));
+        let thread = comments.active_mut();
+        thread.append(page(
+            8,
+            vec![comment(11, 10), comment(12, 11), comment(15, 10)],
+        ));
+        thread.step(0, 3);
+        thread.view.position = (3, 7.);
+        thread.append(page(8, vec![comment(13, 12), comment(14, 13)]));
+        assert_eq!(thread.selected_id(), Some(15));
+        assert_eq!(thread.view.position, (5, 7.));
+        thread.step(0, -1);
+        comments.focus_composer();
+        let thread = comments.active_mut();
+        assert_eq!(
+            thread.reply_to(),
+            Some(CommentReply {
+                root: 10,
+                parent: 14
+            })
+        );
+        thread.view.draft = "给最后一位".into();
+        thread.append(page(8, vec![comment(16, 12)]));
+        assert!(thread.rows().eq([10, 11, 12, 15]));
+        assert_eq!(thread.selected_id(), Some(12));
+        assert_eq!(thread.view.position, (3, 7.));
+        assert_eq!(thread.reply_to().map(|target| target.parent), Some(14));
+        comments.focus_composer();
+        let thread = comments.active_mut();
+        assert!(thread.view.draft.is_empty());
+        assert_eq!(thread.reply_to().map(|target| target.parent), Some(12));
+        thread.view.draft = "回复分支".into();
+        comments.open(12, (2, 0.));
+        comments.active_mut().step(0, 2);
+        comments.focus_composer();
+        assert_eq!(comments.active().view.draft, "给最后一位");
+        comments.back();
+        assert!(!comments.apply_posted_reply(14, Some(comment(17, 14))));
+        let thread = comments.active();
+        assert_eq!(thread.children[&14], [17]);
+        assert_eq!(thread.view.draft, "回复分支");
+        assert_eq!(thread.items[&14].rcount, 1);
+        assert_eq!(thread.visible(), &[11, 15]);
+    }
+
+    #[test]
+    fn a_late_dialog_parent_attaches_its_chain_only_once() {
+        let mut thread = Feed::thread(&comment(10, 0), 10);
+        thread.append(page(2, vec![comment(11, 10), comment(13, 12)]));
+        assert!(thread.rows().eq([10, 11, 13]));
+        thread.append_dialog(
+            11,
+            0,
+            Some(CommentDialogPage {
+                replies: vec![comment(12, 11)],
+                next_floor: None,
+            }),
+        );
+        assert!(thread.rows().eq([10, 11, 12, 13]));
+        assert_eq!(thread.visible(), &[11]);
+    }
+
+    #[test]
+    fn replying_to_the_root_from_a_finished_dialog_refreshes_the_root_page() {
+        let mut comments = preview_thread();
+        comments.open(11, (0, 0.));
+        let thread = comments.active_mut();
+        thread.append_dialog(
+            11,
+            0,
+            Some(CommentDialogPage {
+                replies: vec![comment(12, 11)],
+                next_floor: None,
+            }),
+        );
+        thread.step(0, -1);
+        comments.focus_composer();
+        assert_eq!(
+            comments.active().reply_to(),
+            Some(CommentReply {
+                root: 10,
+                parent: 10
+            })
+        );
+        assert!(!comments.apply_posted_reply(10, None));
+        assert_eq!(
+            comments.lookup.as_ref().map(|l| l.request),
+            Some(PageRequest::Number(1))
+        );
+        assert_eq!(comments.active().next_page(), None);
+        assert_eq!(comments.active().view.parent, 11);
+    }
+
+    #[test]
     fn expanding_a_reply_shows_the_original_comment_above_the_branch() -> anyhow::Result<()> {
         let message = |id, parent, text: &str| {
             let mut c = comment(id, parent);
@@ -2868,6 +3998,37 @@ mod tests {
             .and_then(|(_, node)| node.bounds())
             .ok_or_else(|| anyhow::anyhow!("missing selected reply"))?;
         assert!(reply.y0 >= 0. && reply.y1 <= 260., "{reply:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn scrolling_toward_the_end_arms_one_more_reply_batch() -> anyhow::Result<()> {
+        let mut comments = Comments::default();
+        comments.roots.append(page(1, vec![comment(10, 0)]));
+        comments.open(10, (0, 0.));
+        comments
+            .active_mut()
+            .append(page(80, (11..=30).map(|id| comment(id, 10)).collect()));
+        let mut app = CommentList(
+            comments,
+            Arc::new(Client::with_data_dir(None)?),
+            Covers::new()?,
+        );
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(340., 320., 1.)?;
+        for _ in 0..4 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        assert_eq!(app.0.active_mut().take_request(false), None);
+        ctx.input.pointer = Some((110., 120.));
+        ctx.input.scroll = 5000.;
+        for _ in 0..6 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        let thread = app.0.active_mut();
+        assert_eq!(thread.view.target, 20 + REPLY_BATCH);
+        assert_eq!(thread.take_request(false), Some(PageRequest::Number(2)));
+        assert!(!thread.can_prefetch());
         Ok(())
     }
 
@@ -3113,7 +4274,7 @@ mod tests {
         comments.active_mut().append(page(3, vec![comment(11, 10)]));
         comments.open(11, (1, 0.));
         let reply = comment(14, 11);
-        assert!(!comments.apply_posted_reply(Some(reply.clone())));
+        assert!(!comments.apply_posted_reply(11, Some(reply.clone())));
         assert!(comments.active().rows().eq([10, 11, 14]));
         assert_eq!(comments.active().page, 1);
         assert!(comments.active().more);
@@ -3138,7 +4299,7 @@ mod tests {
         comments.active_mut().append(page(2, vec![comment(12, 10)]));
         comments.open(12, (1, 8.));
         comments.active_mut().view.draft = "第一条回复".into();
-        assert!(comments.apply_posted_reply(None));
+        assert!(comments.apply_posted_reply(12, None));
         let feed = comments.active_mut();
         assert_eq!(feed.page, 1);
         assert_eq!(feed.total, 3);
@@ -3229,19 +4390,23 @@ mod tests {
         Ok(())
     }
 
+    struct PictureDialog(Comments, Covers, Option<Event>);
+
+    impl cpui::App for PictureDialog {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if self.0.viewer.is_some() && !self.0.preview_open(ui) {
+                ui.open_dialog(("comment-picture", self.0.aid));
+            }
+            if let Some(event) = self.0.preview(ui, &mut self.1) {
+                self.2 = Some(event);
+            }
+        }
+    }
+
     #[test]
     fn picture_dialog_fits_the_original_across_window_sizes_and_display_scales()
     -> anyhow::Result<()> {
-        struct Gallery(Comments, Covers);
-        impl cpui::App for Gallery {
-            fn ui(&mut self, ui: &mut Ui<'_>) {
-                if self.0.viewer.is_some() && !self.0.preview_open(ui) {
-                    ui.open_dialog(("comment-picture", self.0.aid));
-                }
-                self.0.preview(ui, &mut self.1);
-            }
-        }
-        let mut app = Gallery(Comments::default(), Covers::new()?);
+        let mut app = PictureDialog(Comments::default(), Covers::new()?, None);
         let mut root = comment(1, 0);
         let metadata = picture(320, 180);
         let src = picture_source(&metadata).ok_or_else(|| anyhow::anyhow!("invalid source"))?;
@@ -3497,14 +4662,43 @@ mod tests {
     }
 
     #[test]
-    fn original_picture_clipboard_round_trip() -> anyhow::Result<()> {
+    fn copying_the_original_survives_switching_and_closing_the_preview() -> anyhow::Result<()> {
+        let mut covers = Covers::new()?;
+        let mut comments = Comments::fixture(&mut covers)?;
+        let second = CommentPicture {
+            img_src: "https://example.invalid/second.png".into(),
+            ..Default::default()
+        };
         let bitmap = Bitmap::from_rgba(2, 1, vec![0, 0, 255, 255, 32, 64, 128, 128])
             .ok_or_else(|| anyhow::anyhow!("invalid fixture"))?;
-        let image = ClipboardImage::from_bitmap(&bitmap)
-            .ok_or_else(|| anyhow::anyhow!("PNG encoding failed"))?;
-        let (decoded, _) = crate::covers::decode_picture(image.png())
-            .ok_or_else(|| anyhow::anyhow!("PNG decoding failed"))?;
-        assert_eq!(decoded.rgba(), bitmap.rgba());
+        covers.seed_picture(&second.img_src, bitmap.clone());
+        let root = comments
+            .roots
+            .items
+            .get_mut(&1)
+            .ok_or_else(|| anyhow::anyhow!("missing comment"))?;
+        root.content.pictures.push(second);
+        comments.show_picture(1, 1);
+        let mut app = PictureDialog(comments, covers, None);
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(720., 440., 1.)?;
+        ctx.frame(&mut screen, &mut app);
+        ctx.input.push_shortcut(Shortcut::command('c'));
+        ctx.frame(&mut screen, &mut app);
+        ctx.input.push_shortcut(Shortcut::new('h'));
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.0.viewer.as_ref().map(|v| v.index), Some(0));
+        ctx.input.push_shortcut(Shortcut::new('b'));
+        ctx.frame(&mut screen, &mut app);
+        assert!(app.0.viewer.is_none());
+        let Some(Event::CopyPicture {
+            bitmap: copied,
+            gif: None,
+        }) = app.2
+        else {
+            anyhow::bail!("missing static picture")
+        };
+        assert_eq!(copied.rgba(), bitmap.rgba());
         Ok(())
     }
 
@@ -3617,6 +4811,188 @@ mod tests {
     }
 
     #[test]
+    fn root_comment_count_includes_replies_but_paging_does_not() {
+        let mut roots = Feed::default();
+        let mut first = page(1, vec![comment(10, 0)]);
+        first.page.acount = 500;
+        roots.append(first);
+        assert_eq!(roots.total, 500);
+        assert_eq!(roots.next_page(), None);
+    }
+
+    #[test]
+    fn reply_batches_count_direct_children_and_keep_whole_pages() {
+        let mut thread = Feed::thread(&comment(10, 0), 10);
+        assert_eq!(thread.take_request(false), Some(PageRequest::Number(1)));
+        let replies = (11..=30)
+            .map(|id| comment(id, if id <= 12 { 10 } else { 11 }))
+            .collect();
+        thread.append(page(100, replies));
+        assert_eq!(thread.visible(), &[11, 12]);
+        assert_eq!(thread.take_request(false), Some(PageRequest::Number(2)));
+        thread.append(page(100, (31..=50).map(|id| comment(id, 10)).collect()));
+        assert_eq!(thread.visible().len(), 22);
+        assert_eq!(thread.take_request(false), None);
+        assert!(thread.can_prefetch());
+        thread.switch(Discussion::new(10, 11));
+        assert_eq!(thread.visible().len(), 18);
+        assert_eq!(thread.take_request(false), None);
+    }
+
+    #[test]
+    fn sparse_branches_stop_at_the_budget_duplicates_or_errors_and_allow_retry() {
+        let mut thread = Feed::thread(&comment(10, 0), 11);
+        for number in 1..=REPLY_PAGE_BUDGET {
+            assert_eq!(
+                thread.take_request(false),
+                Some(PageRequest::Number(number.into()))
+            );
+            thread.append(page(500, vec![comment(20 + u64::from(number), 10)]));
+        }
+        assert!(thread.visible().is_empty());
+        assert_eq!(thread.take_request(false), None);
+        assert!(!thread.can_prefetch());
+        assert_eq!(thread.take_request(true), Some(PageRequest::Number(4)));
+        thread.append(page(500, vec![comment(21, 10)]));
+        assert_eq!(thread.take_request(false), None);
+        assert_eq!(thread.take_request(true), Some(PageRequest::Number(5)));
+        let (tx, pending) = ApiAction::controlled();
+        thread.load = pending;
+        assert_eq!(thread.take_request(true), None);
+        assert!(
+            tx.send(Err(ApiError::InvalidResponse("fixture".into())))
+                .is_ok()
+        );
+        assert!(!thread.poll());
+        assert_eq!(thread.take_request(false), None);
+        assert_eq!(thread.take_request(true), Some(PageRequest::Number(5)));
+        thread.append(page(0, Vec::new()));
+        assert_eq!(thread.take_request(true), None);
+    }
+
+    #[test]
+    fn a_dialog_shares_replies_but_keeps_its_own_cursor_across_branches() {
+        let mut comments = Comments::default();
+        comments.roots.append(page(1, vec![comment(10, 0)]));
+        comments.open(10, (0, 0.));
+        let mut child = comment(11, 10);
+        child.dialog = 11;
+        comments
+            .active_mut()
+            .append(page(200, vec![child.clone(), comment(12, 11)]));
+        comments.open(11, (1, 9.));
+        comments.set_liked(12, true);
+        let thread = comments.active_mut();
+        let dialog = |min_floor| Some(PageRequest::Dialog { id: 11, min_floor });
+        assert_eq!(thread.take_request(false), dialog(0));
+        thread.append_dialog(
+            11,
+            0,
+            Some(CommentDialogPage {
+                replies: vec![child, comment(12, 11), comment(13, 11), comment(14, 13)],
+                next_floor: Some(121),
+            }),
+        );
+        assert_eq!(thread.visible(), &[12, 13]);
+        assert!(thread.items[&12].liked());
+        assert_eq!(thread.items[&12].dialog, 11);
+        assert_eq!((thread.page, thread.total), (1, 200));
+        comments.open(13, (1, 7.));
+        let thread = comments.active_mut();
+        assert_eq!(thread.visible(), &[14]);
+        assert_eq!(thread.take_request(false), dialog(121));
+        thread.append_dialog(
+            11,
+            121,
+            Some(CommentDialogPage {
+                replies: vec![comment(15, 13), comment(16, 11)],
+                next_floor: None,
+            }),
+        );
+        assert_eq!(thread.visible(), &[14, 15]);
+        assert_eq!(thread.next_page(), None);
+        comments.back();
+        assert_eq!(comments.active().visible(), &[12, 13, 16]);
+        assert_eq!(comments.active().next_page(), None);
+        assert!(comments.apply_posted_reply(11, None));
+        assert_eq!(comments.active_mut().take_request(true), dialog(121));
+        comments.back();
+        assert_eq!(comments.active().visible(), &[11]);
+        assert_eq!(comments.active().next_page(), Some(PageRequest::Number(2)));
+    }
+
+    #[test]
+    fn switching_branches_keeps_a_shared_request_and_resumes_an_unfinished_dialog() {
+        let mut thread = Feed::thread(&comment(10, 0), 10);
+        let mut first = comment(11, 10);
+        first.dialog = 11;
+        let mut second = comment(12, 10);
+        second.dialog = 12;
+        thread.append(page(200, vec![first, second]));
+        thread.switch(Discussion::new(10, 11));
+        thread.append_dialog(
+            11,
+            0,
+            Some(CommentDialogPage {
+                replies: vec![comment(13, 11)],
+                next_floor: Some(81),
+            }),
+        );
+        let (old, pending) = ApiAction::controlled();
+        thread.load = pending;
+        thread.switch(Discussion::new(10, 12));
+        assert!(
+            old.send(Ok(LoadedPage::Dialog {
+                id: 11,
+                min_floor: 81,
+                page: None
+            }))
+            .is_err()
+        );
+        thread.append_dialog(12, 0, None);
+        assert_eq!(thread.next_page(), Some(PageRequest::Number(2)));
+        let (shared, pending) = ApiAction::controlled();
+        thread.load = pending;
+        thread.switch(Discussion::new(10, 10));
+        assert!(
+            shared
+                .send(Ok(LoadedPage::Numbered(page(0, Vec::new()))))
+                .is_ok()
+        );
+        assert!(thread.poll());
+        assert_eq!(thread.next_page(), None);
+        thread.switch(Discussion::new(10, 11));
+        assert_eq!(
+            thread.next_page(),
+            Some(PageRequest::Dialog {
+                id: 11,
+                min_floor: 81
+            })
+        );
+    }
+
+    #[test]
+    fn preview_uses_its_dialog_then_falls_back_to_the_first_numbered_page() {
+        let mut root = comment(10, 0);
+        let mut preview = comment(18, 11);
+        preview.dialog = 11;
+        root.replies = Some(vec![preview]);
+        let mut thread = Feed::thread(&root, 18);
+        assert_eq!(
+            thread.take_request(false),
+            Some(PageRequest::Dialog {
+                id: 11,
+                min_floor: 0
+            })
+        );
+        thread.append_dialog(11, 0, None);
+        assert_eq!(thread.take_request(false), Some(PageRequest::Number(1)));
+        thread.append(page(1, vec![comment(19, 18)]));
+        assert_eq!(thread.visible(), &[19]);
+        assert_eq!(thread.take_request(false), None);
+    }
+
+    #[test]
     fn duplicate_pages_advance_and_empty_pages_stop() {
         let mut feed = Feed::default();
         let mut first = page(0, vec![comment(10, 0)]);
@@ -3646,7 +5022,7 @@ mod tests {
         comments
             .active_mut()
             .append(page(5, vec![child, comment(12, 10), comment(14, 12)]));
-        assert!(comments.active().rows().eq([10, 11, 12]));
+        assert!(comments.active().rows().eq([10, 11, 13, 12, 14]));
         assert_eq!(
             comments.active().reply_to(),
             Some(CommentReply {

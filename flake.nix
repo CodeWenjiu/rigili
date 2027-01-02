@@ -47,9 +47,6 @@
             rustToolchain
             sccache
 
-            # Comment pictures copy through the Wayland clipboard
-            wl-clipboard
-
             # Desktop entry and icon installation
             librsvg
             desktop-file-utils

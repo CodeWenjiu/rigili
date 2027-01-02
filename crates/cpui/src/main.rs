@@ -2,6 +2,7 @@ rigili_macro::mod_prv!(
     account,
     activation,
     back,
+    clipboard,
     comments,
     covers,
     cursor,
@@ -650,6 +651,7 @@ impl App for Desktop {
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
         back::begin(ui);
+        clipboard::feedback(ui);
         if let Some(request) = &mut self.windows.pending
             && let Some(result) = request.poll(ui)
         {

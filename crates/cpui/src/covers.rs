@@ -320,6 +320,16 @@ impl Covers {
             .then_some(Err(()))
     }
 
+    pub(crate) fn picture_gif(&mut self, url: &str) -> Option<Arc<[u8]>> {
+        let cover = self.cache.ready.get(&format!("picture:{url}"))?;
+        if let Some(animation) = &cover.animation {
+            return Some(animation.source.clone());
+        }
+        self.encoded
+            .get(url)
+            .filter(|data| data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a"))
+    }
+
     pub(crate) fn request_picture(&mut self, ui: &Ui<'_>, url: &str) {
         self.load(
             ui,
@@ -1029,9 +1039,18 @@ mod tests {
     use image::{DynamicImage, Rgba, RgbaImage};
 
     fn moving_gif(width: u16, height: u16, repeat: gif::Repeat) -> anyhow::Result<Arc<[u8]>> {
+        gif_bytes(width, height, repeat, &[0, 1])
+    }
+
+    fn gif_bytes(
+        width: u16,
+        height: u16,
+        repeat: gif::Repeat,
+        frames: &[u8],
+    ) -> anyhow::Result<Arc<[u8]>> {
         let mut encoder = gif::Encoder::new(Vec::new(), width, height, &[255, 0, 0, 0, 0, 255])?;
         encoder.set_repeat(repeat)?;
-        for index in [0, 1] {
+        for &index in frames {
             encoder.write_frame(&gif::Frame {
                 width,
                 height,
@@ -1146,7 +1165,7 @@ mod tests {
         let mut app = Gallery(Covers::new()?, None);
         let key = format!("picture:{SRC}");
         let bytes = moving_gif(20, 10, gif::Repeat::Finite(0))?;
-        app.0.encoded.insert_picture(SRC.into(), bytes);
+        app.0.encoded.insert_picture(SRC.into(), bytes.clone());
         let mut ctx = cpui::Context::new(crate::theme());
         let mut screen = cpui::Offscreen::new(80., 20., 1.)?;
         ctx.frame(&mut screen, &mut app);
@@ -1155,6 +1174,11 @@ mod tests {
         ctx.frame(&mut screen, &mut app);
         wait_for_color(&mut app.0, &key, 0x0000ff).await?;
         app.0.encoded.trim(0);
+        assert!(
+            app.0
+                .picture_gif(SRC)
+                .is_some_and(|gif| Arc::ptr_eq(&gif, &bytes))
+        );
         app.1 = Some(Arc::from(SRC));
         ctx.frame(&mut screen, &mut app);
         wait_for_color(&mut app.0, &key, 0xff0000).await?;
@@ -1280,28 +1304,112 @@ mod tests {
 
     const COMMENT_IMAGE: &str = "https://example.invalid/fixture.png";
 
+    struct CommentGallery {
+        comments: crate::comments::Comments,
+        client: Arc<rigili_bilibili::Client>,
+        covers: Covers,
+        event: Option<crate::comments::Event>,
+    }
+
+    impl CommentGallery {
+        fn new() -> anyhow::Result<Self> {
+            let mut covers = Covers::new()?;
+            let comments = crate::comments::Comments::fixture(&mut covers)?;
+            let client = Arc::new(rigili_bilibili::Client::with_data_dir(None)?);
+            client.set_cookies([("DedeUserID".into(), "42".into())]);
+            Ok(Self {
+                comments,
+                client,
+                covers,
+                event: None,
+            })
+        }
+    }
+
+    impl cpui::App for CommentGallery {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.covers.cache.frame += SCROLL_GRACE * 2;
+            ui.column().w(340).h_fill().children(|ui| {
+                if let Some(event) =
+                    self.comments
+                        .ui(ui, &self.client, 7, &mut self.covers, Some(10), true)
+                {
+                    self.event = Some(event);
+                }
+            });
+            self.covers.finish_frame(ui);
+        }
+    }
+
+    #[tokio::test]
+    async fn copying_a_preview_keeps_the_original_gif_after_cache_eviction() -> anyhow::Result<()> {
+        let mut app = CommentGallery::new()?;
+        let bytes = moving_gif(400, 200, gif::Repeat::Infinite)?;
+        let key = format!("picture:{COMMENT_IMAGE}");
+        app.covers.cache.evict(key.clone());
+        app.covers
+            .encoded
+            .insert_picture(COMMENT_IMAGE.into(), bytes.clone());
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(920., 720., 1.)?;
+        for _ in 0..3 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        assert_eq!(app.covers.pending.len(), 1);
+        app.covers.pending[0].job.wait().await;
+        app.covers.poll();
+        app.covers.encoded.trim(0);
+        crate::tests::click_label(&mut ctx, &mut screen, &mut app, "查看评论图片")?;
+        ctx.frame(&mut screen, &mut app);
+        ctx.input.push_shortcut(cpui::Shortcut::command('c'));
+        ctx.frame(&mut screen, &mut app);
+        assert!(app.covers.pending.is_empty());
+        app.covers.close_window(Window::MAIN);
+        assert!(!app.covers.cache.ready.contains_key(&key));
+        let Some(crate::comments::Event::CopyPicture {
+            bitmap,
+            gif: Some(gif),
+        }) = app.event
+        else {
+            anyhow::bail!("missing GIF")
+        };
+        assert_eq!(bitmap.size(), (400, 200));
+        assert!(Arc::ptr_eq(&gif, &bytes));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_frame_gif_copy_reuses_only_resident_original_bytes() -> anyhow::Result<()> {
+        let mut covers = Covers::new()?;
+        let data = gif_bytes(10, 10, gif::Repeat::Infinite, &[0])?;
+        let loaded = load_image(
+            COMMENT_IMAGE,
+            Some(data.clone()),
+            async { panic!("unexpected download") },
+            PICTURE_TILE_EDGE,
+            Kind::Picture(PictureRequest::List),
+        )
+        .await;
+        let key = format!("picture:{COMMENT_IMAGE}");
+        covers.finish(Window::MAIN, key.clone(), PICTURE_TILE_EDGE, loaded, None);
+        assert!(covers.cache.ready[&key].animation.is_none());
+        covers
+            .encoded
+            .insert_picture(COMMENT_IMAGE.into(), data.clone());
+        assert!(
+            covers
+                .picture_gif(COMMENT_IMAGE)
+                .is_some_and(|gif| Arc::ptr_eq(&gif, &data))
+        );
+        covers.encoded.trim(0);
+        assert!(covers.picture_gif(COMMENT_IMAGE).is_none());
+        assert!(covers.pending.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn opened_comment_picture_stays_cached_under_pressure() -> anyhow::Result<()> {
-        struct Gallery {
-            comments: crate::comments::Comments,
-            client: Arc<rigili_bilibili::Client>,
-            covers: Covers,
-        }
-        const SRC: &str = "https://example.invalid/fixture.png";
-        impl cpui::App for Gallery {
-            fn ui(&mut self, ui: &mut Ui<'_>) {
-                self.covers.cache.frame += SCROLL_GRACE * 2;
-                ui.column().w(340).h_fill().children(|ui| {
-                    self.comments
-                        .ui(ui, &self.client, 7, &mut self.covers, Some(10), true);
-                });
-                self.covers.finish_frame(ui);
-            }
-        }
-        let mut covers = Covers::new()?;
-        let comments = crate::comments::Comments::fixture(&mut covers)?;
-        let client = Arc::new(rigili_bilibili::Client::with_data_dir(None)?);
-        client.set_cookies([("DedeUserID".into(), "42".into())]);
+        let mut app = CommentGallery::new()?;
         let mut encoded = Cursor::new(Vec::new());
         DynamicImage::new_rgb8(1750, 1000).write_to(&mut encoded, ImageFormat::Png)?;
         let (tile, full) = decode_picture(encoded.get_ref())
@@ -1309,16 +1417,11 @@ mod tests {
         let full = full.ok_or_else(|| anyhow::anyhow!("lost full resolution"))?;
         assert_eq!(full.for_display((512., 292.), 1.75).size(), (1024, 585));
         assert_eq!(full.for_display((1200., 680.), 1.).size(), (1750, 1000));
-        let key = format!("picture:{SRC}");
-        covers
+        let key = format!("picture:{COMMENT_IMAGE}");
+        app.covers
             .cache
             .finish_picture(key.clone(), tile.clone(), Some(full.clone()), None);
-        assert!(covers.cache.full_bytes > WARM_BYTES);
-        let mut app = Gallery {
-            comments,
-            client,
-            covers,
-        };
+        assert!(app.covers.cache.full_bytes > WARM_BYTES);
         let mut ctx = cpui::Context::new(crate::theme());
         let mut screen = cpui::Offscreen::new(920., 720., 1.)?;
         for _ in 0..3 {
@@ -1343,7 +1446,11 @@ mod tests {
             ctx.input.push_shortcut(cpui::Shortcut::new('b'));
             ctx.frame(&mut screen, &mut app);
             assert!(!app.covers.cache.ready[&key].previewing());
-            assert!(app.covers.picture(SRC).is_some_and(|image| image.is_ok()));
+            assert!(
+                app.covers
+                    .picture(COMMENT_IMAGE)
+                    .is_some_and(|image| image.is_ok())
+            );
         }
         Ok(())
     }
@@ -1383,6 +1490,7 @@ mod tests {
                 .is_some_and(|hit| Arc::ptr_eq(&hit, &bytes))
         );
         let tile = cover.bitmap.clone();
+        assert!(app.0.picture_gif(SRC).is_none());
         ctx.frame(&mut screen, &mut app);
         assert!(app.0.pending.is_empty());
         app.0.cache.frame += Duration::from_millis(1);

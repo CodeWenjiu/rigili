@@ -455,8 +455,7 @@ fn profile_ui(
                         if nav.mid > 0 {
                             ui.text(format_args!("UID {}", nav.mid)).text_sm().muted();
                             if ui.button("复制 UID").small().ghost().clicked() {
-                                ui.copy_text(nav.mid);
-                                ui.toast("已复制 UID").success();
+                                crate::clipboard::Text::Uid.copy(ui, nav.mid);
                             }
                         }
                         if let Some(level) = nav.level() {
@@ -536,6 +535,29 @@ mod tests {
         assert_eq!(balance(0.), "0");
         assert_eq!(balance(123.0), "123");
         assert_eq!(balance(1.26), "1.3");
+    }
+
+    #[test]
+    fn copy_uid_requests_feedback_for_the_number_only() -> anyhow::Result<()> {
+        struct View(Nav, Covers);
+        impl cpui::App for View {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                profile_ui(ui, &self.0, None, &mut self.1);
+            }
+        }
+        let mut view = View(
+            Nav {
+                mid: 42,
+                ..Default::default()
+            },
+            Covers::new()?,
+        );
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(480., 440., 1.)?;
+        let output = crate::tests::click_label(&mut ctx, &mut screen, &mut view, "复制 UID")?;
+        assert_eq!(output.clipboard.as_deref(), Some("42"));
+        assert!(output.copy_id.is_some());
+        Ok(())
     }
 
     #[test]

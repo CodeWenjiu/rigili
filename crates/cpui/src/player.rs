@@ -12,7 +12,8 @@ use rigili_player::{AudioState, PlaybackPhase, Player, PlayerStatus, TabMode, Tr
 use crate::tooltip::{self, Hint};
 use crate::{
     Action, Target,
-    comments::Comments,
+    clipboard::PictureCopy,
+    comments::{Comments, Event as CommentEvent},
     details::Details,
     info::{Group, Rows, Selection},
     preferences::{Preferences, Style},
@@ -489,6 +490,7 @@ pub(crate) struct Playback {
     sidebar: Sidebar,
     controls: Controls,
     comments: Comments,
+    picture_copy: PictureCopy,
     details: Details,
     timed: Timed,
     quality: usize,
@@ -812,6 +814,7 @@ impl Playback {
         }
         self.reset_stream();
         self.comments = Comments::default();
+        self.picture_copy = PictureCopy::default();
         self.details = Details::default();
         self.previous_view = None;
         self.pending = None;
@@ -980,6 +983,7 @@ impl Playback {
         later: &mut crate::watch_later::WatchLater,
         interactive: bool,
     ) -> Option<Action> {
+        self.picture_copy.poll(ui);
         let interactive = interactive && !self.comments.preview_open(ui);
         let mut action = None;
         if interactive {
@@ -1233,7 +1237,7 @@ impl Playback {
                             });
                         }
                         Panel::Comments => {
-                            if let Some(target) = self.comments.ui(
+                            match self.comments.ui(
                                 ui,
                                 client,
                                 source.aid,
@@ -1241,7 +1245,13 @@ impl Playback {
                                 source.author(),
                                 interactive,
                             ) {
-                                action = Some(Action::Open(target));
+                                Some(CommentEvent::Open(target)) => {
+                                    action = Some(Action::Open(target))
+                                }
+                                Some(CommentEvent::CopyPicture { bitmap, gif }) => {
+                                    self.picture_copy.start(ui, bitmap, gif)
+                                }
+                                None => {}
                             }
                         }
                         Panel::Playlist => {
@@ -2938,6 +2948,56 @@ mod tests {
         playback.open(source::video_target("BV3".into(), 1), false);
         assert!(playback.pending.is_none());
         assert_eq!(playback.comments.count(7), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn picture_copy_finishes_once_across_video_and_tab_changes() -> anyhow::Result<()> {
+        for new_tab in [false, true] {
+            let mut app = offline_player()?;
+            app.playback.timed.danmaku = false;
+            app.playback.comments = Comments::fixture(&mut app.covers)?;
+            app.playback.panel = Panel::Comments;
+            app.playback
+                .source
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("no source"))?
+                .aid = 7;
+            let mut ctx = cpui::Context::new(cpui::Theme {
+                motion: 0.,
+                ..crate::theme()
+            });
+            let mut screen = cpui::Offscreen::new(1120., 720., 1.)?;
+            ctx.frame(&mut screen, &mut app);
+            crate::tests::click_label(&mut ctx, &mut screen, &mut app, "查看评论图片")?;
+            ctx.frame(&mut screen, &mut app);
+            ctx.input.push_shortcut(Shortcut::command('c'));
+            ctx.frame(&mut screen, &mut app);
+            ctx.input.push_shortcut(Shortcut::new('b'));
+            ctx.frame(&mut screen, &mut app);
+            app.playback.open(Target::Episode(3), new_tab);
+            hold_stream(&mut app.playback);
+            assert_eq!(app.playback.comments.count(7), None);
+            assert!(app.playback.picture_copy.is_pending());
+            let image = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    if let Some(image) = ctx.frame(&mut screen, &mut app).clipboard_image {
+                        break image;
+                    }
+                }
+            })
+            .await?;
+            let decoded = cpui::Bitmap::from_png(image.png())?;
+            assert_eq!(decoded.size(), (490, 280));
+            assert!(!app.playback.picture_copy.is_pending());
+            if new_tab {
+                app.playback.open(Target::Episode(1), true);
+                hold_stream(&mut app.playback);
+                assert_eq!(app.playback.comments.count(7), Some(24));
+            }
+            assert!(ctx.frame(&mut screen, &mut app).clipboard_image.is_none());
+        }
         Ok(())
     }
 

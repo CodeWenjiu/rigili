@@ -54,6 +54,8 @@ pub struct Comment {
     pub rpid: u64,
     #[serde(default, deserialize_with = "deserialize_id")]
     pub parent: u64,
+    #[serde(default, deserialize_with = "deserialize_id")]
+    pub dialog: u64,
     #[serde(default)]
     pub member: CommentMember,
     #[serde(default)]
@@ -222,6 +224,7 @@ mod tests {
                     "replies": [{
                         "rpid": 2,
                         "parent": "3546918709889670",
+                        "dialog": "2",
                         "member": {"uname": "回复者"},
                         "content": {"message": "回复内容"},
                         "like": 1
@@ -264,6 +267,8 @@ mod tests {
         assert_eq!(items[0].parent, 0);
         assert_eq!(items[0].replies()[0].rpid, 2);
         assert_eq!(items[0].replies()[0].parent, items[0].rpid);
+        assert_eq!(items[0].dialog, 0);
+        assert_eq!(items[0].replies()[0].dialog, 2);
         assert_eq!(items[0].replies()[0].content.message, "回复内容");
 
         let empty: CommentPage =
