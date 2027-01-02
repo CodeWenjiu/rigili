@@ -587,7 +587,6 @@ impl Covers {
             ui.request_repaint_after(deadline.saturating_duration_since(self.cache.frame));
         }
         self.cache.finish_window(ui.window(), Some(ui));
-        self.cache.trim_originals();
         if let Some(delay) = self.cache.trim_cold() {
             ui.request_repaint_after(delay);
         }
@@ -740,6 +739,7 @@ impl Cache {
             }
             true
         });
+        self.trim_originals();
     }
 
     fn trim_originals(&mut self) {
@@ -1680,6 +1680,8 @@ mod tests {
         assert!(matches!(&app.covers.cache.ready[&key].original,
             Original::Cached(full) if full.original.size() == (2048, 2048)));
         app.viewer = None;
+        app.covers.close_window(Window::MAIN);
+        assert_eq!(app.covers.cache.full_bytes, 0);
         ctx.frame(&mut screen, &mut app);
         assert_eq!(app.covers.cache.full_bytes, 0);
         assert_eq!(

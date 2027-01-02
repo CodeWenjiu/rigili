@@ -262,9 +262,9 @@ impl Desktop {
     }
 
     fn close_player(&mut self) {
-        self.covers.close_window(self.windows.player);
         self.playback.close();
         self.playback.reset_session();
+        self.covers.close_window(self.windows.player);
         self.player_help = false;
     }
 
