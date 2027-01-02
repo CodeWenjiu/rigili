@@ -1,8 +1,6 @@
 use std::{fmt::Display, time::Duration};
 
-#[cfg(test)]
-use cpui::Theme;
-use cpui::{Button, Element, IconName, Response, Ui};
+use cpui::{Button, Element, IconName, Response, Theme, Ui};
 
 const DELAY: Duration = Duration::from_millis(500);
 
@@ -34,15 +32,20 @@ pub(crate) fn button(
     name: IconName,
     show: impl FnOnce(Element<'_, '_, Button>) -> Response,
 ) -> Response {
-    let size = ui.theme().control_height;
-    show(
-        ui.button("")
-            .icon(name)
-            .icon_gap(0)
-            .ghost()
-            .w(size)
-            .aria_label(label),
-    )
+    // CPUI 的 icon_only 要求绑定内置提示，空标签按钮仍会按 spacing 添加水平内边距。
+    let theme = Theme {
+        spacing: 0.,
+        ..ui.theme()
+    };
+    ui.with_theme(theme, |ui| {
+        show(
+            ui.button("")
+                .icon(name)
+                .ghost()
+                .w(theme.control_height)
+                .aria_label(label),
+        )
+    })
 }
 
 pub(crate) fn small_button(

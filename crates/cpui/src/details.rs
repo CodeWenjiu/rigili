@@ -1860,6 +1860,46 @@ mod tests {
     }
 
     #[test]
+    fn intro_action_icons_align_with_their_captions() -> anyhow::Result<()> {
+        struct Actions(Fixture);
+        impl cpui::App for Actions {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let view = self.0.source.detail.as_ref().map(|info| &info.view);
+                self.0.details.actions(ui, &self.0.client, view);
+            }
+        }
+
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            let mut app = Actions(intro_fixture()?);
+            let mut ctx = cpui::Context::new(crate::theme());
+            let mut screen =
+                cpui::Offscreen::with_fonts(300., 64., scale, &crate::options(true).fonts)?;
+            ctx.frame(&mut screen, &mut app);
+            ctx.frame(&mut screen, &mut app);
+            let shot = screen.snapshot();
+            let width = shot.width as usize;
+            let (icons, captions) = shot.pixels.split_at((32. * scale) as usize * width);
+            for column in 0..5 {
+                let center = |pixels: &[u32]| -> anyhow::Result<f32> {
+                    let mut ink = (column * width / 5..(column + 1) * width / 5)
+                        .filter(|&x| pixels.chunks_exact(width).any(|row| row[x] & 0xff > 60));
+                    let left = ink
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("empty action {column}"))?;
+                    Ok((left + ink.next_back().unwrap_or(left)) as f32 / 2.)
+                };
+                let icon = center(icons)?;
+                let caption = center(captions)?;
+                assert!(
+                    (icon - caption).abs() <= 2. * scale,
+                    "{scale}× column {column}: {icon} vs {caption}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn failed_detail_requests_stay_failed_across_redraws() -> anyhow::Result<()> {
         let mut app = intro_fixture()?;
         let failure = || ApiError::InvalidResponse("fixture".into());
