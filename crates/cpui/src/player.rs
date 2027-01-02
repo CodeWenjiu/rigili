@@ -1114,7 +1114,7 @@ impl Playback {
         layout.body(ui).children(|ui| {
             layout.video(ui).children(|ui| {
                 let Some(((player, _), status)) = playing else {
-                    self.video.pane(ui);
+                    self.video.idle(ui);
                     video_indicators(ui, layout, None, false, false, None);
                     return;
                 };
@@ -1672,8 +1672,7 @@ impl Playback {
     }
 
     pub(crate) fn paint(&self, frame: &mut Frame<'_>, rect: Rect) {
-        self.video
-            .paint(frame, rect, &self.preferences.controls.style);
+        self.video.paint(frame, rect);
     }
 }
 
@@ -1732,19 +1731,22 @@ fn video_indicators(
     let paused = status.is_some_and(|status| status.paused && status.error.is_none());
     let scrim = Color::hex(0).alpha(0.6);
     let white = Color::hex(0xffffff);
+    let font = cpui::Font::ui(14.);
+    let metrics = ui.font_system().metrics(font);
+    let line_height = metrics.ascent + metrics.descent;
     let label = |ui: &mut Ui<'_>, message: Option<&str>| {
         ui.canvas(240, 40).pointer_events_none().paint(|p| {
             let Some(label) = message else { return };
-            let font = cpui::Font::ui(14.);
             let width = p.measure(font, label);
             let (w, h) = p.size();
             let x = (w - width) / 2.;
+            let y = (h - line_height) / 2.;
             p.rounded(
                 Rect::new(x - 16., h / 2. - 18., width + 32., 36.),
                 6.,
                 scrim,
             );
-            p.text(font, (x, h / 2. + 5.), label, white);
+            p.text(font, (x, y), label, white);
         });
     };
     ui.column()
@@ -2420,6 +2422,51 @@ mod tests {
         assert_eq!(loading_label(&status, true), Some("正在加载音频"));
         status.phase = PlaybackPhase::Ended;
         assert_eq!(loading_label(&status, false), None);
+    }
+
+    #[test]
+    fn feedback_and_loading_text_are_centered_in_their_backdrops() -> anyhow::Result<()> {
+        struct Indicators;
+        impl cpui::App for Indicators {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let layout = PlayerLayout::new(ui.window_size(), true, false);
+                let status = PlayerStatus {
+                    phase: PlaybackPhase::Loading,
+                    ..Default::default()
+                };
+                layout.video(ui).bg(Color::hex(0x606060)).children(|ui| {
+                    video_indicators(ui, layout, Some(&status), false, false, Some("播放速度 2×"));
+                });
+            }
+        }
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            let mut ctx = cpui::Context::new(crate::theme());
+            let mut screen = cpui::Offscreen::new(320., 200., scale)?;
+            ctx.frame(&mut screen, &mut Indicators);
+            ctx.frame(&mut screen, &mut Indicators);
+            let image = screen.snapshot();
+            let width = image.width as usize;
+            let (feedback, loading) = image.pixels.split_at(image.height as usize / 3 * width);
+            for pixels in [feedback, loading] {
+                let center = |matches: fn(u8) -> bool| -> anyhow::Result<f32> {
+                    let rows = pixels.chunks_exact(width);
+                    let hit = |row: &[u32]| row.iter().any(|&p| matches(p as u8));
+                    let top = rows
+                        .clone()
+                        .position(hit)
+                        .ok_or_else(|| anyhow::anyhow!("missing indicator pixels"))?;
+                    let bottom = rows.clone().rposition(hit).unwrap_or(top);
+                    Ok((top + bottom) as f32 / 2.)
+                };
+                let text = center(|p| p > 160)?;
+                let backdrop = center(|p| p < 72)?;
+                assert!(
+                    (text - backdrop).abs() <= 2. * scale,
+                    "{scale}: {text} vs {backdrop}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

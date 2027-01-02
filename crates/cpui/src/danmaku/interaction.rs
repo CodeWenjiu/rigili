@@ -5,7 +5,8 @@ use crate::{feed::format_count, timed::Timed};
 
 const LIKE_GAP: f32 = 6.;
 const LIKE_FONT: f32 = 12.;
-const LIKE_SPACING: f32 = 4.;
+const LIKE_ICON: f32 = 14.;
+const LIKE_ICON_GAP: f32 = 3.;
 
 #[derive(Clone, Copy)]
 pub(super) struct Hit {
@@ -34,8 +35,7 @@ fn near(rect: Rect, (x, y): (f32, f32)) -> bool {
 }
 
 fn like_bounds(text: Rect, pane: Rect, count_width: f32) -> Rect {
-    // CPUI's small link button adds a font-sized icon + 2, a gap and 2px padding per side.
-    let width = count_width.ceil() + (LIKE_FONT + 2.) + LIKE_SPACING * 0.75 + 4.;
+    let width = count_width.ceil() + LIKE_ICON + LIKE_ICON_GAP + 4.;
     let rightmost = (pane.w - width).max(0.);
     let x = if text.right() + LIKE_GAP <= rightmost {
         text.right() + LIKE_GAP
@@ -185,7 +185,6 @@ impl Scene {
                         } else {
                             theme.accent
                         },
-                        spacing: LIKE_SPACING,
                         control_height_sm: button.h,
                         font_size_sm: LIKE_FONT,
                         ..theme
@@ -195,6 +194,8 @@ impl Scene {
                             .small()
                             .link()
                             .icon(IconName::ThumbsUp)
+                            .icon_size(LIKE_ICON)
+                            .icon_gap(LIKE_ICON_GAP)
                             .w_fill()
                             .aria_label(if liked {
                                 "取消赞弹幕"

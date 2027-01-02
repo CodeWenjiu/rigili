@@ -182,6 +182,7 @@ fn options(player: bool) -> Options {
         Options::new("Rigili").size(1224, 840)
     };
     options
+        .pause_loading_when_unfocused(true)
         .app_id("rigili")
         .decorations(false)
         .min_size(720, 440)

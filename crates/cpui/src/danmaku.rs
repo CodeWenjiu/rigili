@@ -177,6 +177,21 @@ impl Layout {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CpuBands {
+    pub(crate) scrolling: Option<Rect>,
+    top: Option<Rect>,
+    bottom: Option<Rect>,
+}
+
+impl CpuBands {
+    pub(crate) fn rects(self) -> impl Iterator<Item = Rect> {
+        [self.scrolling, self.top, self.bottom]
+            .into_iter()
+            .flatten()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Scene {
     source: Option<(u64, u64)>,
@@ -289,11 +304,36 @@ impl Scene {
     }
 
     pub(crate) fn animating(&self) -> bool {
-        self.clock.playing()
-            && self
-                .active
-                .iter()
-                .any(|item| item.pinned_at.is_none() && item.scrolling())
+        self.clock.playing() && self.scroll_time().is_some()
+    }
+
+    pub(crate) fn scroll_time(&self) -> Option<f64> {
+        self.active
+            .iter()
+            .any(|item| item.pinned_at.is_none() && item.scrolling())
+            .then_some(self.seconds)
+    }
+
+    pub(crate) fn cpu_bands(&self, fonts: &cpui::FontSystem) -> CpuBands {
+        let mut bands = CpuBands::default();
+        let Some(layout) = self.layout else {
+            return bands;
+        };
+        let metrics = fonts.metrics(Font::ui(layout.font));
+        let pad = layout.font + raster::stroke_radius(layout.font) + 1.;
+        let half = (metrics.ascent + metrics.descent) * 0.5 + pad;
+        for item in &self.active {
+            let center = item.top + item.font_size * raster::LINE_HEIGHT * 0.5;
+            let band = match item.mode {
+                DanmakuMode::Bottom => &mut bands.bottom,
+                DanmakuMode::Top => &mut bands.top,
+                _ => &mut bands.scrolling,
+            };
+            let top = band.map_or(center - half, |r| r.y.min(center - half));
+            let bottom = band.map_or(center + half, |r| r.bottom().max(center + half));
+            *band = Some(Rect::new(0., top, layout.width, bottom - top));
+        }
+        bands
     }
 
     pub(crate) fn paint(&self, frame: &mut Frame<'_>, area: Rect, style: &Style) {

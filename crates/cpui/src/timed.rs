@@ -88,6 +88,16 @@ impl Timed {
         timed
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_subtitles(mut self, file: SubtitleFile) -> Self {
+        self.subtitles = true;
+        self.languages = Load::Ready(Languages {
+            file: Load::Ready(file),
+            ..Languages::new(std::iter::empty())
+        });
+        self
+    }
+
     fn switch(&mut self, playback: Playback) {
         if self.playback != playback {
             *self = Self {

@@ -22,7 +22,7 @@ use wayland_protocols::wp::cursor_shape::v1::client::{
 };
 use x11_dl::xlib;
 
-// CPUI 0.4.3 exposes cursor shapes but not visibility. Only override the player
+// CPUI exposes cursor shapes but not visibility. Only override the player
 // window's cursor while idle, leaving normal hover changes to CPUI.
 pub(crate) struct Cursor {
     backend: Backend,

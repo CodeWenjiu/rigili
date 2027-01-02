@@ -548,7 +548,7 @@ impl Dispatch<WlSeat, ()> for Events {
     }
 }
 
-// CPUI 0.4.3 initiates shortcuts but exposes no key releases. Use the focused
+// CPUI initiates shortcuts but exposes no key releases. Use the focused
 // window's seat only to determine how long a shortcut remains held.
 impl Dispatch<WlKeyboard, ()> for Events {
     fn event(
