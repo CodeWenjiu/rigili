@@ -60,8 +60,10 @@ fn is_http_url(url: &str) -> bool {
 }
 
 fn is_hls_url(url: &str) -> bool {
-    let base = url.split('?').next().unwrap_or(url);
-    base.len() >= 5 && base[base.len() - 5..].eq_ignore_ascii_case(".m3u8")
+    url.split(['?', '#'])
+        .next()
+        .and_then(|base| base.rsplit_once('.'))
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("m3u8"))
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1809,14 +1811,22 @@ mod tests {
     }
 
     #[test]
-    fn detects_hls_playlists_with_or_without_query() {
+    fn detects_hls_playlists_by_path_extension() {
         assert!(is_hls_url(
             "https://live.bilivideo.com/stream.m3u8?token=abc"
         ));
         assert!(is_hls_url("https://live.bilivideo.com/stream.M3U8"));
+        assert!(is_hls_url("https://cdn.invalid/直播.m3u8#part"));
+        assert!(!is_hls_url("https://cdn.invalid/video.m4s#part.m3u8"));
         assert!(!is_hls_url(
             "https://upos.bilivideo.com/video.m4s?token=abc"
         ));
+    }
+
+    #[test]
+    fn detects_hls_without_slicing_through_utf8() {
+        assert!(!is_hls_url("https://cdn.invalid/中文?token=abc"));
+        assert!(!is_hls_url("https://cdn.invalid/中文.m4s"));
     }
 
     #[test]
