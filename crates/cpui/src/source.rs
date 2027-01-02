@@ -5,9 +5,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rigili_bilibili::{
-    ApiError, Client, Dash, DashAudio, EpisodeId, LivePlayback, LiveQuality, PgcEpisode,
-    PgcPlayUrl, PgcSeason, PlayUrl, PlayerInfo, RecommendVideo, SubtitleInfo, VideoDetail,
-    VideoInfo, normalize_url,
+    ApiError, Chapter, Client, Dash, DashAudio, EpisodeId, LivePlayback, LiveQuality,
+    PgcEpisode, PgcPlayUrl, PgcSeason, PlayUrl, PlayerInfo, RecommendVideo, SubtitleInfo,
+    VideoDetail, VideoInfo, normalize_url,
 };
 
 use crate::Target;
@@ -46,6 +46,7 @@ pub(crate) struct Source {
     pub(crate) skip_history: bool,
     pub(crate) start: Option<f64>,
     pub(crate) duration: f64,
+    pub(crate) chapters: Vec<Chapter>,
     pub(crate) subtitles: Option<SubtitleInfo>,
     pub(crate) videos: Vec<(String, String)>,
     pub(crate) audios: Vec<(String, String)>,
@@ -238,8 +239,15 @@ impl Source {
         );
         let play = play.map_err(|_| "无法获取视频播放地址")?;
         self.start = resume(start, info.as_ref().ok(), None, self.duration);
-        self.subtitles = info.ok().map(|info| info.subtitle);
+        if let Ok(info) = info {
+            self.set_player_info(info);
+        }
         self.with_dash(play.dash, &play.accept_quality, &play.accept_description)
+    }
+
+    pub(crate) fn set_player_info(&mut self, info: PlayerInfo) {
+        self.chapters = info.chapters();
+        self.subtitles = Some(info.subtitle);
     }
 
     pub(crate) fn update_detail(&mut self, mut detail: VideoDetail) -> bool {
@@ -502,12 +510,14 @@ fn episode_source(
         aid: if ep.aid != 0 { ep.aid } else { detail.view.aid },
         cid: ep.cid,
         bvid: ep.bvid.clone(),
-        subtitles: info.map(|info| info.subtitle),
         duration,
         start,
         parts,
         ..Source::default()
     };
+    if let Some(info) = info {
+        source.set_player_info(info);
+    }
     source.update_detail(detail);
     source.with_dash(play.dash, &play.accept_quality, &play.accept_description)
 }
@@ -789,6 +799,18 @@ mod tests {
             audio: vec![],
             dolby: None,
             flac: None,
+        }
+    }
+
+    fn chapter_info() -> PlayerInfo {
+        PlayerInfo {
+            view_points: vec![rigili_bilibili::ViewPoint {
+                kind: 2,
+                from: Some(15.),
+                to: None,
+                content: "正片".into(),
+            }],
+            ..Default::default()
         }
     }
 
@@ -1215,7 +1237,11 @@ mod tests {
         let target = |cid| video_target("BV1".into(), cid);
         assert_eq!(video_source(detail.clone(), &target(0), None)?.cid, 11);
         assert!(video_source(detail.clone(), &target(99), None).is_err());
-        let source = video_source(detail, &target(22), None)?;
+        let mut source = video_source(detail, &target(22), None)?;
+        source.set_player_info(chapter_info());
+        assert_eq!(source.chapters[0].title, "正片");
+        let next = source.part_metadata(&target(11)).ok_or("missing part")?;
+        assert!(next.chapters.is_empty() && next.subtitles.is_none());
         assert_eq!((source.aid, source.cid, source.duration), (8, 22, 100.));
         assert_eq!(source.parts[1].0, "B");
         assert_eq!(source.parts[1].1, video_target("BV1".into(), 22));
@@ -1356,7 +1382,14 @@ mod tests {
         };
         let build = |requested, play| {
             let ep = select_episode(&season, requested).ok_or("episode missing")?;
-            episode_source(&season, ep, VideoDetail::default(), play, None, None)
+            episode_source(
+                &season,
+                ep,
+                VideoDetail::default(),
+                play,
+                Some(chapter_info()),
+                None,
+            )
         };
         let source = build(None, play.clone())?;
         assert_eq!(
@@ -1364,6 +1397,7 @@ mod tests {
             (8, 22, "BV2")
         );
         assert_eq!(source.start, Some(15.));
+        assert_eq!(source.chapters[0].title, "正片");
         assert_eq!(
             source.episode,
             Some(EpisodeId {

@@ -218,7 +218,7 @@ pub struct VideoPage {
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct PlayerInfo {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_or_default")]
     pub view_points: Vec<ViewPoint>,
     /// Milliseconds into the requested part where the viewer stopped last time.
     #[serde(default)]
@@ -351,24 +351,31 @@ pub struct Chapter {
 
 impl PlayerInfo {
     pub fn chapters(&self) -> Vec<Chapter> {
-        let mut points = self
+        let mut chapters = self
             .view_points
             .iter()
             .filter(|point| point.kind == 2)
-            .collect::<Vec<_>>();
-        points.sort_by(|a, b| a.from.unwrap_or(0.0).total_cmp(&b.from.unwrap_or(0.0)));
-        points
-            .into_iter()
             .filter_map(|point| {
                 let start = point.from.unwrap_or(0.0);
-                let end = point.to.unwrap_or(f64::INFINITY);
-                (end > start).then(|| Chapter {
+                if !start.is_finite()
+                    || start < 0.
+                    || point.to.is_some_and(|end| !end.is_finite() || end <= start)
+                {
+                    return None;
+                }
+                Some(Chapter {
                     start,
-                    end,
+                    end: point.to.unwrap_or(f64::INFINITY),
                     title: point.content.clone(),
                 })
             })
-            .collect()
+            .collect::<Vec<_>>();
+        chapters.sort_by(|a, b| a.start.total_cmp(&b.start));
+        chapters.dedup_by_key(|chapter| chapter.start);
+        for index in 1..chapters.len() {
+            chapters[index - 1].end = chapters[index - 1].end.min(chapters[index].start);
+        }
+        chapters
     }
 }
 
@@ -401,10 +408,15 @@ pub struct VideoShotFrame<'a> {
 
 impl VideoShot {
     pub fn frame_at(&self, time: f64) -> Option<VideoShotFrame<'_>> {
+        let sprite_width = self.columns.checked_mul(self.frame_width)?;
+        let sprite_height = self.rows.checked_mul(self.frame_height)?;
+        if sprite_width == 0 || sprite_height == 0 || !time.is_finite() {
+            return None;
+        }
         let columns = self.columns as usize;
         let per_sheet = columns.checked_mul(self.rows as usize)?;
         let capacity = self.image.len().checked_mul(per_sheet)?;
-        if per_sheet == 0 || capacity == 0 || self.index.is_empty() {
+        if capacity == 0 || self.index.is_empty() {
             return None;
         }
         let frame = match self
@@ -417,6 +429,9 @@ impl VideoShot {
         }
         .min(capacity - 1);
         let image = self.image.get(frame / per_sheet)?;
+        if image.trim().is_empty() || !self.index.get(frame)?.is_finite() {
+            return None;
+        }
         let slot = frame % per_sheet;
 
         Some(VideoShotFrame {
@@ -425,8 +440,8 @@ impl VideoShot {
             y: (slot / columns) as u32 * self.frame_height,
             width: self.frame_width,
             height: self.frame_height,
-            sprite_width: self.columns * self.frame_width,
-            sprite_height: self.rows * self.frame_height,
+            sprite_width,
+            sprite_height,
         })
     }
 }
@@ -835,8 +850,8 @@ mod tests {
         let info: PlayerInfo = serde_json::from_str(
             r#"{"view_points":[
                 {"type":1,"from":10,"to":20,"content":"看点"},
-                {"type":2,"from":null,"to":30,"content":"开场"},
-                {"type":2,"from":30,"to":60,"content":"正片"},
+                {"type":2,"from":null,"to":35,"content":"开场"},
+                {"type":2,"from":30,"to":null,"content":"正片"},
                 {"type":2,"from":60,"to":null,"content":"尾声"},
                 {"type":2,"from":60,"to":60,"content":"空"}
             ]}"#,
@@ -849,6 +864,31 @@ mod tests {
         assert_eq!((chapters[0].start, chapters[0].end), (0., 30.));
         assert_eq!((chapters[1].start, chapters[1].end), (30., 60.));
         assert_eq!((chapters[2].start, chapters[2].end), (60., f64::INFINITY));
+    }
+
+    #[test]
+    fn chapters_preserve_gaps_and_keep_the_first_valid_start() -> serde_json::Result<()> {
+        let empty: PlayerInfo =
+            serde_json::from_str(r#"{"view_points":null,"last_play_time":5000}"#)?;
+        assert!(empty.chapters().is_empty());
+        assert_eq!(empty.last_play_time, 5000.);
+        let mut info: PlayerInfo = serde_json::from_str(
+            r#"{"view_points":[
+                {"type":2,"from":30,"to":20},
+                {"type":2,"from":30,"content":"后段"},
+                {"type":2,"from":30,"to":45,"content":"重复"},
+                {"type":2,"from":-5,"to":1},
+                {"type":2,"from":1,"to":10,"content":"前段"}
+            ]}"#,
+        )?;
+        let chapters = info.chapters();
+        assert_eq!(chapters.len(), 2);
+        assert_eq!((chapters[0].start, chapters[0].end), (1., 10.));
+        assert_eq!(chapters[1].title, "后段");
+        info.view_points[1].from = Some(f64::NAN);
+        info.view_points[2].to = Some(f64::INFINITY);
+        assert_eq!(info.chapters(), chapters[..1]);
+        Ok(())
     }
 
     #[test]
@@ -973,6 +1013,31 @@ mod tests {
         assert_eq!((frame.sprite_width, frame.sprite_height), (320, 180));
 
         assert!(VideoShot::default().frame_at(0.).is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_storyboard_frames() {
+        let mut shot = VideoShot {
+            columns: 2,
+            rows: 2,
+            frame_width: 160,
+            frame_height: 90,
+            image: vec!["//i0.hdslb.com/a.jpg".into()],
+            index: vec![0., 10., 20., 30.],
+        };
+        for (frame_width, frame_height) in [(0, 90), (160, 0), (u32::MAX, 90), (160, u32::MAX)] {
+            let invalid = VideoShot {
+                frame_width,
+                frame_height,
+                ..shot.clone()
+            };
+            assert!(invalid.frame_at(30.).is_none());
+        }
+        assert!(shot.frame_at(f64::NAN).is_none());
+        shot.index[3] = f64::NAN;
+        assert!(shot.frame_at(30.).is_none());
+        shot.image[0].clear();
+        assert!(shot.frame_at(0.).is_none());
     }
 
     #[test]

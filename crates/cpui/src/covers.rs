@@ -10,7 +10,8 @@ use std::{
 use cpui::{Bitmap, Rect, Ui, Window};
 use image::{ColorType, ImageDecoder, ImageFormat, ImageReader, Limits};
 use rigili_bilibili::{
-    PublicImageClient, avatar_jpeg, banner_jpeg, scaled_gif, scaled_png, thumbnail,
+    ApiError, PublicImageClient, VideoShotFrame, avatar_jpeg, banner_jpeg, original_image,
+    scaled_gif, scaled_png, sprite, thumbnail,
 };
 use tokio::sync::{Semaphore, SemaphorePermit};
 
@@ -22,6 +23,7 @@ const WARM_BYTES: usize = 6 * 1024 * 1024;
 const SCROLL_GRACE: Duration = Duration::from_secs(1);
 const MAX_ENTRIES: usize = 96;
 const MAX_FAILURES: usize = 128;
+const RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(500), Duration::from_secs(2)];
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 const MAX_URL_LEN: usize = 2048;
 static DECODE: Semaphore = Semaphore::const_new(1);
@@ -31,6 +33,8 @@ const PICTURE_FIT_EDGE: u32 = 1024;
 const HOT_PICTURE_BYTES: usize = 16 * 1024 * 1024;
 const BANNER_WIDTH: u32 = 1280;
 const BANNER_MAX_HEIGHT: u32 = 400;
+const SPRITE_WIDTH: u32 = 1600;
+const SPRITE_HEIGHT: u32 = 960;
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -38,6 +42,7 @@ enum Kind {
     Emote,
     Avatar,
     Banner,
+    Sprite { height: u32 },
     Picture(PictureRequest),
 }
 
@@ -62,7 +67,7 @@ struct Pending {
     width: u32,
     bytes: usize,
     viewer: Option<Weak<str>>,
-    job: Job<Option<Loaded>>,
+    job: Job<Result<Loaded, ApiError>>,
 }
 
 struct Loaded {
@@ -73,9 +78,21 @@ struct Loaded {
     _decode: Option<SemaphorePermit<'static>>,
 }
 
+struct Failure {
+    until: Instant,
+    retry: Option<usize>,
+}
+
+impl Failure {
+    fn exhausted(&self) -> bool {
+        self.retry.is_none()
+    }
+}
+
 struct Cache {
     ready: HashMap<String, Cover>,
-    failed: HashMap<String, Instant>,
+    failed: HashMap<String, Failure>,
+    next_retry: Option<Instant>,
     animating: bool,
     bytes: usize,
     full_bytes: usize,
@@ -89,6 +106,7 @@ struct Cover {
     viewer: Option<Weak<str>>,
     width: u32,
     last_used: Instant,
+    visible_in: Vec<Window>,
 }
 
 impl Cover {
@@ -171,17 +189,13 @@ impl Covers {
 
     pub(crate) fn close_window(&mut self, window: Window) {
         self.pending.retain(|load| load.window != window);
-        self.cache.release_animations(window, None);
+        self.cache.finish_window(window, None);
     }
 
     #[cfg(test)]
     pub(crate) fn seed_avatar(&mut self, url: &str, bitmap: Bitmap) {
-        self.cache.finish(
-            format!("profile:{url}"),
-            bitmap.size().0,
-            Some(bitmap),
-            Instant::now(),
-        );
+        self.cache
+            .finish(format!("profile:{url}"), bitmap.size().0, bitmap);
     }
 
     pub(crate) fn get(&mut self, ui: &Ui<'_>, url: &str, width: u32) -> Option<Bitmap> {
@@ -197,18 +211,13 @@ impl Covers {
 
     #[cfg(test)]
     pub(crate) fn seed_thumbnail(&mut self, url: &str, bitmap: Bitmap) {
-        self.cache
-            .finish(url.into(), bitmap.size().0, Some(bitmap), self.cache.frame);
+        self.cache.finish(url.into(), bitmap.size().0, bitmap);
     }
 
     #[cfg(test)]
     pub(crate) fn seed_emote(&mut self, url: &str, bitmap: Bitmap) {
-        self.cache.finish(
-            format!("emote:{url}"),
-            bitmap.size().0,
-            Some(bitmap),
-            Instant::now(),
-        );
+        self.cache
+            .finish(format!("emote:{url}"), bitmap.size().0, bitmap);
     }
 
     pub(crate) fn emote(&mut self, ui: &mut Ui<'_>, url: &str, text: &str, size: f32) {
@@ -284,13 +293,31 @@ impl Covers {
         self.load(ui, url, BANNER_WIDTH, Kind::Banner)
     }
 
+    pub(crate) fn storyboard(&mut self, ui: &Ui<'_>, frame: VideoShotFrame<'_>) -> Option<Bitmap> {
+        let (url, width, height) = storyboard_source(frame)?;
+        self.load(ui, &url, width, Kind::Sprite { height })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_storyboard(&mut self, url: &str, bitmap: Bitmap) {
+        self.cache.finish(
+            format!("sprite:{}", original_image(url)),
+            bitmap.size().0,
+            bitmap,
+        );
+    }
+
     pub(crate) fn picture(&mut self, url: &str) -> Option<Result<&Bitmap, ()>> {
         let key = format!("picture:{url}");
         if let Some(cover) = self.cache.ready.get_mut(&key) {
             cover.last_used = self.cache.frame;
             return Some(Ok(&cover.bitmap));
         }
-        self.cache.failed.contains_key(&key).then_some(Err(()))
+        self.cache
+            .failed
+            .get(&key)
+            .is_some_and(Failure::exhausted)
+            .then_some(Err(()))
     }
 
     pub(crate) fn request_picture(&mut self, ui: &Ui<'_>, url: &str) {
@@ -330,7 +357,11 @@ impl Covers {
                 Original::Evicted => {}
             }
         }
-        self.cache.failed.contains_key(&key).then_some(Err(()))
+        self.cache
+            .failed
+            .get(&key)
+            .is_some_and(Failure::exhausted)
+            .then_some(Err(()))
     }
 
     pub(crate) fn retry_picture(&mut self, ui: &mut Ui<'_>, url: &str) {
@@ -345,22 +376,14 @@ impl Covers {
 
     #[cfg(test)]
     pub(crate) fn seed_picture(&mut self, url: &str, bitmap: Bitmap) {
-        self.cache.finish(
-            format!("picture:{url}"),
-            bitmap.size().0,
-            Some(bitmap),
-            Instant::now(),
-        );
+        self.cache
+            .finish(format!("picture:{url}"), bitmap.size().0, bitmap);
     }
 
     #[cfg(test)]
     pub(crate) fn seed_banner(&mut self, url: &str, bitmap: Bitmap) {
-        self.cache.finish(
-            format!("banner:{url}"),
-            BANNER_WIDTH,
-            Some(bitmap),
-            Instant::now(),
-        );
+        self.cache
+            .finish(format!("banner:{url}"), BANNER_WIDTH, bitmap);
     }
 
     fn load(&mut self, ui: &Ui<'_>, url: &str, width: u32, kind: Kind) -> Option<Bitmap> {
@@ -383,6 +406,10 @@ impl Covers {
                 cache_key = format!("banner:{url}");
                 (cache_key.as_str(), BANNER_WIDTH)
             }
+            Kind::Sprite { .. } => {
+                cache_key = format!("sprite:{url}");
+                (cache_key.as_str(), width)
+            }
             Kind::Picture(_) => {
                 cache_key = format!("picture:{url}");
                 (cache_key.as_str(), width)
@@ -391,6 +418,9 @@ impl Covers {
         let mut fallback = None;
         if let Some(cover) = self.cache.ready.get_mut(key) {
             cover.last_used = self.cache.frame;
+            if !cover.visible_in.contains(&ui.window()) {
+                cover.visible_in.push(ui.window());
+            }
             if let Some(animation) = &mut cover.animation {
                 animation.window = ui.window();
                 animation.visible = true;
@@ -417,9 +447,7 @@ impl Covers {
             load.requested = self.cache.frame;
             return fallback;
         }
-        if self.pending.len() >= PublicImageClient::MAX_IN_FLIGHT
-            || self.cache.cooling_down(key, Instant::now())
-        {
+        if self.cache.cooling_down(key) || self.pending.len() >= PublicImageClient::MAX_IN_FLIGHT {
             return fallback;
         }
 
@@ -428,6 +456,7 @@ impl Covers {
             Kind::Thumbnail => rgba_bytes(width),
             Kind::Avatar | Kind::Emote => (width * width * 4) as usize,
             Kind::Banner => (width * BANNER_MAX_HEIGHT * 4) as usize,
+            Kind::Sprite { height } => (width * height * 4) as usize,
             Kind::Picture(_) => (PICTURE_TILE_EDGE * PICTURE_TILE_EDGE * 4) as usize,
         };
         if !self
@@ -443,7 +472,9 @@ impl Covers {
             .trim(MAX_BYTES - self.cache.bytes - reserved - bytes);
         let job = Job::new(ui, async move {
             let fetch = async {
-                if matches!(kind, Kind::Picture(_)) || target.ends_with(".gif") {
+                if matches!(kind, Kind::Sprite { .. }) {
+                    client.fetch_sprite(&target).await
+                } else if matches!(kind, Kind::Picture(_)) || target.ends_with(".gif") {
                     client.fetch_picture(&target).await
                 } else {
                     client.fetch(&target).await
@@ -472,43 +503,43 @@ impl Covers {
         window: Window,
         key: String,
         width: u32,
-        result: Option<Loaded>,
+        result: Result<Loaded, ApiError>,
         viewer: Option<Weak<str>>,
     ) {
-        if let Some(image) = result {
-            let is_picture = key.starts_with("picture:");
-            if let Some((target, data)) = image.original {
-                if is_picture || image.next.is_some() {
-                    self.encoded.insert_picture(target, data);
-                } else {
-                    self.encoded.insert(target, data);
-                }
-            }
-            if let Some(next) = image.next {
-                self.cache
-                    .finish(key.clone(), width, Some(image.bitmap), self.cache.frame);
-                if let Some(cover) = self.cache.ready.get_mut(&key) {
-                    self.cache.animating = true;
-                    cover.viewer = viewer;
-                    cover.animation = Some(Box::new(animation::Animation::new(
-                        window,
-                        next,
-                        self.cache.frame,
-                    )));
-                    if let Some(full) = image.full {
-                        self.cache.full_bytes += full.bytes();
-                        cover.original = Original::Cached(full);
+        match result {
+            Ok(image) => {
+                self.cache.failed.remove(&key);
+                let is_picture = key.starts_with("picture:");
+                if let Some((target, data)) = image.original {
+                    if is_picture || key.starts_with("sprite:") || image.next.is_some() {
+                        self.encoded.insert_picture(target, data);
+                    } else {
+                        self.encoded.insert(target, data);
                     }
                 }
-            } else if is_picture {
-                self.cache
-                    .finish_picture(key, image.bitmap, image.full, viewer);
-            } else {
-                self.cache
-                    .finish(key, width, Some(image.bitmap), self.cache.frame);
+                if let Some(next) = image.next {
+                    self.cache.finish(key.clone(), width, image.bitmap);
+                    if let Some(cover) = self.cache.ready.get_mut(&key) {
+                        self.cache.animating = true;
+                        cover.viewer = viewer;
+                        cover.animation = Some(Box::new(animation::Animation::new(
+                            window,
+                            next,
+                            self.cache.frame,
+                        )));
+                        if let Some(full) = image.full {
+                            self.cache.full_bytes += full.bytes();
+                            cover.original = Original::Cached(full);
+                        }
+                    }
+                } else if is_picture {
+                    self.cache
+                        .finish_picture(key, image.bitmap, image.full, viewer);
+                } else {
+                    self.cache.finish(key, width, image.bitmap);
+                }
             }
-        } else {
-            self.cache.finish(key, width, None, self.cache.frame);
+            Err(error) => self.cache.fail(key, error.is_transient()),
         }
         self.encoded
             .trim(MAX_BYTES.saturating_sub(self.cache.bytes + self.reserved_bytes()));
@@ -534,12 +565,18 @@ impl Covers {
         self.pending.retain(|load| {
             load.window != ui.window()
                 || load.requested == self.cache.frame
-                || (!load.url.starts_with("picture:") && !gif_url(&load.url))
+                || !(load.url.starts_with("picture:")
+                    || load.url.starts_with("sprite:")
+                    || gif_url(&load.url)
+                    || self.cache.failed.contains_key(&load.url))
         });
         if self.pending.len() < pending {
             ui.request_repaint();
         }
-        self.cache.release_animations(ui.window(), Some(ui));
+        if let Some(deadline) = self.cache.next_retry.take() {
+            ui.request_repaint_after(deadline.saturating_duration_since(self.cache.frame));
+        }
+        self.cache.finish_window(ui.window(), Some(ui));
         self.cache.trim_originals();
         if let Some(delay) = self.cache.trim_cold() {
             ui.request_repaint_after(delay);
@@ -550,16 +587,19 @@ impl Covers {
 async fn load_image(
     target: &str,
     cached: Option<Arc<[u8]>>,
-    fetch: impl Future<Output = Result<Vec<u8>, rigili_bilibili::ApiError>>,
+    fetch: impl Future<Output = Result<Vec<u8>, ApiError>>,
     width: u32,
     kind: Kind,
-) -> Option<Loaded> {
+) -> Result<Loaded, ApiError> {
     let downloaded = cached.is_none();
     let data = match cached {
         Some(data) => data,
-        None => fetch.await.ok()?.into(),
+        None => fetch.await?.into(),
     };
-    let permit = DECODE.acquire().await.ok()?;
+    let permit = DECODE
+        .acquire()
+        .await
+        .map_err(|_| ApiError::InvalidResponse("图片解码器已关闭".into()))?;
     let (bitmap, full, next, data, permit) = tokio::task::spawn_blocking(move || {
         let (bitmap, full, next) = match kind {
             Kind::Picture(_) | Kind::Emote | Kind::Thumbnail if data.starts_with(b"GIF8") => {
@@ -569,6 +609,10 @@ async fn load_image(
             Kind::Thumbnail => (decode(&data, width)?, None, None),
             Kind::Avatar | Kind::Emote => (decode_bounded(&data, width, width)?, None, None),
             Kind::Banner => (decode_bounded(&data, width, BANNER_MAX_HEIGHT)?, None, None),
+            Kind::Sprite { height } => {
+                let limit = u64::from(SPRITE_WIDTH * SPRITE_HEIGHT * 4);
+                (decode_limited(&data, width, height, limit)?, None, None)
+            }
             Kind::Picture(_) => {
                 let (bitmap, full) = decode_picture(&data)?;
                 (bitmap, full, None)
@@ -581,8 +625,10 @@ async fn load_image(
         Some((bitmap, full, next, data, large.then_some(permit)))
     })
     .await
-    .ok()??;
-    Some(Loaded {
+    .ok()
+    .flatten()
+    .ok_or_else(|| ApiError::InvalidResponse("图片解码失败".into()))?;
+    Ok(Loaded {
         bitmap,
         next,
         original: downloaded.then(|| (target.to_owned(), data)),
@@ -596,6 +642,7 @@ impl Cache {
         Self {
             ready: HashMap::new(),
             failed: HashMap::new(),
+            next_retry: None,
             animating: false,
             bytes: 0,
             full_bytes: 0,
@@ -603,22 +650,50 @@ impl Cache {
         }
     }
 
-    fn cooling_down(&mut self, url: &str, now: Instant) -> bool {
-        if let Some(&until) = self.failed.get(url) {
-            if until > now {
-                return true;
-            }
-            self.failed.remove(url);
+    fn fail(&mut self, url: String, transient: bool) {
+        let attempts = self.failed.remove(&url).and_then(|f| f.retry).unwrap_or(0);
+        if self.failed.len() >= MAX_FAILURES
+            && let Some((oldest, _)) = self.failed.iter().min_by_key(|(_, f)| f.until)
+        {
+            self.failed.remove(&oldest.clone());
         }
-        false
+        let delay = RETRY_DELAYS.get(attempts).filter(|_| transient);
+        self.failed.insert(
+            url,
+            Failure {
+                until: self.frame + delay.copied().unwrap_or(RETRY_AFTER),
+                retry: delay.map(|_| attempts + 1),
+            },
+        );
     }
 
-    fn oldest(&self) -> Option<(&str, Instant)> {
+    fn cooling_down(&mut self, url: &str) -> bool {
+        let Some(failure) = self.failed.get(url) else {
+            return false;
+        };
+        if failure.until <= self.frame {
+            if failure.exhausted() {
+                self.failed.remove(url);
+            }
+            return false;
+        }
+        if !failure.exhausted() {
+            self.next_retry = Some(
+                self.next_retry
+                    .map_or(failure.until, |at| at.min(failure.until)),
+            );
+        }
+        true
+    }
+
+    fn oldest(&self) -> Option<(&str, &Cover)> {
         self.ready
             .iter()
-            .filter(|(_, cover)| !cover.previewing() && cover.animation.is_none())
-            .min_by_key(|(_, cover)| cover.last_used)
-            .map(|(key, cover)| (key.as_str(), cover.last_used))
+            .filter(|(_, cover)| {
+                cover.last_used != self.frame && !cover.previewing() && cover.animation.is_none()
+            })
+            .min_by_key(|(_, cover)| (!cover.visible_in.is_empty(), cover.last_used))
+            .map(|(key, cover)| (key.as_str(), cover))
     }
 
     fn evict(&mut self, key: String) {
@@ -632,12 +707,12 @@ impl Cache {
         self.full_bytes -= cover.original_bytes();
     }
 
-    fn release_animations(&mut self, window: Window, ui: Option<&Ui<'_>>) {
-        if !self.animating {
-            return;
-        }
+    fn finish_window(&mut self, window: Window, ui: Option<&Ui<'_>>) {
         self.animating = false;
         self.ready.retain(|_, cover| {
+            if ui.is_none() || cover.last_used != self.frame {
+                cover.visible_in.retain(|&w| w != window);
+            }
             let Some(animation) = &mut cover.animation else {
                 return true;
             };
@@ -681,11 +756,12 @@ impl Cache {
 
     fn trim_cold(&mut self) -> Option<Duration> {
         while self.bytes + self.full_bytes > WARM_BYTES {
-            let (key, used) = self.oldest()?;
-            if used == self.frame {
+            let (key, cover) = self.oldest()?;
+            if !cover.visible_in.is_empty() {
                 break;
             }
-            if let Some(delay) = (used + SCROLL_GRACE).checked_duration_since(self.frame) {
+            if let Some(delay) = (cover.last_used + SCROLL_GRACE).checked_duration_since(self.frame)
+            {
                 return Some(delay);
             }
             self.evict(key.to_owned());
@@ -695,18 +771,19 @@ impl Cache {
 
     // Visible bitmaps may borrow L2 space, but scrolling past cold images should not flush L2.
     fn make_room(&mut self, bytes: usize, entries: usize) -> bool {
-        while self.bytes + bytes > MAX_BYTES - ENCODED_RESERVE
-            || self.ready.len() + entries > MAX_ENTRIES
-        {
-            let Some((key, used)) = self.oldest() else {
-                break;
+        loop {
+            let fits = self.bytes + bytes <= MAX_BYTES && self.ready.len() + entries <= MAX_ENTRIES;
+            if fits && self.bytes + bytes <= MAX_BYTES - ENCODED_RESERVE {
+                return true;
+            }
+            let Some((key, cover)) = self.oldest() else {
+                return fits;
             };
-            if used == self.frame {
-                break;
+            if fits && !cover.visible_in.is_empty() {
+                return true;
             }
             self.evict(key.to_owned());
         }
-        self.bytes + bytes <= MAX_BYTES && self.ready.len() + entries <= MAX_ENTRIES
     }
 
     fn finish_picture(
@@ -722,7 +799,7 @@ impl Cache {
                 .get(&key)
                 .is_some_and(|cover| matches!(cover.original, Original::Evicted))
         {
-            self.finish(key.clone(), tile.size().0, Some(tile), self.frame);
+            self.finish(key.clone(), tile.size().0, tile);
         }
         if let Some(full) = full
             && let Some(cover) = self.ready.get_mut(&key)
@@ -741,16 +818,7 @@ impl Cache {
         }
     }
 
-    fn finish(&mut self, url: String, width: u32, result: Option<Bitmap>, now: Instant) {
-        let Some(bitmap) = result else {
-            if self.failed.len() >= MAX_FAILURES
-                && let Some((oldest, _)) = self.failed.iter().min_by_key(|(_, until)| **until)
-            {
-                self.failed.remove(&oldest.clone());
-            }
-            self.failed.insert(url, now + RETRY_AFTER);
-            return;
-        };
+    fn finish(&mut self, url: String, width: u32, bitmap: Bitmap) {
         self.bytes += bitmap.rgba().len();
         let cover = Cover {
             bitmap,
@@ -759,6 +827,11 @@ impl Cache {
             viewer: None,
             width,
             last_used: self.frame,
+            visible_in: self
+                .ready
+                .get_mut(&url)
+                .map(|old| std::mem::take(&mut old.visible_in))
+                .unwrap_or_default(),
         };
         if let Some(old) = self.ready.insert(url, cover) {
             self.release(old);
@@ -789,10 +862,25 @@ fn image_url(url: &str, width: u32, kind: Kind) -> String {
         Kind::Thumbnail | Kind::Emote if gif_url(url) => scaled_gif(url, width),
         Kind::Thumbnail => thumbnail(url, width),
         Kind::Emote => scaled_png(url, width),
-        Kind::Picture(_) => url.to_owned(),
+        Kind::Picture(_) | Kind::Sprite { .. } => url.to_owned(),
         Kind::Avatar => avatar_jpeg(url, width),
         Kind::Banner => banner_jpeg(url, width),
     }
+}
+
+fn storyboard_source(frame: VideoShotFrame<'_>) -> Option<(String, u32, u32)> {
+    let url = original_image(image_source(frame.image)?);
+    let (w, h) = (frame.sprite_width, frame.sprite_height);
+    if w <= SPRITE_WIDTH && h <= SPRITE_HEIGHT {
+        return Some((url, w, h));
+    }
+    let scale = (SPRITE_WIDTH as f64 / w as f64).min(SPRITE_HEIGHT as f64 / h as f64);
+    let width = (w as f64 * scale).round() as u32;
+    let height = (h as f64 * scale).round() as u32;
+    if width < w.checked_div(frame.width)? || height < h.checked_div(frame.height)? {
+        return None;
+    }
+    Some((sprite(&url, width, height), width, height))
 }
 
 fn rgba_bytes(width: u32) -> usize {
@@ -897,15 +985,19 @@ fn image_format(bytes: &[u8]) -> Option<ImageFormat> {
 }
 
 fn decode_bounded(bytes: &[u8], width: u32, height: u32) -> Option<Bitmap> {
+    decode_limited(bytes, width, height, 2 * 1024 * 1024)
+}
+
+fn decode_limited(bytes: &[u8], width: u32, height: u32, max_bytes: u64) -> Option<Bitmap> {
     let format = image_format(bytes)?;
     let mut limits = Limits::default();
     limits.max_image_width = Some(width);
     limits.max_image_height = Some(height);
-    limits.max_alloc = Some(2 * 1024 * 1024);
+    limits.max_alloc = Some(max_bytes);
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     reader.limits(limits);
     let decoder = reader.into_decoder().ok()?;
-    if decoder.total_bytes() > 2 * 1024 * 1024 {
+    if decoder.total_bytes() > max_bytes {
         return None;
     }
     decode_original(decoder)
@@ -1185,6 +1277,8 @@ mod tests {
         );
         Ok(())
     }
+
+    const COMMENT_IMAGE: &str = "https://example.invalid/fixture.png";
 
     #[test]
     fn opened_comment_picture_stays_cached_under_pressure() -> anyhow::Result<()> {
@@ -1494,37 +1588,216 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn visible_images_wake_for_retry_and_share_the_preview_request() -> anyhow::Result<()> {
+        struct Gallery {
+            covers: Covers,
+            visible: bool,
+        }
+        impl cpui::App for Gallery {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if self.visible {
+                    self.covers.get(ui, COMMENT_IMAGE, 160);
+                    self.covers.request_picture(ui, COMMENT_IMAGE);
+                    let preview = self.covers.preview_picture(ui, &Arc::from(COMMENT_IMAGE));
+                    assert!(preview.is_none_or(|result| result.is_ok()));
+                }
+                self.covers.finish_frame(ui);
+            }
+        }
+
+        let mut app = Gallery {
+            covers: Covers::new()?,
+            visible: true,
+        };
+        for (key, kind) in [
+            (COMMENT_IMAGE.to_owned(), Kind::Thumbnail),
+            (
+                format!("picture:{COMMENT_IMAGE}"),
+                Kind::Picture(PictureRequest::List),
+            ),
+        ] {
+            let status = ApiError::Status(503_u16.try_into()?);
+            let result = load_image(COMMENT_IMAGE, None, async { Err(status) }, 160, kind).await;
+            app.covers.finish(Window::MAIN, key, 160, result, None);
+        }
+        let mut bytes = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(160, 90).write_to(&mut bytes, ImageFormat::Png)?;
+        let bytes: Arc<[u8]> = bytes.into_inner().into();
+        app.covers.encoded.insert(
+            image_url(COMMENT_IMAGE, 160, Kind::Thumbnail),
+            bytes.clone(),
+        );
+        app.covers
+            .encoded
+            .insert_picture(COMMENT_IMAGE.into(), bytes);
+
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(80., 80., 1.)?;
+        let now = app.covers.cache.frame;
+        ctx.input.time = Some(now);
+        let output = ctx.frame(&mut screen, &mut app);
+        assert_eq!(output.wake, Some(now + RETRY_DELAYS[0]));
+        assert!(app.covers.picture(COMMENT_IMAGE).is_none());
+        assert!(app.covers.pending.is_empty());
+
+        app.visible = false;
+        assert!(ctx.frame(&mut screen, &mut app).wake.is_none());
+        app.covers.cache.frame += RETRY_DELAYS[0];
+        ctx.frame(&mut screen, &mut app);
+        assert!(app.covers.pending.is_empty());
+
+        app.visible = true;
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.covers.pending.len(), 2);
+        for pending in &mut app.covers.pending {
+            pending.job.wait().await;
+        }
+        app.covers.poll();
+        assert!(app.covers.cache.failed.is_empty());
+        assert!(
+            app.covers
+                .picture(COMMENT_IMAGE)
+                .is_some_and(|tile| tile.is_ok())
+        );
+        assert!(app.covers.peek_thumbnail(COMMENT_IMAGE).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_image_failures_stop_waking_and_allow_manual_retry() -> anyhow::Result<()> {
+        struct Preview(Covers);
+        impl cpui::App for Preview {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if self.0.cache.failed.is_empty() {
+                    return;
+                }
+                let image = self.0.preview_picture(ui, &Arc::from(COMMENT_IMAGE));
+                assert!(image.is_some_and(|result| result.is_err()));
+                self.0.retry_picture(ui, COMMENT_IMAGE);
+            }
+        }
+
+        let mut covers = Covers::new()?;
+        let key = format!("picture:{COMMENT_IMAGE}");
+        for delay in RETRY_DELAYS {
+            covers.cache.fail(key.clone(), true);
+            assert!(covers.picture(COMMENT_IMAGE).is_none());
+            assert!(covers.cache.cooling_down(&key));
+            covers.cache.frame += delay;
+            assert_eq!(covers.cache.next_retry.take(), Some(covers.cache.frame));
+            assert!(!covers.cache.cooling_down(&key));
+        }
+        covers.cache.fail(key.clone(), true);
+        assert!(
+            covers
+                .picture(COMMENT_IMAGE)
+                .is_some_and(|tile| tile.is_err())
+        );
+        assert!(covers.cache.cooling_down(&key));
+        assert!(covers.cache.next_retry.is_none());
+        let mut app = Preview(covers);
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(80., 80., 1.)?;
+        ctx.frame(&mut screen, &mut app);
+        assert!(!app.0.cache.failed.contains_key(&key));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn failed_decodes_never_enter_either_tier() -> anyhow::Result<()> {
         let mut covers = Covers::new()?;
         let result = load_image("bad", None, async { Ok(vec![0; 12]) }, 160, Kind::Thumbnail).await;
         covers.finish(Window::MAIN, "bad".into(), 160, result, None);
         assert!(covers.cache.ready.is_empty());
         assert!(covers.encoded.get("bad").is_none());
-        assert!(covers.cache.cooling_down("bad", Instant::now()));
+        assert!(covers.cache.cooling_down("bad"));
+        assert!(covers.cache.failed["bad"].exhausted());
+        assert!(covers.cache.next_retry.is_none());
         Ok(())
     }
 
     #[test]
-    fn fast_scrolling_preserves_encoded_space_but_visible_bitmaps_can_borrow_it() {
+    fn fast_scrolling_preserves_encoded_space_but_visible_bitmaps_can_borrow_it()
+    -> anyhow::Result<()> {
         let mut cache = Cache::new();
-        let bitmap = Bitmap::from_rgba(512, 512, vec![0; 1024 * 1024]);
+        let bitmap = Bitmap::from_rgba(512, 512, vec![0; 1024 * 1024])
+            .ok_or_else(|| anyhow::anyhow!("invalid image"))?;
         for id in 0..16 {
             assert!(cache.make_room(1024 * 1024, 1));
-            cache.finish(id.to_string(), 512, bitmap.clone(), cache.frame);
+            cache.finish(id.to_string(), 512, bitmap.clone());
         }
         assert_eq!(cache.bytes, MAX_BYTES);
         assert!(!cache.make_room(1, 1));
         cache.frame += Duration::from_millis(16);
         assert!(cache.make_room(1024 * 1024, 1));
         assert_eq!(cache.bytes + 1024 * 1024 + ENCODED_RESERVE, MAX_BYTES);
+        Ok(())
     }
 
     #[test]
-    fn cold_bitmaps_expire_after_scrolling_while_visible_ones_stay() {
+    fn player_frames_keep_idle_home_covers_until_they_leave_the_viewport() -> anyhow::Result<()> {
+        struct Gallery {
+            covers: Covers,
+            shown: std::ops::Range<usize>,
+        }
+        impl cpui::App for Gallery {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                self.covers.cache.frame += SCROLL_GRACE * 2;
+                for i in self.shown.clone() {
+                    assert!(self.covers.get(ui, &i.to_string(), 363).is_some());
+                }
+                self.covers.finish_frame(ui);
+            }
+        }
+        let mut covers = Covers::new()?;
+        let bitmap = Bitmap::from_rgba(363, 204, vec![255; rgba_bytes(363)])
+            .ok_or_else(|| anyhow::anyhow!("invalid test cover"))?;
+        for i in 0..30 {
+            covers.seed_thumbnail(&i.to_string(), bitmap.clone());
+        }
+        let mut app = Gallery {
+            covers,
+            shown: 0..30,
+        };
+        let player = Window::named("player");
+        let mut home = cpui::Context::new(crate::theme());
+        home.set_windows(Window::MAIN, &[Window::MAIN, player]);
+        let mut other = cpui::Context::new(crate::theme());
+        other.set_windows(player, &[Window::MAIN, player]);
+        let mut screen = cpui::Offscreen::new(80., 40., 1.)?;
+        home.frame(&mut screen, &mut app);
+        app.shown = 28..30;
+        other.frame(&mut screen, &mut app);
+        let larger = Bitmap::from_rgba(400, 225, vec![255; rgba_bytes(400)])
+            .ok_or_else(|| anyhow::anyhow!("invalid test cover"))?;
+        app.covers.seed_thumbnail("28", larger);
+        app.shown = 29..30;
+        other.frame(&mut screen, &mut app);
+        assert_eq!(app.covers.cache.ready.len(), 30);
+        assert!(app.covers.cache.make_room(5 * 1024 * 1024, 1));
+        assert_eq!(app.covers.cache.ready.len(), 30);
+
+        app.shown = 0..24;
+        home.frame(&mut screen, &mut app);
+        assert_eq!(app.covers.cache.ready.len(), 25);
+        assert!(app.covers.peek_thumbnail("29").is_some());
+        app.covers.close_window(player);
+        home.frame(&mut screen, &mut app);
+        assert_eq!(app.covers.cache.ready.len(), 24);
+        assert!(app.covers.peek_thumbnail("29").is_none());
+        app.covers.cache.frame += SCROLL_GRACE;
+        assert!(app.covers.cache.make_room(MAX_BYTES - WARM_BYTES, 1));
+        assert!(app.covers.cache.bytes <= WARM_BYTES);
+        Ok(())
+    }
+
+    #[test]
+    fn cold_bitmaps_expire_after_scrolling_while_visible_ones_stay() -> anyhow::Result<()> {
         let mut cache = Cache::new();
-        let bitmap = Bitmap::from_rgba(480, 270, vec![0; rgba_bytes(480)]);
+        let bitmap = Bitmap::from_rgba(480, 270, vec![0; rgba_bytes(480)])
+            .ok_or_else(|| anyhow::anyhow!("invalid image"))?;
         for id in 0..24 {
-            cache.finish(id.to_string(), 480, bitmap.clone(), cache.frame);
+            cache.finish(id.to_string(), 480, bitmap.clone());
         }
         assert!(cache.bytes > WARM_BYTES);
         assert_eq!(cache.trim_cold(), None);
@@ -1545,6 +1818,69 @@ mod tests {
         cache.frame += SCROLL_GRACE * 2;
         assert_eq!(cache.trim_cold(), None);
         assert!(cache.bytes <= WARM_BYTES);
+        Ok(())
+    }
+
+    #[test]
+    fn storyboard_scales_the_whole_grid_within_the_decode_budget() {
+        let mut shots = rigili_bilibili::VideoShot {
+            columns: 10,
+            rows: 10,
+            frame_width: 480,
+            frame_height: 270,
+            image: vec!["//bimp.hdslb.com/videoshotpvhdboss/a.jpg".into()],
+            index: vec![0.],
+        };
+        let source =
+            |shots: &rigili_bilibili::VideoShot| shots.frame_at(0.).and_then(storyboard_source);
+        assert_eq!(
+            source(&shots),
+            Some((
+                "https://bimp.hdslb.com/videoshotpvhdboss/a.jpg@1600w_900h.webp".into(),
+                1600,
+                900
+            ))
+        );
+        shots.frame_width = 90;
+        shots.frame_height = 160;
+        assert_eq!(
+            source(&shots),
+            Some((
+                "https://bimp.hdslb.com/videoshotpvhdboss/a.jpg@540w_960h.webp".into(),
+                540,
+                960
+            ))
+        );
+        shots.frame_width = 160;
+        shots.frame_height = 90;
+        assert_eq!(
+            source(&shots),
+            Some((
+                "https://bimp.hdslb.com/videoshotpvhdboss/a.jpg".into(),
+                1600,
+                900
+            ))
+        );
+        shots.columns = u32::MAX / 160;
+        assert!(source(&shots).is_none());
+    }
+
+    #[tokio::test]
+    async fn storyboard_decodes_from_cache_above_the_thumbnail_limit() -> anyhow::Result<()> {
+        let mut encoded = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(1600, 900).write_to(&mut encoded, ImageFormat::WebP)?;
+        let bytes: Arc<[u8]> = encoded.into_inner().into();
+        assert!(decode_bounded(&bytes, 1600, 900).is_none());
+        let sheet = load_image(
+            "sprite",
+            Some(bytes),
+            async { panic!("unexpected download") },
+            1600,
+            Kind::Sprite { height: 900 },
+        )
+        .await;
+        assert_eq!(sheet?.bitmap.size(), (1600, 900));
+        Ok(())
     }
 
     #[test]
@@ -1602,9 +1938,11 @@ mod tests {
         let mut covers = Covers::new()?;
         let pixels = vec![0; rgba_bytes(221)];
         let bitmap = Bitmap::from_rgba(221, 124, pixels).and_then(widescreen_bitmap);
-        covers
-            .cache
-            .finish("image".into(), 221, bitmap, Instant::now());
+        covers.cache.finish(
+            "image".into(),
+            221,
+            bitmap.ok_or_else(|| anyhow::anyhow!("invalid image"))?,
+        );
         let mut ctx = cpui::Context::new(cpui::Theme::light());
         let mut screen = cpui::Offscreen::new(320., 180., 1.)?;
         ctx.frame(&mut screen, &mut Thumbnails(covers));
@@ -1646,8 +1984,8 @@ mod tests {
             covers.cache.finish(
                 key.into(),
                 160,
-                Bitmap::from_rgba(16, h, vec![0; 16 * h as usize * 4]),
-                Instant::now(),
+                Bitmap::from_rgba(16, h, vec![0; 16 * h as usize * 4])
+                    .ok_or_else(|| anyhow::anyhow!("invalid image"))?,
             );
         }
         let mut ctx = cpui::Context::new(cpui::Theme::light());
@@ -1696,38 +2034,30 @@ mod tests {
     }
 
     #[test]
-    fn reserves_pending_bytes_without_evicting_this_frame() {
+    fn reserves_pending_bytes_without_evicting_this_frame() -> anyhow::Result<()> {
         let mut cache = Cache::new();
-        let now = Instant::now();
-        cache.finish(
-            "old".into(),
-            160,
-            Bitmap::from_rgba(1, 1, [0; 4].to_vec()),
-            now,
-        );
+        let bitmap = Bitmap::from_rgba(1, 1, [0; 4].to_vec())
+            .ok_or_else(|| anyhow::anyhow!("invalid image"))?;
+        cache.finish("old".into(), 160, bitmap.clone());
         cache.frame += Duration::from_millis(1);
-        cache.finish(
-            "new".into(),
-            160,
-            Bitmap::from_rgba(1, 1, [0; 4].to_vec()),
-            now,
-        );
+        cache.finish("new".into(), 160, bitmap);
         assert!(cache.make_room(MAX_BYTES - 4, 1));
         assert!(!cache.ready.contains_key("old"));
         assert!(!cache.make_room(MAX_BYTES, 1));
         assert_eq!(cache.bytes, 4);
+        Ok(())
     }
 
     #[test]
     fn failures_expire_and_are_bounded() {
         let mut cache = Cache::new();
-        let now = Instant::now();
         for id in 0..=MAX_FAILURES {
-            cache.finish(id.to_string(), 160, None, now);
+            cache.fail(id.to_string(), false);
         }
         assert_eq!(cache.failed.len(), MAX_FAILURES);
         let last = MAX_FAILURES.to_string();
-        assert!(cache.cooling_down(&last, now));
-        assert!(!cache.cooling_down(&last, now + RETRY_AFTER));
+        assert!(cache.cooling_down(&last));
+        cache.frame += RETRY_AFTER;
+        assert!(!cache.cooling_down(&last));
     }
 }

@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use cpui::{Align, IconName, Rect, Side, Ui};
 use rigili_bilibili::{
-    ApiError, Client, Danmaku, DanmakuMode, LiveDanmaku, SubtitleFile, SubtitleTrack,
+    ApiError, Client, Danmaku, DanmakuMode, LiveDanmaku, PlayerInfo, SubtitleFile, SubtitleTrack,
 };
 use rigili_player::{PlaybackPhase, PlayerStatus};
 
@@ -137,7 +137,7 @@ impl Timed {
         &mut self,
         ui: &mut Ui<'_>,
         client: &Arc<Client>,
-        source: &Source,
+        source: &mut Source,
         target: &Target,
         status: &PlayerStatus,
     ) {
@@ -243,7 +243,7 @@ impl Timed {
         ui.request_repaint();
     }
 
-    fn request_languages(&mut self, ui: &Ui<'_>, client: &Arc<Client>, source: &Source) {
+    fn request_languages(&mut self, ui: &Ui<'_>, client: &Arc<Client>, source: &mut Source) {
         if matches!(self.languages, Load::Idle)
             && let Some(info) = &source.subtitles
         {
@@ -255,11 +255,16 @@ impl Timed {
                 let episode = source.episode;
                 async move {
                     let info = client.player_info(&bvid, cid, episode).await?;
-                    Ok(Languages::new(info.subtitle.tracks().cloned()))
+                    Ok(Languages::from_retry(info))
                 }
             });
         } else {
             self.languages.poll();
+        }
+        if let Load::Ready(languages) = &mut self.languages
+            && let Some(info) = languages.recovered.take()
+        {
+            source.set_player_info(info);
         }
     }
 
@@ -499,9 +504,16 @@ struct Languages {
     tracks: Vec<SubtitleTrack>,
     selected: usize,
     file: Load<SubtitleFile>,
+    recovered: Option<PlayerInfo>,
 }
 
 impl Languages {
+    fn from_retry(info: PlayerInfo) -> Self {
+        let mut languages = Self::new(info.subtitle.tracks().cloned());
+        languages.recovered = Some(info);
+        languages
+    }
+
     fn new(tracks: impl Iterator<Item = SubtitleTrack>) -> Self {
         let tracks: Vec<_> = tracks
             .filter(|track| subtitle_url_allowed(&track.url()))
@@ -510,6 +522,7 @@ impl Languages {
             selected: SubtitleTrack::default_index(&tracks).unwrap_or_default(),
             tracks,
             file: Load::Idle,
+            recovered: None,
         }
     }
 
@@ -1074,6 +1087,36 @@ mod tests {
     }
 
     #[test]
+    fn subtitle_retry_restores_chapters_without_changing_playback_start() -> anyhow::Result<()> {
+        struct Retry(Timed, Arc<Client>, Source);
+        impl cpui::App for Retry {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                self.0.request_languages(ui, &self.1, &mut self.2);
+            }
+        }
+        let info = serde_json::from_str(
+            r#"{"last_play_time":9000,"view_points":[{"type":2,"content":"开场"}]}"#,
+        )?;
+        let (send, job) = Job::controlled();
+        let mut app = Retry(
+            Timed::default(),
+            Arc::new(Client::with_data_dir(None)?),
+            Source::default(),
+        );
+        app.0.languages = Load::Pending(job);
+        app.2.bvid = "BV1".into();
+        app.2.start = Some(3.);
+        assert!(send.send(Ok(Languages::from_retry(info))).is_ok());
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(100., 50., 1.)?;
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.2.chapters[0].title, "开场");
+        assert!(app.2.subtitles.is_some());
+        assert_eq!(app.2.start, Some(3.));
+        Ok(())
+    }
+
+    #[test]
     fn subtitle_popup_selects_tracks_and_keeps_position_separate() -> anyhow::Result<()> {
         #[derive(Default)]
         struct Bar {
@@ -1167,6 +1210,7 @@ mod tests {
             tracks: vec![SubtitleTrack::default(), SubtitleTrack::default()],
             selected: 1,
             file: Load::Ready(SubtitleFile { body: vec![] }),
+            recovered: None,
         };
         let mut enabled = true;
         languages.select(None, &mut enabled);

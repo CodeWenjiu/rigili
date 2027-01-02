@@ -1,12 +1,12 @@
+rigili_macro::mod_prv!(progress);
+
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use cpui::{
-    Color, Container, Frame, Gradient, IconName, Key, Place, Rect, Shortcut, Side, Sizing, Ui,
-};
-use rigili_bilibili::Client;
+use cpui::{Color, Container, Frame, Gradient, IconName, Key, Place, Rect, Shortcut, Side, Ui};
+use rigili_bilibili::{Client, VideoShot};
 use rigili_player::{AudioState, PlaybackPhase, Player, PlayerStatus, TabMode, TransferKind};
 
 use crate::tooltip::{self, Hint};
@@ -17,7 +17,7 @@ use crate::{
     info::{Group, Rows, Selection},
     preferences::{Preferences, Style},
     queue::{Queue, Sound},
-    request::{Job, Stream},
+    request::{Job, Resource, Stream},
     source::{self, LiveStream, Source},
     timed::Timed,
     video::Video,
@@ -474,6 +474,7 @@ pub(crate) struct Playback {
     engine: Option<Player>,
     video: Video,
     scrub: Option<f64>,
+    shots: Resource<u64, VideoShot>,
     loading: Option<Loading>,
     live_switch: Option<LiveSwitch>,
     source: Option<Source>,
@@ -778,6 +779,7 @@ impl Playback {
         self.save();
         self.finished = None;
         self.scrub = None;
+        self.shots.invalidate();
         self.controls.interacting = false;
         self.controls.notice = None;
         self.retry_after = None;
@@ -1271,7 +1273,7 @@ impl Playback {
                         .w(video_width)
                         .gap(0)
                         .children(|ui| {
-                            paint_progress(ui, status, status.time_pos, true);
+                            progress::mini(ui, status, &source.chapters);
                         });
                 }
             } else {
@@ -1291,11 +1293,26 @@ impl Playback {
                         });
                     }
                     if seekable {
-                        let (seek, preview) = progress_bar(ui, status, &mut self.scrub);
+                        let (seek, preview) = progress::bar(
+                            ui,
+                            status,
+                            &source.chapters,
+                            &mut self.scrub,
+                            |ui, time| {
+                                progress::storyboard(
+                                    ui,
+                                    client,
+                                    covers,
+                                    source,
+                                    &mut self.shots,
+                                    time,
+                                )
+                            },
+                        );
                         self.controls.interacting |= preview;
-                        if let Some(seconds) = seek {
+                        if let Some(time) = seek {
                             next = None;
-                            player.seek(seconds);
+                            player.seek(time);
                         }
                     }
                     let compact = video_width < if live { 420. } else { 700. };
@@ -1676,31 +1693,6 @@ impl Playback {
     }
 }
 
-// CPUI 0.4.3 maps the slider's endpoints to the centers of its 16px thumb.
-const THUMB_RADIUS: f32 = 8.;
-const SEEK_HEIGHT: f32 = 24.;
-
-fn seek_time(rect: Rect, x: f32, duration: f64) -> f64 {
-    let span = (rect.w - 2. * THUMB_RADIUS).max(1.);
-    f64::from(((x - rect.x - THUMB_RADIUS) / span).clamp(0., 1.)) * duration
-}
-
-fn buffered_fractions(status: &PlayerStatus) -> impl Iterator<Item = (f32, f32)> + '_ {
-    let duration = status.duration;
-    status.buffered.iter().filter_map(move |range| {
-        if !duration.is_finite()
-            || duration <= 0.
-            || !range.start.is_finite()
-            || !range.end.is_finite()
-        {
-            return None;
-        }
-        let start = (range.start / duration).clamp(0., 1.) as f32;
-        let end = (range.end / duration).clamp(0., 1.) as f32;
-        (start < end).then_some((start, end))
-    })
-}
-
 fn loading_label(status: &PlayerStatus, has_frame: bool) -> Option<&'static str> {
     if status.error.is_some() || matches!(status.phase, PlaybackPhase::Idle | PlaybackPhase::Ended)
     {
@@ -1784,100 +1776,6 @@ fn video_indicators(
             }
         });
     });
-}
-
-fn paint_progress(ui: &mut Ui<'_>, status: &PlayerStatus, time: f64, mini: bool) {
-    let height = if mini { 2. } else { SEEK_HEIGHT };
-    ui.canvas(Sizing::FILL, height)
-        .pointer_events_none()
-        .paint(|p| {
-            let (width, _) = p.size();
-            let inset = if mini { 0. } else { THUMB_RADIUS };
-            let span = width - 2. * inset;
-            if span <= 0. {
-                return;
-            }
-            let played = (time / status.duration).clamp(0., 1.) as f32 * span;
-            let thickness = if mini { height } else { 4. };
-            let y = (height - thickness) / 2.;
-            let theme = *p.theme();
-            let buffered = theme.muted.mix(theme.foreground, 0.38);
-            for (start, end) in buffered_fractions(status) {
-                let left = (start * span).max(played + inset);
-                let right = end * span;
-                if right > left {
-                    p.rect(
-                        Rect::new(inset + left, y, right - left, thickness),
-                        buffered,
-                    );
-                }
-            }
-            if mini && played > 0. {
-                p.rect(Rect::new(0., 0., played, height), theme.accent);
-            }
-        });
-}
-
-fn progress_bar(
-    ui: &mut Ui<'_>,
-    status: &PlayerStatus,
-    scrub: &mut Option<f64>,
-) -> (Option<f64>, bool) {
-    let mut time = scrub.unwrap_or(status.time_pos).clamp(0., status.duration);
-    ui.row()
-        .w_fill()
-        .min_w(0)
-        .gap(6)
-        .items_center()
-        .children(|ui| {
-            let response = ui.stack().w_fill().min_w(0).h(SEEK_HEIGHT).children(|ui| {
-                let response = ui
-                    .slider(&mut time, 0.0..=status.duration)
-                    .w_fill()
-                    .min_h(SEEK_HEIGHT)
-                    .aria_label("播放进度")
-                    .response();
-                paint_progress(ui, status, time, false);
-                response
-            });
-            let rect = response.rect();
-            let pointer = ui.pointer().map(|(x, _)| x);
-            if (response.hovered() || response.pressed())
-                && rect.w > 0.
-                && let Some(x) = pointer
-            {
-                let preview = seek_time(rect, x, status.duration);
-                let left = (x - 40.).clamp(rect.x, rect.x + (rect.w - 80.).max(0.));
-                ui.overlay(Place::At(left, rect.y - 36.))
-                    .w(80)
-                    .py(4)
-                    .items_center()
-                    .rounded_md()
-                    .bg_surface()
-                    .bordered()
-                    .children(|ui| {
-                        ui.text(clock(preview)).text_sm().font_semibold();
-                    });
-                ui.request_repaint_after(Duration::from_millis(33));
-            }
-            if response.released() {
-                let pending = scrub.take();
-                if ui.input().cancel {
-                    return (None, false);
-                }
-                return (
-                    pointer
-                        .map(|x| seek_time(rect, x, status.duration))
-                        .or(pending),
-                    response.hovered(),
-                );
-            }
-            *scrub = response.pressed().then_some(time);
-            (
-                (response.changed() && !response.pressed()).then_some(time),
-                response.hovered(),
-            )
-        })
 }
 
 fn play_button(ui: &mut Ui<'_>, status: &PlayerStatus) -> bool {
@@ -2167,177 +2065,7 @@ pub(crate) fn assert_sidebar_card_focus(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rigili_player::BufferedRange;
-
-    #[test]
-    fn buffered_ranges_preserve_gaps_and_ignore_invalid_data() {
-        let mut status = PlayerStatus {
-            duration: 100.,
-            buffered: vec![
-                BufferedRange {
-                    start: -3.,
-                    end: 25.,
-                },
-                BufferedRange {
-                    start: 40.,
-                    end: 40.,
-                },
-                BufferedRange {
-                    start: 60.,
-                    end: 55.,
-                },
-                BufferedRange {
-                    start: f64::NAN,
-                    end: 70.,
-                },
-                BufferedRange {
-                    start: 0.,
-                    end: f64::INFINITY,
-                },
-                BufferedRange {
-                    start: 75.,
-                    end: 130.,
-                },
-                BufferedRange {
-                    start: 125.,
-                    end: 150.,
-                },
-            ],
-            ..PlayerStatus::default()
-        };
-        assert_eq!(
-            buffered_fractions(&status).collect::<Vec<_>>(),
-            [(0., 0.25), (0.75, 1.)]
-        );
-        for duration in [0., -1., f64::INFINITY, f64::NAN] {
-            status.duration = duration;
-            assert_eq!(buffered_fractions(&status).next(), None);
-        }
-    }
-
-    #[test]
-    fn seek_preview_matches_thumb_centers_and_clamps_outside_drag() {
-        let rect = Rect::new(50., 80., 216., 24.);
-        for (x, seconds) in [
-            (0., 0.),
-            (58., 0.),
-            (108., 900.),
-            (158., 1800.),
-            (258., 3600.),
-            (500., 3600.),
-        ] {
-            assert_eq!(seek_time(rect, x, 3600.), seconds);
-        }
-    }
-
-    #[test]
-    fn fullscreen_mini_track_distinguishes_played_buffered_and_empty() -> anyhow::Result<()> {
-        struct Mini(PlayerStatus);
-        impl cpui::App for Mini {
-            fn ui(&mut self, ui: &mut Ui<'_>) {
-                ui.overlay(Place::Edge(Side::Bottom))
-                    .w(200)
-                    .gap(0)
-                    .children(|ui| {
-                        paint_progress(ui, &self.0, self.0.time_pos, true);
-                    });
-            }
-        }
-        let mut app = Mini(PlayerStatus {
-            duration: 100.,
-            time_pos: 25.,
-            buffered: vec![
-                BufferedRange {
-                    start: 10.,
-                    end: 50.,
-                },
-                BufferedRange {
-                    start: 75.,
-                    end: 90.,
-                },
-            ],
-            ..PlayerStatus::default()
-        });
-        let mut screen = cpui::Offscreen::new(300., 60., 1.)?;
-        let mut ctx = cpui::Context::new(crate::theme());
-        ctx.frame(&mut screen, &mut app);
-        ctx.frame(&mut screen, &mut app);
-        let row = &screen.snapshot().pixels[59 * 300..];
-        assert_ne!(row[30], row[70]);
-        assert_ne!(row[70], row[120]);
-        assert_eq!(row[70], row[160]);
-        assert_eq!(row[120], row[250]);
-        Ok(())
-    }
-
-    #[test]
-    fn hover_is_read_only_and_drag_commits_once_on_release() -> anyhow::Result<()> {
-        #[derive(Default)]
-        struct Seek {
-            scrub: Option<f64>,
-            seeks: Vec<f64>,
-        }
-        impl cpui::App for Seek {
-            fn ui(&mut self, ui: &mut Ui<'_>) {
-                let status = PlayerStatus {
-                    duration: 100.,
-                    ..PlayerStatus::default()
-                };
-                ui.column().fill().gap(0).children(|ui| {
-                    ui.row().w_fill().h(64).children(|_| {});
-                    if let (Some(time), _) = progress_bar(ui, &status, &mut self.scrub) {
-                        self.seeks.push(time);
-                    }
-                });
-            }
-        }
-        let mut app = Seek::default();
-        let mut screen = cpui::Offscreen::new(480., 120., 1.)?;
-        let mut ctx = cpui::Context::new(crate::theme());
-        ctx.frame(&mut screen, &mut app);
-        ctx.frame(&mut screen, &mut app);
-        let before = screen.snapshot().pixels[..60 * 480].to_vec();
-        ctx.input.pointer = Some((240., 76.));
-        ctx.frame(&mut screen, &mut app);
-        ctx.frame(&mut screen, &mut app);
-        assert!(
-            before.as_slice() != &screen.snapshot().pixels[..60 * 480],
-            "hover preview was not drawn above the track"
-        );
-        assert!(app.scrub.is_none() && app.seeks.is_empty());
-        ctx.input.pressed = true;
-        ctx.input.down = true;
-        ctx.frame(&mut screen, &mut app);
-        assert!(app.scrub.is_some_and(|t| (t - 50.).abs() < 2.));
-        ctx.input.pressed = false;
-        ctx.input.pointer = Some((340., 76.));
-        ctx.frame(&mut screen, &mut app);
-        assert!(app.scrub.is_some_and(|t| t > 70.));
-        assert!(app.seeks.is_empty());
-        ctx.input.down = false;
-        ctx.input.released = true;
-        ctx.frame(&mut screen, &mut app);
-        ctx.frame(&mut screen, &mut app);
-        assert!(app.scrub.is_none());
-        assert_eq!(app.seeks.len(), 1);
-        assert!((70.0..85.0).contains(&app.seeks[0]));
-        ctx.input.pointer = Some((150., 76.));
-        ctx.input.pressed = true;
-        ctx.input.down = true;
-        ctx.frame(&mut screen, &mut app);
-        ctx.input.down = false;
-        ctx.input.cancel = true;
-        ctx.frame(&mut screen, &mut app);
-        assert!(app.scrub.is_none());
-        assert_eq!(app.seeks.len(), 1);
-        ctx.input.pressed = true;
-        ctx.input.released = true;
-        ctx.frame(&mut screen, &mut app);
-        assert_eq!(app.seeks.len(), 2);
-        assert!(app.seeks[1] < 40.);
-        Ok(())
-    }
-
+    use cpui::Sizing;
     #[test]
     fn controls_follow_video_activity_and_stay_visible_during_interaction() {
         use ControlState::{Idle, Outside, Visible};
@@ -2607,9 +2335,15 @@ mod tests {
                                     ..Default::default()
                                 };
                                 assert!(
-                                    progress_bar(ui, &status, &mut self.playback.scrub)
-                                        .0
-                                        .is_none()
+                                    progress::bar(
+                                        ui,
+                                        &status,
+                                        &[],
+                                        &mut self.playback.scrub,
+                                        |_, _| None
+                                    )
+                                    .0
+                                    .is_none()
                                 );
                                 ui.row().w_fill().h(30).children(|ui| {
                                     ui.text("极长的音视频轨道名称".repeat(40))
@@ -3161,7 +2895,9 @@ mod tests {
             .collect();
         assert!(source.update_detail(detail));
         let detail = source.detail.clone();
+        playback.shots = Resource::ready(1, VideoShot::default());
         playback.open(target(2), false);
+        assert!(playback.shots.key().is_none());
         assert!(playback.changing_part && playback.source.is_none());
         let pending = playback
             .pending
