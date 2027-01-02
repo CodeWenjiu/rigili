@@ -1,3 +1,8 @@
+use std::{
+    error::Error as _,
+    io::{self, ErrorKind},
+};
+
 use reqwest::{Error as ReqwestError, StatusCode};
 use thiserror::Error;
 
@@ -18,6 +23,35 @@ pub enum ApiError {
 }
 
 impl ApiError {
+    pub fn is_transient(&self) -> bool {
+        let temporary = |status: StatusCode| matches!(status.as_u16(), 408 | 429 | 500..=599);
+        match self {
+            Self::Status(status) => temporary(*status),
+            Self::Http(error) if error.is_timeout() => true,
+            Self::Http(error) if error.is_decode() => {
+                // reqwest wraps an interrupted response body in a decode error.
+                std::iter::successors(error.source(), |&e| e.source())
+                    .filter_map(|cause| cause.downcast_ref::<io::Error>())
+                    .any(|cause| {
+                        matches!(
+                            cause.kind(),
+                            ErrorKind::ConnectionAborted
+                                | ErrorKind::ConnectionReset
+                                | ErrorKind::BrokenPipe
+                                | ErrorKind::UnexpectedEof
+                        )
+                    })
+            }
+            Self::Http(error) => {
+                error.is_request()
+                    || error.is_connect()
+                    || error.is_body()
+                    || error.status().is_some_and(temporary)
+            }
+            _ => false,
+        }
+    }
+
     pub fn is_login_required(&self) -> bool {
         matches!(self, Self::Bilibili { code: -101, .. })
     }
@@ -40,5 +74,39 @@ impl ApiError {
 impl From<ReqwestError> for ApiError {
     fn from(error: ReqwestError) -> Self {
         Self::Http(error.without_url())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_errors_exclude_permanent_failures() -> Result<(), Box<dyn std::error::Error>> {
+        for status in [408, 429, 500, 502, 503, 599] {
+            assert!(ApiError::Status(StatusCode::from_u16(status)?).is_transient());
+        }
+        for status in [400, 401, 403, 404, 410, 412, 416] {
+            assert!(!ApiError::Status(StatusCode::from_u16(status)?).is_transient());
+        }
+        for code in [-101, -352, -401, -412, -500] {
+            assert!(
+                !ApiError::Bilibili {
+                    code,
+                    message: String::new()
+                }
+                .is_transient()
+            );
+        }
+        assert!(!ApiError::InvalidResponse(String::new()).is_transient());
+        assert!(!ApiError::Live(String::new()).is_transient());
+        let invalid = reqwest::Client::builder()
+            .build()?
+            .get("://invalid")
+            .build()
+            .err()
+            .ok_or("invalid URL accepted")?;
+        assert!(!ApiError::from(invalid).is_transient());
+        Ok(())
     }
 }

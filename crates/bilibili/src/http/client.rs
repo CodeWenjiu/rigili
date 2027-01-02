@@ -6,7 +6,7 @@ use std::{
 };
 
 use reqwest::{
-    Client as HttpClient, RequestBuilder, Response, StatusCode, Url,
+    Client as HttpClient, Method, RequestBuilder, Response, StatusCode, Url,
     cookie::{CookieStore, Jar},
     header::{ACCEPT, ACCEPT_LANGUAGE, HeaderMap, HeaderValue, ORIGIN, REFERER},
 };
@@ -182,8 +182,7 @@ impl Client {
     where
         T: DeserializeOwned + Default,
     {
-        let response = self.send(url, || self.http.get(url).query(params)).await?;
-        let body = self.body(url, response).await?;
+        let body = self.send(url, || self.http.get(url).query(params)).await?;
         self.parse_or_default(&body)
     }
 
@@ -241,7 +240,7 @@ impl Client {
         referer: Option<&str>,
         params: &[(&str, String)],
     ) -> Result<Option<serde_json::Value>, ApiError> {
-        let response = self
+        let body = self
             .send(url, || {
                 let request = self.http.post(url);
                 let request = match referer {
@@ -251,7 +250,6 @@ impl Client {
                 request.form(params)
             })
             .await?;
-        let body = self.body(url, response).await?;
         self.parse_ack(&body)
     }
 
@@ -262,16 +260,19 @@ impl Client {
         referer: &str,
         params: &[(&str, String)],
     ) -> Result<String, ApiError> {
-        let response = self
-            .send_with_limit(url, 1, || {
+        self.send_with_limit(
+            url,
+            1,
+            || {
                 self.http
                     .post(url)
                     .header(ORIGIN, origin)
                     .header(REFERER, referer)
                     .form(params)
-            })
-            .await?;
-        self.body(url, response).await
+            },
+            Response::text,
+        )
+        .await
     }
 
     async fn ensure_buvid(&self) -> Result<(), ApiError> {
@@ -316,36 +317,15 @@ impl Client {
     where
         T: DeserializeOwned,
     {
-        let response = self.send(url, || self.http.get(url)).await?;
-        let body = self.body(url, response).await?;
+        let body = self.send(url, || self.http.get(url)).await?;
         Ok(serde_json::from_str(&body)?)
     }
 
     pub(crate) async fn get_bytes(&self, url: &str) -> Result<Vec<u8>, ApiError> {
-        let response = self.send(url, || self.http.get(url)).await?;
-        let started = Instant::now();
-        let status = response.status();
-        let body = response.bytes().await?;
-        rigili_monitor::monitor!(
-            "http",
-            "{url} {status} {} bytes in {:?}",
-            body.len(),
-            started.elapsed()
-        );
+        let body = self
+            .send_with_limit(url, RETRY_LIMIT, || self.http.get(url), Response::bytes)
+            .await?;
         Ok(body.to_vec())
-    }
-
-    async fn body(&self, url: &str, response: Response) -> Result<String, ApiError> {
-        let started = Instant::now();
-        let status = response.status();
-        let body = response.text().await?;
-        rigili_monitor::monitor!(
-            "http",
-            "{url} {status} {} bytes in {:?}",
-            body.len(),
-            started.elapsed()
-        );
-        Ok(body)
     }
 
     async fn json<T>(
@@ -356,8 +336,7 @@ impl Client {
     where
         T: DeserializeOwned,
     {
-        let response = self.send(url, request).await?;
-        let body = self.body(url, response).await?;
+        let body = self.send(url, request).await?;
         self.parse(&body)
     }
 
@@ -426,16 +405,23 @@ impl Client {
         &self,
         url: &str,
         request: impl Fn() -> RequestBuilder + Send,
-    ) -> Result<Response, ApiError> {
-        self.send_with_limit(url, RETRY_LIMIT, request).await
+    ) -> Result<String, ApiError> {
+        self.send_with_limit(url, RETRY_LIMIT, request, Response::text)
+            .await
     }
 
-    async fn send_with_limit(
+    async fn send_with_limit<T, F>(
         &self,
         url: &str,
         limit: usize,
         request: impl Fn() -> RequestBuilder + Send,
-    ) -> Result<Response, ApiError> {
+        read: impl Fn(Response) -> F + Send,
+    ) -> Result<T, ApiError>
+    where
+        T: AsRef<[u8]>,
+        F: Future<Output = reqwest::Result<T>>,
+    {
+        let url = url.split(['?', '#']).next().unwrap_or_default();
         if let Err(error) = self.ensure_buvid().await {
             rigili_monitor::monitor!("http", "fingerprint failed: {error}");
         }
@@ -450,61 +436,54 @@ impl Client {
             rigili_monitor::monitor!("http", "{url} waited {queued_for:?} for a request slot");
         }
 
-        let mut attempt = 0;
+        let mut attempt = 1;
         loop {
             let slot_wait = self.wait_for_slot().await;
             let started = Instant::now();
-            match request().send().await {
+            let request = request().build()?;
+            let get = request.method() == Method::GET;
+            let error = match self.http.execute(request).await {
                 Ok(response) if response.status().is_success() => {
-                    rigili_monitor::monitor!(
-                        "http",
-                        "{url} {} in {:?} (attempt {}, rate-limit wait {slot_wait:?})",
-                        response.status(),
-                        started.elapsed(),
-                        attempt + 1
-                    );
-                    return Ok(response);
+                    let status = response.status();
+                    match read(response).await {
+                        Ok(body) => {
+                            rigili_monitor::monitor!(
+                                "http",
+                                "{url} {status} {} bytes in {:?} (attempt {attempt}, rate-limit wait {slot_wait:?})",
+                                body.as_ref().len(),
+                                started.elapsed()
+                            );
+                            return Ok(body);
+                        }
+                        Err(error) if !get => return Err(error.into()),
+                        Err(error) => ApiError::from(error),
+                    }
                 }
-                Ok(response) if retryable_status(response.status()) && attempt + 1 < limit => {
-                    rigili_monitor::monitor!(
-                        "http",
-                        "{url} {} in {:?}, retrying (attempt {}/{limit})",
-                        response.status(),
-                        started.elapsed(),
-                        attempt + 1
-                    );
+                Ok(response) => ApiError::Status(response.status()),
+                Err(error) => ApiError::from(error),
+            };
+            let retryable = if get {
+                error.is_transient()
+            } else {
+                match &error {
+                    ApiError::Http(e) => e.is_timeout() || e.is_connect(),
+                    ApiError::Status(s) => {
+                        s.is_server_error() || *s == StatusCode::TOO_MANY_REQUESTS
+                    }
+                    _ => false,
                 }
-                Ok(response) => {
-                    rigili_monitor::monitor!(
-                        "http",
-                        "{url} {} in {:?}, giving up after {} attempt(s)",
-                        response.status(),
-                        started.elapsed(),
-                        attempt + 1
-                    );
-                    return Err(ApiError::Status(response.status()));
-                }
-                Err(error) if retryable_error(&error) && attempt + 1 < limit => {
-                    rigili_monitor::monitor!(
-                        "http",
-                        "{url} failed in {:?}: {error}, retrying (attempt {}/{limit})",
-                        started.elapsed(),
-                        attempt + 1
-                    );
-                }
-                Err(error) => {
-                    rigili_monitor::monitor!(
-                        "http",
-                        "{url} failed in {:?}: {error}, giving up after {} attempt(s)",
-                        started.elapsed(),
-                        attempt + 1
-                    );
-                    return Err(ApiError::from(error));
-                }
+            };
+            rigili_monitor::monitor!(
+                "http",
+                "{url} failed in {:?}: {error} (attempt {attempt}/{limit})",
+                started.elapsed()
+            );
+            if attempt >= limit || !retryable {
+                return Err(error);
             }
 
-            attempt += 1;
             let delay = RETRY_DELAY * 2u32.pow(attempt as u32 - 1);
+            attempt += 1;
             rigili_monitor::monitor!("http", "{url} retrying in {delay:?}");
             tokio::time::sleep(delay).await;
         }
@@ -552,14 +531,6 @@ where
         .data
         .or(envelope.result)
         .ok_or_else(|| ApiError::InvalidResponse("响应缺少 data".into()))
-}
-
-fn retryable_status(status: StatusCode) -> bool {
-    status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS
-}
-
-fn retryable_error(error: &reqwest::Error) -> bool {
-    error.is_timeout() || error.is_connect()
 }
 
 pub(crate) fn unix_timestamp() -> u64 {
@@ -647,11 +618,102 @@ fn lock_cookies(
 mod tests {
     use super::*;
     use crate::{PlayUrl, Popular, Session, SpaceRelationStatus, VideoInfo};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::{collections::BTreeMap, fs, path::PathBuf};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     const POPULAR_FIXTURE: &str = include_str!("../../fixtures/popular.json");
     const VIEW_FIXTURE: &str = include_str!("../../fixtures/view.json");
     const PLAYURL_FIXTURE: &str = include_str!("../../fixtures/playurl.json");
+    const TRUNCATED: &str = "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nxyz";
+    const SUCCESS: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n42";
+
+    type FixtureResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    async fn fixture<const N: usize>(
+        responses: [&'static str; N],
+    ) -> FixtureResult<(Client, String, Arc<AtomicUsize>)> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/test?w_rid=secret", listener.local_addr()?);
+        let mut client = Client::with_data_dir(None)?;
+        client.buvid.set(())?;
+        client.http = HttpClient::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        tokio::spawn(async move {
+            for response in responses {
+                let (mut socket, _) = listener.accept().await?;
+                let mut lines = BufReader::new(&mut socket).lines();
+                while lines
+                    .next_line()
+                    .await?
+                    .is_some_and(|line| !line.is_empty())
+                {}
+                count.fetch_add(1, Ordering::Relaxed);
+                socket.write_all(response.as_bytes()).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        Ok((client, url, calls))
+    }
+
+    #[tokio::test]
+    async fn get_retries_disconnects_before_and_after_headers() -> FixtureResult {
+        let (client, url, calls) = fixture(["", TRUNCATED, SUCCESS]).await?;
+        assert_eq!(client.get_raw::<u32>(&url).await?, 42);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn status_and_body_failures_share_one_retry_limit() -> FixtureResult {
+        let (client, url, calls) = fixture([
+            "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\n\r\n",
+            TRUNCATED,
+            TRUNCATED,
+            SUCCESS,
+        ])
+        .await?;
+        let error = client
+            .get_bytes(&url)
+            .await
+            .err()
+            .ok_or("unexpected success")?;
+        assert!(error.is_transient(), "{error:?}");
+        assert!(!error.to_string().contains("secret"));
+        assert_eq!(calls.load(Ordering::Relaxed), RETRY_LIMIT);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_does_not_retry_denied_or_invalid_responses() -> FixtureResult {
+        for response in [
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"code\":-412}",
+            SUCCESS,
+        ] {
+            let (client, url, calls) = fixture([response, SUCCESS]).await?;
+            let error = client
+                .get_json::<u32>(&url, &[])
+                .await
+                .err()
+                .ok_or("unexpected success")?;
+            assert!(!error.is_transient());
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn post_does_not_repeat_after_a_partial_reply() -> FixtureResult {
+        let (client, url, calls) = fixture([TRUNCATED, SUCCESS]).await?;
+        assert!(client.post_form_ack(&url, &[]).await.is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rigili-client-{}-{name}", std::process::id()));
