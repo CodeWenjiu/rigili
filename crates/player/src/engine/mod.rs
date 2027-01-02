@@ -792,7 +792,8 @@ impl EngineState {
         let Some(sink) = &mut self.audio_sink else {
             return;
         };
-        if self.audio_eof && sink.buffered_frames() == 0 {
+        let at_end = self.duration > 0. && self.clock.time() >= self.duration;
+        if self.audio_eof && sink.buffered_frames() == 0 && !at_end {
             self.fail_audio("音轨没有可播放的音频数据");
             return;
         }
@@ -1683,9 +1684,10 @@ mod tests {
 
     #[test]
     fn empty_or_timed_out_audio_fails_at_the_requested_position() {
-        for eof in [false, true] {
+        for (eof, duration) in [(false, 0.), (true, 0.), (true, 10.)] {
             let slots = WorkerSlots::default();
             let mut state = EngineState::new(RenderBackend::GpuPreferred);
+            state.duration = duration;
             state.audio_sink = Some(AudioSink::empty());
             state.begin_playback(7.0, true, &slots.status);
             state.audio_eof = eof;

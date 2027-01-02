@@ -977,10 +977,14 @@ mod tests {
     }
 
     fn test_video() -> Vec<u8> {
+        video_frames(72)
+    }
+
+    fn video_frames(count: usize) -> Vec<u8> {
         let frame = format!("FRAME\n{}", "x".repeat(64 * 48 * 3 / 2));
         format!(
             "YUV4MPEG2 W64 H48 F24:1 Ip A1:1 C420jpeg\n{}",
-            frame.repeat(72)
+            frame.repeat(count)
         )
         .into_bytes()
     }
@@ -1247,6 +1251,40 @@ mod tests {
                 assert!(lock(&slots.frame).is_none());
                 assert_eq!(state.playback_clock(), (frozen, 0.));
             }
+        }
+    }
+
+    #[test]
+    fn seeking_to_the_end_keeps_the_last_frame_and_allows_replay() {
+        let video = video_frames(24);
+        let audio = test_audio(48_000);
+        for paused in [false, true] {
+            let (url, _) = serve_responses(vec![response_until(&video, 0, video.len())]);
+            let (track, _) = serve_responses(vec![response_until(&audio, 0, audio.len())]);
+            let slots = WorkerSlots::default();
+            let mut state = EngineState::new(RenderBackend::GpuPreferred);
+            state.audio_sink = Some(AudioSink::empty());
+            state.begin_load(0, url, Some(track), 0., paused, &slots);
+            state.open_streams(&slots);
+            assert_eq!(state.duration, 1.);
+            state.seek(state.duration, &slots);
+            state.pump_audio(&slots.status);
+            state.finish_preroll(&slots);
+            assert_eq!(state.audio_state, AudioState::Ready, "{:?}", state.error);
+            assert!(lock(&slots.frame).take().is_some());
+            if paused {
+                assert!(slots.status.read().paused);
+                state.toggle_pause(&slots.status);
+            }
+            state.pump_video(&slots);
+            let end = slots.status.read();
+            assert_eq!(end.phase, PlaybackPhase::Ended, "{end:?}");
+            assert!(end.error.is_none());
+            state.paused = false;
+            state.seek(0., &slots);
+            state.pump_audio(&slots.status);
+            state.finish_preroll(&slots);
+            assert_eq!(slots.status.read().phase, PlaybackPhase::Playing);
         }
     }
 
