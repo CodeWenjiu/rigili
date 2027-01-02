@@ -138,10 +138,14 @@ just profile                # 自动增量构建、在 perf 下运行、生成�
 - 主页管理应用生命周期。关闭主页时停止所有播放并退出，单独关闭播放器时保留主页。`--file` 可直接启动播放器。
 - `B` 只用于逐层返回、关闭弹窗或退出选择。已有专用切换键的状态由该键控制，例如用 `F` 进入和退出全屏。没有可返回的层级时，`B` 不执行操作。
 - 播放器指针与控制栏共用空闲计时。`crates/cpui/src/cursor.rs` 负责 Wayland 和 X11 指针显隐，在播放器窗口关闭前释放。
+- `video.rs` 通过 CPUI 的 `custom_area().damage()` 标记字幕和 CPU 弹幕的重绘范围。坐标相对视频面板，字幕以实际画面为准，弹幕可覆盖黑边。新软件帧和画幅变化通过 `revision` 重绘整个面板。
+- `crates/cpui/src/player/progress.rs` 复用当前分 P 的 `player_info`，在常规和迷你进度条上绘制章节分隔线。常规进度条悬停或拖动时按需读取当前分 P 的 `videoshot` 索引，通过 `Covers` 加载预览拼图并裁出对应画面。无图时仍显示时间和可用的章节名。单击或拖动按指针位置定位，保留暂停状态。
+- UP 主合集收藏由 `crates/cpui/src/subscriptions.rs` 按账号和合集 ID 在窗口间共享。用 `Z` 操作选中的合集卡片。UGC 合集、系列、番剧与普通收藏夹的 ID 分属不同类型。单稿收藏与三连独立于合集收藏。
 - 界面和弹幕使用 Fontconfig 选择的系统字体，测试环境需有中文字体。Wayland DMA-BUF 呈现和弹幕渲染分别位于 `crates/cpui/src/native.rs` 和 `crates/cpui/src/danmaku/`。
 - 评论正文用 `unicode-linebreak` 选择换行位置，按 CPUI 的实际字体和表情宽度为末行的展开按钮留出空间。
 - 封面、头像、横幅、表情和评论图片共用两级内存缓存。`covers.rs` 管理解码位图和在途任务，`image_cache.rs` 按实际请求地址保留压缩图片。评论列表和预览共用原图地址与在途任务，列表缩略图从原图在后台生成。
 - 评论图片按原始尺寸下载和解码，缓存预算只控制驻留和回收。`covers/animation.rs` 通过 `gif` 在后台逐帧合成可见动图，评论缩略图与预览共享播放进度。图片离开可视区域时释放解码器，压缩数据由二级缓存回收。
+- `clipboard.rs` 使用 CPUI 处理文本复制回执与静态图片复制。预览中按 `Ctrl+C` 在后台编码原尺寸 PNG。复制 GIF 动图时复用动画持有的原始字节，`clipboard/wayland.rs` 通过 `ext-data-control` 同时提供 `image/gif` 和当前帧 `image/png`，协议不可用时由 CPUI 复制当前帧。播放器持有复制任务，切图、关闭预览或切换标签时保留任务。
 
 ## API 与数据约定
 
