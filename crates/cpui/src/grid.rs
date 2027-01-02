@@ -338,19 +338,30 @@ impl Grid {
     fn history_tail(&self, page: &Page) -> Option<usize> {
         page.next.as_ref()?;
         let last = bvid(page.items.last()?)?;
+        let len = page.items.len();
         let end = self
             .items
             .iter()
-            .take(page.items.len())
+            .take(len)
             .position(|card| bvid(card) == Some(last))?
             + 1;
-        let overlap = &page.items[page.items.len() - end..];
-        (end < self.items.len()
+        let overlap = &page.items[len - end..];
+        if end < self.items.len()
             && overlap
                 .iter()
                 .map(bvid)
-                .eq(self.items[..end].iter().map(bvid)))
-        .then_some(end)
+                .eq(self.items[..end].iter().map(bvid))
+        {
+            return Some(end);
+        }
+        if len >= self.items.len() {
+            return None;
+        }
+        let mut ids: HashSet<_> = page.items.iter().filter_map(bvid).collect();
+        self.items[..len]
+            .iter()
+            .all(|card| bvid(card).is_some_and(|id| ids.remove(id)))
+            .then_some(len)
     }
 
     fn finish_history_refresh(&mut self, result: Result<Page, String>) {
@@ -1929,6 +1940,36 @@ mod tests {
         assert_eq!(grid.selection.index, None);
         grid.finish_history_refresh(Ok(Page::default()));
         assert!(grid.items.is_empty() && grid.next.is_none());
+    }
+
+    #[test]
+    fn history_refresh_keeps_filtered_tail_after_first_page_reorder() {
+        let mut grid = Grid::new(Feed::History);
+        let first = more(vec![video("BV1", 1), video("BV2", 2), video("BV3", 3)]);
+        grid.finish(Ok(first));
+        let mut last = video("BV5", 5);
+        last.title = "后页命中".into();
+        grid.finish(Ok(Page {
+            items: vec![video("BV4", 4), last],
+            next: None,
+        }));
+        grid.set_filter("后页");
+        grid.selection.active = true;
+        grid.selection.index = Some(0);
+
+        let reordered = more(vec![video("BV2", 22), video("BV1", 1), video("BV3", 3)]);
+        grid.finish_history_refresh(Ok(reordered));
+        assert_eq!(grid.displayed_len(), 1);
+        assert_eq!(grid.item_index(0), 4);
+        assert_eq!(grid.items[0].target.video_ids(), Some(("BV2", 22)));
+        assert!(grid.selection.active);
+        assert_eq!(grid.selection.index, Some(0));
+        assert!(grid.next.is_none());
+
+        let gap = more(vec![video("BV6", 6), video("BV1", 1), video("BV3", 3)]);
+        grid.finish_history_refresh(Ok(gap));
+        assert_eq!(grid.displayed_len(), 0);
+        assert!(grid.next.is_some());
     }
 
     #[test]
