@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Condvar, Mutex, OnceLock},
+    sync::{Arc, Condvar, Mutex, OnceLock, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -10,7 +10,7 @@ use reqwest::{
 };
 use tokio::sync::Notify;
 
-use crate::playback::{IoInterrupt, TabMode, lock};
+use crate::playback::{HttpDownload, IoInterrupt, TabMode, lock};
 
 pub(super) const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 pub(super) const REFERER_URL: &str = "https://www.bilibili.com/";
@@ -151,6 +151,13 @@ pub(super) enum StreamSource {
 }
 
 impl StreamSource {
+    pub(super) fn download_counter(&self) -> Option<Arc<HttpDownload>> {
+        match self {
+            Self::Url(_) => None,
+            Self::Http(stream) => Some(Arc::clone(&stream.control.download)),
+        }
+    }
+
     pub(super) fn start(url: &str, kind: StreamKind, interrupt: &Arc<IoInterrupt>) -> Self {
         if !is_http_url(url) || is_hls_url(url) {
             return Self::Url(url.to_owned());
@@ -367,6 +374,7 @@ impl SharedBuffer {
 
 struct HttpControl {
     kind: StreamKind,
+    download: Arc<HttpDownload>,
     state: Mutex<SharedBuffer>,
     readable: Condvar,
     writable: Notify,
@@ -418,6 +426,7 @@ impl HttpStream {
     ) -> Self {
         let control = Arc::new(HttpControl {
             kind,
+            download: Arc::default(),
             state: Mutex::new(SharedBuffer {
                 cache: BlockCache::new(max_buffer_bytes),
                 read_pos: 0,
@@ -465,6 +474,7 @@ impl HttpStream {
         if !guard.cache.has_byte(0)
             && let Some(error) = guard.error.clone()
         {
+            self.control.download.set_read_failed(true);
             return Err(error);
         }
         Ok(())
@@ -569,6 +579,7 @@ impl HttpStream {
             }
             let read = state.cache.read_at(self.pos, buf);
             if read > 0 {
+                self.control.download.set_read_failed(false);
                 self.pos += read as u64;
                 state.read_pos = self.pos;
                 self.control.writable.notify_one();
@@ -578,6 +589,7 @@ impl HttpStream {
                 return Ok(0);
             }
             if let Some(error) = state.error.clone() {
+                self.control.download.set_read_failed(true);
                 return Err(error);
             }
             if let Some(generation) = state.ensure_fetcher(self.pos) {
@@ -823,6 +835,10 @@ async fn fetch_range(
                 }
                 break;
             };
+            control
+                .download
+                .bytes
+                .fetch_add(data.len() as u64, Ordering::Relaxed);
             offset
                 .checked_add(data.len() as u64)
                 .filter(|&next| end.is_none_or(|end| next <= end))
@@ -887,7 +903,7 @@ mod tests {
     use std::{
         io::{BufRead, BufReader, Read, Write},
         net::{TcpListener, TcpStream},
-        sync::{Arc, mpsc},
+        sync::{Arc, atomic::Ordering, mpsc},
         time::{Duration, Instant},
     };
 
@@ -1053,8 +1069,33 @@ mod tests {
             .expect("reject video");
         let failed = wait_for_phase(&player, PlaybackPhase::Idle, Duration::from_secs(3));
         assert!(failed.error.is_some());
+        assert!(failed.network_error);
         assert_eq!(failed.audio_state, AudioState::Absent);
+        assert_eq!(failed.video_downloaded, None);
+        assert_eq!(failed.audio_downloaded, None);
         assert_eq!(audio.read(&mut [0]).expect("audio connection closed"), 0);
+    }
+
+    #[test]
+    fn exhausted_audio_timeouts_preserve_pause_and_position_until_the_next_load() {
+        let data = test_video();
+        let (video, _) = serve_responses(vec![response_until(&data, 0, data.len())]);
+        let timeout =
+            "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (audio, attempts) = serve_responses(vec![timeout; 3]);
+        let player = Player::new();
+        player.switch_video(&video, Some(&audio), 0.5, true);
+        let failed = wait_for_phase(&player, PlaybackPhase::Idle, Duration::from_secs(5));
+        assert_eq!(attempts.try_iter().count(), 3);
+        assert_eq!(failed.audio_state, AudioState::Failed);
+        assert!(failed.error.is_some() && failed.network_error);
+        assert!(failed.paused);
+        assert_eq!(failed.time_pos, 0.5);
+
+        player.load("/dev/null", None, None);
+        assert!(!player.status().network_error);
+        let local = wait_for_phase(&player, PlaybackPhase::Idle, Duration::from_secs(3));
+        assert!(local.error.is_some() && !local.network_error);
     }
 
     #[test]
@@ -1138,6 +1179,8 @@ mod tests {
             }
             let waiting = slots.status.read();
             assert!(waiting.audio_codec.is_some(), "{waiting:?}");
+            assert!(waiting.video_downloaded.is_some_and(|bytes| bytes > 0));
+            assert!(waiting.audio_downloaded.is_some_and(|bytes| bytes > 0));
             assert_eq!(waiting.audio_state, AudioState::Loading);
             assert_eq!(waiting.phase, PlaybackPhase::Buffering);
             assert_eq!(waiting.time_pos, position);
@@ -1332,6 +1375,8 @@ mod tests {
             .expect("audio request");
         let waiting = wait_for_phase(&player, PlaybackPhase::Buffering, Duration::from_secs(3));
         assert!(waiting.video_size.is_some());
+        assert!(waiting.video_downloaded.is_some_and(|bytes| bytes > 0));
+        assert_eq!(waiting.audio_downloaded, Some(0));
         assert_eq!(waiting.phase, PlaybackPhase::Buffering);
         assert_eq!(waiting.audio_state, AudioState::Loading);
         assert_eq!(waiting.time_pos, 0.0);
@@ -1343,6 +1388,7 @@ mod tests {
         let failed = wait_for_phase(&player, PlaybackPhase::Idle, Duration::from_secs(3));
         assert_eq!(failed.audio_state, AudioState::Failed);
         assert!(failed.error.is_some());
+        assert!(!failed.network_error);
         assert_eq!(failed.time_pos, waiting.time_pos);
         assert!(player.take_frame().is_none());
 
@@ -1350,6 +1396,7 @@ mod tests {
         player.load(&silent, None, None);
         let playing = wait_for_phase(&player, PlaybackPhase::Playing, Duration::from_secs(3));
         assert_eq!(playing.audio_state, AudioState::Absent);
+        assert_eq!(playing.audio_downloaded, None);
         assert!(player.take_frame().is_some());
     }
 
@@ -1506,7 +1553,7 @@ mod tests {
         player.set_muted(true);
         player.load(&expired, None, None);
         let failed = wait(PlaybackPhase::Idle);
-        assert!(failed.error.is_some());
+        assert!(failed.error.is_some() && failed.network_error);
         assert!(
             failed.time_pos > 0. && failed.time_pos < failed.duration,
             "{failed:?}"
@@ -1521,6 +1568,7 @@ mod tests {
         let resumed = wait(PlaybackPhase::Playing);
         assert_ne!(resumed.stream_id, failed.stream_id);
         assert_eq!(resumed.time_pos, failed.time_pos);
+        assert!(!resumed.network_error);
         assert!(resumed.paused && resumed.muted && resumed.error.is_none());
         assert_eq!((resumed.speed, resumed.volume), (2.0, 35.0));
         assert!(player.take_frame().is_some());
@@ -1617,7 +1665,9 @@ mod tests {
             "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
         ]);
         let mut stream = HttpStream::open(url, 2 * CHUNK_SIZE).expect("open");
+        assert!(!stream.control.download.read_failed());
         assert!(stream.read_sample(&mut [0; 6]).is_err());
+        assert!(stream.control.download.read_failed());
         assert_eq!(stream.pos(), 3);
         assert!(!stream.buffer_progress().eof);
     }
@@ -1632,6 +1682,7 @@ mod tests {
         ]);
         let mut stream = HttpStream::open(url, CHUNK_SIZE * 2).expect("open");
         assert_eq!(read_stream(&mut stream).expect("read"), b"abcdefghij");
+        assert_eq!(stream.control.download.bytes.load(Ordering::Relaxed), 10);
         let ranges: Vec<_> = requests.try_iter().collect();
         assert_eq!(ranges.len(), 3);
         assert!(ranges[1].starts_with("bytes=3-"));
@@ -1747,6 +1798,14 @@ mod tests {
 
         headers.insert(CONTENT_RANGE, HeaderValue::from_static("bytes 0-1023/*"));
         assert_eq!(parse_content_range(&headers).expect("range").total, None);
+    }
+
+    #[test]
+    fn ffmpeg_managed_inputs_have_no_download_counter() {
+        for url in ["video.mp4", "http://127.0.0.1/live.m3u8"] {
+            let source = super::StreamSource::start(url, StreamKind::Video, &Arc::default());
+            assert!(source.download_counter().is_none());
+        }
     }
 
     #[test]
@@ -1953,6 +2012,8 @@ mod tests {
             stream.configure_cache(25., TabMode::SharedForeground);
             assert_eq!(stream.read_sample(&mut data[..pos])?, pos);
             wait_for_prefetched_end(&stream, len)?;
+            let download = Arc::clone(&stream.control.download);
+            assert_eq!(download.bytes.load(Ordering::Relaxed), len as u64);
             assert_eq!(lock(&stream.control.state).cache.window.ahead, ahead);
             for seconds in [5, 10, 12] {
                 stream.seek_to((pos - seconds * rate) as u64)?;
@@ -1962,6 +2023,7 @@ mod tests {
                 assert_eq!(byte, [seconds as u8]);
             }
             stream.seek_to(pos as u64)?;
+            assert_eq!(download.bytes.load(Ordering::Relaxed), len as u64);
             assert_eq!(stream.buffer_progress().queued_bytes, ahead);
             if matches!(kind, StreamKind::Audio) {
                 stream.configure_cache(25., TabMode::Warm);

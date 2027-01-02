@@ -1,4 +1,6 @@
+rigili_macro::mod_prv!(cdn);
 rigili_macro::mod_prv!(progress);
+rigili_macro::mod_prv!(recovery);
 
 use std::{
     sync::Arc,
@@ -19,7 +21,7 @@ use crate::{
     preferences::{Preferences, Style},
     queue::{Queue, Sound},
     request::{Job, Resource, Stream},
-    source::{self, LiveStream, Source},
+    source::{self, CdnTrack, LiveStream, Source},
     timed::Timed,
     video::Video,
 };
@@ -448,6 +450,10 @@ fn keep_background(live: bool, status: &PlayerStatus, mode: TabMode) -> bool {
         }
 }
 
+fn paused_on_reopen(status: &PlayerStatus, live: bool) -> bool {
+    status.paused && !(live && status.phase == PlaybackPhase::Ended)
+}
+
 fn reopen_tracks(
     player: &Player,
     source: &Source,
@@ -463,7 +469,7 @@ fn reopen_tracks(
         } else {
             status.time_pos
         },
-        status.paused,
+        paused_on_reopen(status, source.live.is_some()),
     );
 }
 
@@ -488,6 +494,7 @@ pub(crate) struct Playback {
     fullscreen: bool,
     panel: Panel,
     sidebar: Sidebar,
+    cdn: Option<cdn::Panel>,
     controls: Controls,
     comments: Comments,
     picture_copy: PictureCopy,
@@ -498,7 +505,7 @@ pub(crate) struct Playback {
     preferences: Preferences,
     finished: Option<(u64, u64)>,
     restore_part: bool,
-    retry_after: Option<Instant>,
+    recovery: recovery::Recovery,
 }
 
 impl Playback {
@@ -559,7 +566,7 @@ impl Playback {
             self.queue.set_sound(Sound {
                 volume: status.volume,
                 muted: status.muted,
-                paused: status.paused && !(self.is_live() && status.phase == PlaybackPhase::Ended),
+                paused: paused_on_reopen(&status, self.is_live()),
             });
         }
         self.queue.id()
@@ -779,12 +786,13 @@ impl Playback {
 
     fn reset_stream(&mut self) {
         self.save();
+        self.cdn = None;
         self.finished = None;
         self.scrub = None;
         self.shots.invalidate();
         self.controls.interacting = false;
         self.controls.notice = None;
-        self.retry_after = None;
+        self.recovery = Default::default();
         self.restore_part = false;
         if let Some(player) = &self.engine {
             player.stop();
@@ -1039,6 +1047,10 @@ impl Playback {
         let narrow = narrow_window(width, self.fullscreen);
         let mut expanded = !live && self.sidebar.visible(narrow);
         let status = self.update_stream(ui, client);
+        let cdn_available = self.source.as_ref().is_some_and(|source| {
+            source.cdn(CdnTrack::Video(self.quality)).is_some()
+                || source.cdn(CdnTrack::Audio(self.audio)).is_some()
+        });
         let danmaku_before = self.timed.danmaku;
         if let Some(source) = self.source.as_mut().or(self.pending.as_mut()) {
             self.details
@@ -1047,6 +1059,9 @@ impl Playback {
         let mut next = None;
         if interactive && action.is_none() {
             if let Some(status) = &status {
+                if cdn_available && ui.shortcut_pressed(Shortcut::new('g')) {
+                    self.toggle_cdn(ui);
+                }
                 action = self.shortcuts(ui, client, status, &mut expanded);
                 if !live
                     && status.phase == PlaybackPhase::Ended
@@ -1081,8 +1096,10 @@ impl Playback {
         let group = metadata.and_then(|source| Rows::new(source).group());
         let mut panel = self.panel;
         let requested = expanded;
-        let layout = PlayerLayout::new((width, height), self.fullscreen, expanded);
-        let visible = layout.sidebar_visible();
+        let show_cdn = self.cdn.is_some() && cdn_available && playing.is_some();
+        let mut cdn_event = None;
+        let layout = PlayerLayout::new((width, height), self.fullscreen, expanded || show_cdn);
+        let visible = layout.sidebar_visible() && !show_cdn;
         let video_width = layout.video_width;
         if interactive && ui.shortcut_pressed(Shortcut::new('/')) {
             if visible && panel == Panel::Comments && self.comments.navigating() {
@@ -1091,7 +1108,8 @@ impl Playback {
                 self.timed.focus_composer(ui, client);
             }
         }
-        let inline = video_width >= if live { 700. } else { 840. };
+        let extra = if cdn_available { 52. } else { 0. };
+        let inline = video_width >= extra + if live { 700. } else { 840. };
         let composing = self.timed.composing();
         let seekable = !live
             && status
@@ -1176,7 +1194,22 @@ impl Playback {
             } else {
                 self.details.cancel_press();
             }
-            if visible {
+            if show_cdn
+                && layout.sidebar_visible()
+                && let Some(cdn) = &mut self.cdn
+                && let Some(((_, source), status)) = playing
+            {
+                cdn_event = layout.sidebar(ui).children(|ui| {
+                    cdn.show(
+                        ui,
+                        source,
+                        status,
+                        (self.quality, self.audio),
+                        self.live_switch.is_some(),
+                        interactive,
+                    )
+                });
+            } else if visible {
                 layout.sidebar(ui).children(|ui| {
                     let empty = Source::default();
                     let source = metadata.unwrap_or(&empty);
@@ -1294,13 +1327,7 @@ impl Playback {
                 layout.controls(ui).children(|ui| {
                     if status.error.is_some() {
                         ui.row().w_fill().items_center().children(|ui| {
-                            ui.text(if self.retry_after.is_some_and(|until| until > now) {
-                                "正在重新连接…"
-                            } else {
-                                "播放失败，请重试或切换清晰度"
-                            })
-                            .w_fill()
-                            .truncate();
+                            ui.text(self.recovery.message(now)).w_fill().truncate();
                             if ui.button("重新加载").clicked() {
                                 action = Some(Action::Reload);
                             }
@@ -1329,11 +1356,20 @@ impl Playback {
                             player.seek(time);
                         }
                     }
-                    let compact = video_width < if live { 420. } else { 700. };
+                    let compact = video_width < extra + if live { 420. } else { 700. };
+                    let mut toggle_cdn = false;
                     let mut tracks = |ui: &mut Ui<'_>,
                                       controls: &mut Controls,
                                       timed: &mut Timed,
                                       style: &mut Style| {
+                        if cdn_available {
+                            toggle_cdn = ui
+                                .button("线路")
+                                .small()
+                                .when(!show_cdn, |button| button.ghost())
+                                .aria_label("CDN 线路")
+                                .clicked();
+                        }
                         if let Some(stream) = &source.live {
                             if let Some(qn) =
                                 controls.live_quality(ui, stream, self.live_switch.is_some())
@@ -1343,6 +1379,7 @@ impl Playback {
                                 } else {
                                     let client = client.clone();
                                     let room = stream.room;
+                                    self.recovery = Default::default();
                                     self.live_switch = Some(LiveSwitch {
                                         room,
                                         qn,
@@ -1369,6 +1406,7 @@ impl Playback {
                                 .index()
                                 .unwrap_or_else(|| source.preferred_tracks(None, None).0);
                             if quality != self.quality || status.error.is_some() {
+                                self.recovery = Default::default();
                                 self.quality = quality;
                                 reopen_tracks(player, source, self.quality, self.audio, status);
                             }
@@ -1387,9 +1425,11 @@ impl Playback {
                                 .index()
                                 .unwrap_or_else(|| source.preferred_tracks(None, None).1);
                             if status.error.is_some() {
+                                self.recovery = Default::default();
                                 self.audio = audio;
                                 reopen_tracks(player, source, self.quality, self.audio, status);
                             } else if audio != self.audio {
+                                self.recovery = Default::default();
                                 self.audio = audio;
                                 player.replace_audio(&source.audios[self.audio].1);
                             }
@@ -1444,6 +1484,9 @@ impl Playback {
                             && let Some(group) = group
                             && icon(ui, "选集", IconName::List)
                         {
+                            if show_cdn {
+                                cdn_event = Some(cdn::Event::Toggle);
+                            }
                             expanded = true;
                             panel = Panel::Details;
                             if let Some((browser, _)) = self.queue.info() {
@@ -1472,6 +1515,9 @@ impl Playback {
                                 )
                             });
                     }
+                    if toggle_cdn {
+                        cdn_event = Some(cdn::Event::Toggle);
+                    }
                     if (live || composing) && !inline {
                         self.timed.composer_row(ui, client, source, status.time_pos);
                     }
@@ -1496,6 +1542,12 @@ impl Playback {
                     ui.text("正在获取播放地址…").muted();
                 }
             });
+        }
+        if interactive && let Some(event) = cdn_event {
+            match event {
+                cdn::Event::Toggle => self.toggle_cdn(ui),
+                cdn::Event::Select(track, choice) => self.choose_cdn(ui, client, track, choice),
+            }
         }
         if !live {
             self.panel = panel;
@@ -1539,7 +1591,7 @@ impl Playback {
     ) -> Option<Arc<PlayerStatus>> {
         self.poll_live_switch(ui);
         if self.live_switch.is_none() {
-            self.recover(ui);
+            self.recover(ui, client);
         }
         let player = self.engine.as_ref()?;
         let target = self.queue.current()?;
@@ -1593,45 +1645,10 @@ impl Playback {
                 return;
             }
         }
-        self.retry_after = None;
+        self.recovery = Default::default();
         self.timed.restart_live_clock();
         reopen_tracks(player, &source, 0, 0, &status);
         self.source = Some(source);
-    }
-
-    fn recover(&mut self, ui: &mut Ui<'_>) {
-        let (Some(player), Some(source)) = (&self.engine, &mut self.source) else {
-            return;
-        };
-        let status = player.status();
-        if status.error.is_none() {
-            return;
-        }
-        let now = Instant::now();
-        if let Some(left) = self
-            .retry_after
-            .and_then(|at| at.checked_duration_since(now))
-        {
-            ui.request_repaint_after(left);
-            return;
-        }
-        if source.live.is_none() && status.audio_state == AudioState::Failed {
-            let Some(audio) = source.retry_audio(self.audio) else {
-                return;
-            };
-            self.audio = audio;
-        } else {
-            let Some(quality) = source.retry_video(self.quality) else {
-                return;
-            };
-            self.quality = quality;
-            if source.live.is_some() {
-                self.timed.restart_live_clock();
-            }
-        }
-        // Audio errors also release the video session, so replace_audio alone cannot recover.
-        reopen_tracks(player, source, self.quality, self.audio, &status);
-        self.retry_after = Some(now + Duration::from_secs(1));
     }
 
     fn toggle_fullscreen(&mut self, ui: &mut Ui<'_>) {
@@ -1683,6 +1700,13 @@ impl Playback {
         }
         if key('t') && self.timed.has_subtitles() {
             self.timed.subtitles = !self.timed.subtitles;
+        }
+        if self.cdn.is_some() {
+            if !['x', 'c', 'v', 'p', '[', ']'].into_iter().any(key) {
+                return self.queue.step_shortcut(ui, source);
+            }
+            self.cdn = None;
+            *expanded = key('p');
         }
         if *expanded && self.panel == Panel::Details && key('e') {
             self.details.expanded_description = !self.details.expanded_description;
@@ -3084,7 +3108,7 @@ mod tests {
         Ok(())
     }
 
-    fn offline_player() -> anyhow::Result<crate::Desktop> {
+    pub(super) fn offline_player() -> anyhow::Result<crate::Desktop> {
         let mut app = crate::Desktop::with_state(
             Client::with_data_dir(None)?,
             crate::Navigation::default(),

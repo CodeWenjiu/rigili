@@ -553,6 +553,10 @@ impl EngineState {
             .as_deref()
             .filter(|_| self.backend != RenderBackend::Software)
             .map(|url| StreamSource::start(url, StreamKind::Audio, &slots.interrupt));
+        status.track_downloads(self.stream_id, |downloads| {
+            downloads.video = video.download_counter();
+            downloads.audio = audio.as_ref().and_then(StreamSource::download_counter);
+        });
         let want_embedded_audio = audio.is_none() && self.backend != RenderBackend::Software;
 
         let mut video_session = match AvSession::open(
@@ -772,6 +776,9 @@ impl EngineState {
         }
         let pos = self.master_clock();
         let audio = StreamSource::start(&audio_url, StreamKind::Audio, &slots.interrupt);
+        slots.status.track_downloads(self.stream_id, |downloads| {
+            downloads.audio = audio.download_counter();
+        });
         self.current_audio_url = Some(audio_url);
         self.audio_codec = None;
         self.audio_session = None;

@@ -1,21 +1,89 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
 use rigili_bilibili::{
-    ApiError, Chapter, Client, Dash, DashAudio, EpisodeId, LivePlayback, LiveQuality,
+    ApiError, CdnProbe, Chapter, Client, Dash, DashAudio, EpisodeId, LivePlayback, LiveQuality,
     PgcEpisode, PgcPlayUrl, PgcSeason, PlayUrl, PlayerInfo, RecommendVideo, SubtitleInfo,
     VideoDetail, VideoInfo, normalize_url,
 };
 
 use crate::Target;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CdnTrack {
+    Video(usize),
+    Audio(usize),
+}
+
+#[derive(Clone)]
+pub(crate) struct CdnRoutes {
+    urls: Arc<[String]>,
+    current: usize,
+    manual: bool,
+    failed: Vec<bool>,
+}
+
+impl CdnRoutes {
+    fn new<'a>(candidates: impl Iterator<Item = &'a str>) -> Option<(String, Self)> {
+        let mut urls = Vec::new();
+        for url in candidates.filter_map(remote_url) {
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+        }
+        let first = urls.first()?.clone();
+        let routes = Self {
+            failed: vec![false; urls.len()],
+            urls: urls.into(),
+            current: 0,
+            manual: false,
+        };
+        Some((first, routes))
+    }
+
+    pub(crate) fn urls(&self) -> &Arc<[String]> {
+        &self.urls
+    }
+
+    pub(crate) fn current(&self) -> usize {
+        self.current
+    }
+
+    pub(crate) fn manual(&self) -> bool {
+        self.manual
+    }
+
+    pub(crate) fn has_backup(&self) -> bool {
+        !self.manual
+            && self
+                .failed
+                .iter()
+                .enumerate()
+                .any(|(i, failed)| i != self.current && !failed)
+    }
+
+    fn switch(&mut self, url: &mut String, index: usize) {
+        self.current = index;
+        url.clone_from(&self.urls[index]);
+    }
+
+    fn advance(&mut self, url: &mut String) -> bool {
+        self.failed[self.current] = true;
+        let Some(next) = self.failed.iter().position(|&failed| !failed) else {
+            return false;
+        };
+        self.switch(url, next);
+        true
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Track<T> {
     id: T,
-    backups: VecDeque<String>,
+    cdn: CdnRoutes,
 }
 
 #[derive(Clone)]
@@ -23,7 +91,7 @@ pub(crate) struct LiveStream {
     pub(crate) room: u64,
     pub(crate) current_qn: u32,
     pub(crate) qualities: Vec<LiveQuality>,
-    backups: VecDeque<String>,
+    cdn: CdnRoutes,
 }
 
 impl LiveStream {
@@ -42,6 +110,7 @@ pub(crate) struct Source {
     pub(crate) cid: u64,
     pub(crate) bvid: String,
     pub(crate) episode: Option<EpisodeId>,
+    pub(crate) preview: bool,
     pub(crate) live: Option<LiveStream>,
     pub(crate) skip_history: bool,
     pub(crate) start: Option<f64>,
@@ -55,6 +124,50 @@ pub(crate) struct Source {
     pub(crate) parts: Vec<(String, Target)>,
     pub(crate) next_related: Option<u32>,
     pub(crate) detail: Option<Arc<VideoDetail>>,
+}
+
+pub(crate) enum PlaybackRequest {
+    Video {
+        bvid: String,
+        cid: u64,
+    },
+    Episode {
+        id: EpisodeId,
+        cid: u64,
+        preview: bool,
+    },
+    Live {
+        room: u64,
+        qn: u32,
+    },
+}
+
+impl PlaybackRequest {
+    pub(crate) async fn fetch(self, client: &Client) -> Result<Source, ApiError> {
+        let source = match self {
+            Self::Video { bvid, cid } => {
+                let play = playback_url(|| client.playurl(&bvid, cid)).await?;
+                Source::default().with_dash(
+                    play.dash,
+                    &play.accept_quality,
+                    &play.accept_description,
+                )
+            }
+            Self::Episode { id, cid, preview } => {
+                let play = client.pgc_playurl(id, cid).await?;
+                if play.is_drm || (play.is_preview != 0) != preview {
+                    return Err(ApiError::InvalidResponse("剧集播放权限已变化".into()));
+                }
+                Source::default().with_dash(
+                    play.dash,
+                    &play.accept_quality,
+                    &play.accept_description,
+                )
+            }
+            Self::Live { room, qn } => live_source(room, client.live_playback(room, qn).await?),
+        };
+        source.map_err(ApiError::InvalidResponse)
+    }
 }
 
 /// Pass the remembered CID only on initial open, not when navigating to a specific part.
@@ -111,17 +224,13 @@ pub(crate) async fn resolve_live(client: &Client, room: u64, qn: u32) -> Result<
 }
 
 pub(crate) fn live_source(room: u64, playback: LivePlayback) -> Result<Source, String> {
-    let mut urls: VecDeque<_> = playback
-        .urls
-        .iter()
-        .filter_map(|url| remote_url(url))
-        .collect();
-    let url = urls.pop_front().ok_or("直播地址不可用")?;
+    let (url, cdn) =
+        CdnRoutes::new(playback.urls.iter().map(String::as_str)).ok_or("直播地址不可用")?;
     let live = LiveStream {
         room,
         current_qn: playback.current_qn,
         qualities: playback.qualities,
-        backups: urls,
+        cdn,
     };
     Ok(Source {
         title: format!("直播间 {room}"),
@@ -194,6 +303,7 @@ impl Source {
             bvid: self.bvid.clone(),
             cid: self.cid,
             episode: self.episode,
+            preview: self.preview,
             duration: self.duration,
             parts: self.parts.clone(),
             next_related: self.next_related,
@@ -507,6 +617,7 @@ fn episode_source(
             season_id: season.season_id,
         }),
         skip_history: play.is_preview != 0 || ambiguous,
+        preview: play.is_preview != 0,
         aid: if ep.aid != 0 { ep.aid } else { detail.view.aid },
         cid: ep.cid,
         bvid: ep.bvid.clone(),
@@ -547,27 +658,9 @@ pub(crate) fn remote_url(url: &str) -> Option<String> {
 }
 
 fn stream<T>(id: T, primary: &str, backups: &[String]) -> Option<(String, Track<T>)> {
-    let mut urls = VecDeque::new();
-    for url in std::iter::once(primary)
-        .chain(backups.iter().map(String::as_str))
-        .filter_map(remote_url)
-    {
-        if !urls.contains(&url) {
-            urls.push_back(url);
-        }
-    }
-    Some((urls.pop_front()?, Track { id, backups: urls }))
-}
-
-fn next_cdn<T>(tracks: &mut [Track<T>], streams: &mut [(String, String)], index: usize) -> bool {
-    let (Some(track), Some((_, current))) = (tracks.get_mut(index), streams.get_mut(index)) else {
-        return false;
-    };
-    let Some(next) = track.backups.pop_front() else {
-        return false;
-    };
-    *current = next;
-    true
+    let urls = std::iter::once(primary).chain(backups.iter().map(String::as_str));
+    let (url, cdn) = CdnRoutes::new(urls)?;
+    Some((url, Track { id, cdn }))
 }
 
 const REGULAR: &str = "regular";
@@ -647,17 +740,125 @@ impl Source {
         })
     }
 
-    fn next_video_cdn(&mut self, index: usize) -> bool {
-        next_cdn(&mut self.video_tracks, &mut self.videos, index)
+    pub(crate) fn cdn(&self, track: CdnTrack) -> Option<&CdnRoutes> {
+        Some(match (&self.live, track) {
+            (Some(live), CdnTrack::Video(0)) => &live.cdn,
+            (_, CdnTrack::Video(i)) => &self.video_tracks.get(i)?.cdn,
+            (_, CdnTrack::Audio(i)) => &self.audio_tracks.get(i)?.cdn,
+        })
+    }
+
+    pub(crate) fn playback_request(&self) -> Option<PlaybackRequest> {
+        if let Some(live) = &self.live {
+            return Some(PlaybackRequest::Live {
+                room: live.room,
+                qn: live.current_qn,
+            });
+        }
+        if self.cid == 0 {
+            return None;
+        }
+        if let Some(id) = self.episode {
+            return Some(PlaybackRequest::Episode {
+                id,
+                cid: self.cid,
+                preview: self.preview,
+            });
+        }
+        (!self.bvid.is_empty()).then(|| PlaybackRequest::Video {
+            bvid: self.bvid.clone(),
+            cid: self.cid,
+        })
+    }
+
+    fn restore_pin(&mut self, track: CdnTrack, old: &CdnRoutes) -> bool {
+        if !old.manual() {
+            return true;
+        }
+        let Some(host) = CdnProbe::host(&old.urls[old.current]) else {
+            return false;
+        };
+        let Some(routes) = self.cdn(track) else {
+            return false;
+        };
+        let matches = |url: &String| CdnProbe::host(url).as_ref() == Some(&host);
+        let index = if routes.urls.get(old.current).is_some_and(matches) {
+            Some(old.current)
+        } else {
+            routes.urls.iter().position(matches)
+        };
+        index.is_some_and(|i| self.select_cdn(track, Some(i)))
+    }
+
+    pub(crate) fn replace_streams(
+        &mut self,
+        mut fresh: Self,
+        quality: usize,
+        audio: usize,
+    ) -> Option<(usize, usize)> {
+        let video = match (&self.live, &fresh.live) {
+            (Some(old), Some(new)) if old.room == new.room && old.current_qn == new.current_qn => 0,
+            (None, None) => {
+                let id = self.quality_id(quality)?;
+                fresh.video_tracks.iter().position(|track| track.id == id)?
+            }
+            _ => return None,
+        };
+        let sound = match self.audio_kind(audio) {
+            Some(kind) => fresh.audio_index(kind)?,
+            None => 0,
+        };
+        if !fresh.restore_pin(CdnTrack::Video(video), self.cdn(CdnTrack::Video(quality))?)
+            || self
+                .cdn(CdnTrack::Audio(audio))
+                .is_some_and(|old| !fresh.restore_pin(CdnTrack::Audio(sound), old))
+        {
+            return None;
+        }
+        self.live = fresh.live;
+        self.videos = fresh.videos;
+        self.audios = fresh.audios;
+        self.video_tracks = fresh.video_tracks;
+        self.audio_tracks = fresh.audio_tracks;
+        Some((video, sound))
+    }
+
+    fn cdn_mut(&mut self, track: CdnTrack) -> Option<(&mut CdnRoutes, &mut String)> {
+        Some(match (&mut self.live, track) {
+            (Some(live), CdnTrack::Video(0)) => (&mut live.cdn, &mut self.videos.first_mut()?.1),
+            (_, CdnTrack::Video(i)) => (
+                &mut self.video_tracks.get_mut(i)?.cdn,
+                &mut self.videos.get_mut(i)?.1,
+            ),
+            (_, CdnTrack::Audio(i)) => (
+                &mut self.audio_tracks.get_mut(i)?.cdn,
+                &mut self.audios.get_mut(i)?.1,
+            ),
+        })
+    }
+
+    pub(crate) fn select_cdn(&mut self, track: CdnTrack, choice: Option<usize>) -> bool {
+        let Some((routes, url)) = self.cdn_mut(track) else {
+            return false;
+        };
+        if let Some(index) = choice {
+            if index >= routes.urls.len() {
+                return false;
+            }
+            routes.switch(url, index);
+        } else {
+            routes.failed.fill(false);
+        }
+        routes.manual = choice.is_some();
+        true
     }
 
     pub(crate) fn retry_video(&mut self, index: usize) -> Option<usize> {
-        if let Some(live) = &mut self.live {
-            let (_, url) = self.videos.get_mut(index)?;
-            *url = live.backups.pop_front()?;
-            return Some(index);
+        let (routes, url) = self.cdn_mut(CdnTrack::Video(index))?;
+        if routes.manual() {
+            return None;
         }
-        if self.next_video_cdn(index) {
+        if routes.advance(url) {
             return Some(index);
         }
         match self.quality_id(index)? {
@@ -670,12 +871,12 @@ impl Source {
         }
     }
 
-    fn next_audio_cdn(&mut self, index: usize) -> bool {
-        next_cdn(&mut self.audio_tracks, &mut self.audios, index)
-    }
-
     pub(crate) fn retry_audio(&mut self, index: usize) -> Option<usize> {
-        if self.next_audio_cdn(index) {
+        let (routes, url) = self.cdn_mut(CdnTrack::Audio(index))?;
+        if routes.manual() {
+            return None;
+        }
+        if routes.advance(url) {
             return Some(index);
         }
         match self.audio_kind(index)? {
@@ -802,6 +1003,38 @@ mod tests {
         }
     }
 
+    impl Source {
+        pub(crate) fn single_route_fixture(url: &str) -> Self {
+            let mut tracks = dash();
+            tracks.video[0].base_url = url.into();
+            Self {
+                bvid: "BVfixture".into(),
+                cid: 42,
+                ..Self::default()
+            }
+            .with_dash(Some(tracks), &[], &[])
+            .expect("valid playback fixture")
+        }
+
+        pub(crate) fn cdn_fixture() -> Self {
+            let mut dash = dash();
+            dash.video[0].base_url = "https://v1.invalid/video".into();
+            dash.video[0]
+                .backup_urls
+                .push("https://v2.invalid/video".into());
+            dash.audio.push(DashAudio {
+                id: 30280,
+                bandwidth: 192000,
+                codecs: String::new(),
+                base_url: "https://a1.invalid/audio".into(),
+                backup_urls: vec!["https://a2.invalid/audio".into()],
+            });
+            Self::default()
+                .with_dash(Some(dash), &[], &[])
+                .expect("valid CDN fixture")
+        }
+    }
+
     fn chapter_info() -> PlayerInfo {
         PlayerInfo {
             view_points: vec![rigili_bilibili::ViewPoint {
@@ -812,6 +1045,63 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn refresh_targets_the_resolved_part_or_episode_and_never_a_local_file() {
+        let mut source = Source::single_route_fixture("https://v.invalid/part");
+        assert!(
+            matches!(source.playback_request(), Some(PlaybackRequest::Video { bvid, cid: 42 }) if bvid == "BVfixture")
+        );
+        let id = EpisodeId {
+            season_id: 3,
+            ep_id: 7,
+        };
+        source.episode = Some(id);
+        source.preview = true;
+        assert!(
+            matches!(source.playback_request(), Some(PlaybackRequest::Episode { id: ep, cid: 42, preview: true }) if ep == id)
+        );
+        assert!(Source::default().playback_request().is_none());
+    }
+
+    #[test]
+    fn refresh_keeps_metadata_and_pinned_hosts_when_the_server_reorders_streams() -> FixtureResult {
+        let mut current = Source::cdn_fixture();
+        current.title = "选中的分 P".into();
+        current.set_player_info(chapter_info());
+        assert!(current.select_cdn(CdnTrack::Video(0), Some(1)));
+        assert!(current.select_cdn(CdnTrack::Audio(0), Some(1)));
+        let mut newer = dash();
+        newer.video[0].base_url = "https://v2.invalid/video?new".into();
+        newer.video[0]
+            .backup_urls
+            .push("https://v1.invalid/video?new".into());
+        newer
+            .video
+            .push(video(125, 12, 2000, "https://v1.invalid/hdr"));
+        newer.audio.push(DashAudio {
+            id: 30280,
+            bandwidth: 192000,
+            codecs: String::new(),
+            base_url: "https://a2.invalid/audio?new".into(),
+            backup_urls: vec![],
+        });
+        let fresh = Source::default().with_dash(Some(newer.clone()), &[], &[])?;
+        assert_eq!(current.replace_streams(fresh, 0, 0), Some((1, 0)));
+        assert_eq!(current.title, "选中的分 P");
+        assert_eq!(current.chapters.len(), 1);
+        assert_eq!(current.videos[1].1, "https://v2.invalid/video?new");
+        assert_eq!(current.audios[0].1, "https://a2.invalid/audio?new");
+        assert_eq!(current.retry_video(1), None);
+        assert_eq!(current.retry_audio(0), None);
+        newer.audio[0].base_url = "https://other.invalid/audio".into();
+        newer.video[0].base_url = "https://v2.invalid/video?later".into();
+        let incompatible = Source::default().with_dash(Some(newer), &[], &[])?;
+        assert_eq!(current.replace_streams(incompatible, 1, 0), None);
+        assert_eq!(current.videos[1].1, "https://v2.invalid/video?new");
+        assert_eq!(current.audios[0].1, "https://a2.invalid/audio?new");
+        Ok(())
     }
 
     #[test]
@@ -1041,7 +1331,7 @@ mod tests {
         assert_eq!(source.retry_audio(usize::MAX), None);
         assert_eq!(source.preferred_tracks(None, Some(FLAC)), (video, flac));
         assert_eq!(source.videos[video].1, "https://v.invalid/a");
-        assert!(source.next_video_cdn(video));
+        assert_eq!(source.retry_video(video), Some(video));
         assert_eq!(source.videos[video].1, "https://v.invalid/b");
         Ok(())
     }
@@ -1066,21 +1356,98 @@ mod tests {
         dash.video.push(video(64, 7, 500, "//v.invalid/other"));
         let mut source = Source::default().with_dash(Some(dash), &[], &[])?;
         let (v, a) = source.preferred_tracks(Some(80), Some("dolby"));
-        assert!(source.videos[v].1 == "https://v.invalid/a");
-        assert!(source.audios[a].1 == "https://a.invalid/d1");
-        assert!(!source.next_video_cdn(usize::MAX));
-        assert!(!source.next_audio_cdn(0));
-        assert!(source.next_video_cdn(v));
-        assert!(source.videos[v].1 == "https://v.invalid/b");
-        assert!(source.audios[a].1 == "https://a.invalid/d1");
-        assert!(source.next_audio_cdn(a));
-        assert!(!source.next_audio_cdn(a));
-        assert!(source.audios[a].1 == "https://a.invalid/d2");
-        assert!(source.next_video_cdn(v));
-        assert!(!source.next_video_cdn(v));
-        assert!(source.videos[v].1 == "https://v.invalid/c");
+        let video = CdnTrack::Video(v);
+        let urls = [
+            "https://v.invalid/a",
+            "https://v.invalid/b",
+            "https://v.invalid/c",
+        ];
+        let routes = source.cdn(video).ok_or("missing video routes")?;
+        assert_eq!(routes.urls().as_ref(), urls);
+        assert_eq!(routes.current(), 0);
+        assert!(!routes.manual());
+        assert_eq!(source.videos[v].1, urls[0]);
+        assert_eq!(source.retry_video(usize::MAX), None);
+        assert_eq!(source.retry_audio(0), None);
+        assert_eq!(source.retry_video(v), Some(v));
+        assert_eq!(source.videos[v].1, urls[1]);
+        assert_eq!(source.audios[a].1, "https://a.invalid/d1");
+        assert_eq!(source.retry_audio(a), Some(a));
+        assert_eq!(source.retry_audio(a), source.audio_index(REGULAR));
+        assert_eq!(source.audios[a].1, "https://a.invalid/d2");
+        assert_eq!(source.retry_video(v), Some(v));
+        assert_eq!(source.retry_video(v), None);
+        assert_eq!(source.videos[v].1, urls[2]);
+        let routes = source.cdn(video).ok_or("missing video routes")?;
+        assert_eq!(routes.urls().as_ref(), urls);
+        assert_eq!(routes.current(), 2);
         assert_eq!(source.quality_id(v), Some(80));
         assert_eq!(source.audio_kind(a), Some("dolby"));
+        Ok(())
+    }
+
+    #[test]
+    fn manual_routes_are_independent_and_auto_keeps_the_current_url() -> FixtureResult {
+        let mut dash = audio_fixture()?;
+        dash.video.push(video(125, 12, 2000, "//v.invalid/hdr"));
+        let mut source = Source::default().with_dash(Some(dash), &[], &[])?;
+        let (v, a) = source.preferred_tracks(Some(80), Some(DOLBY));
+        let video = CdnTrack::Video(v);
+        let audio = CdnTrack::Audio(a);
+        assert!(source.select_cdn(video, Some(1)));
+        assert!(source.select_cdn(audio, Some(1)));
+        assert!(!source.select_cdn(video, Some(3)));
+        assert!(!source.select_cdn(CdnTrack::Audio(usize::MAX), None));
+        for track in [video, audio] {
+            let routes = source.cdn(track).ok_or("missing routes")?;
+            assert!(routes.manual());
+            assert_eq!(routes.current(), 1);
+        }
+        assert_eq!(source.retry_video(v), None);
+        assert_eq!(source.retry_audio(a), None);
+        assert!(source.select_cdn(video, None));
+        assert!(!source.cdn(video).ok_or("missing video")?.manual());
+        assert_eq!(source.videos[v].1, "https://v.invalid/b");
+        assert_eq!(source.retry_video(v), Some(v));
+        assert_eq!(source.videos[v].1, "https://v.invalid/a");
+        assert_eq!(source.retry_video(v), Some(v));
+        assert_eq!(source.videos[v].1, "https://v.invalid/c");
+        assert_eq!(source.retry_video(v), None);
+        assert_eq!(source.retry_audio(a), None);
+        assert_eq!(source.audios[a].1, "https://a.invalid/d2");
+        assert!(source.select_cdn(audio, None));
+        assert_eq!(source.retry_audio(a), Some(a));
+        assert_eq!(source.audios[a].1, "https://a.invalid/d1");
+        assert_eq!(source.retry_audio(a), source.audio_index(REGULAR));
+        Ok(())
+    }
+
+    #[test]
+    fn pinning_blocks_downgrades_and_explicit_auto_retries_failed_routes() -> FixtureResult {
+        let mut dash = audio_fixture()?;
+        dash.video[0].id = 125;
+        dash.video.push(video(80, 7, 500, "//v.invalid/sdr"));
+        let mut source = Source::default().with_dash(Some(dash), &[], &[])?;
+        let (hdr, flac) = source.preferred_tracks(None, None);
+        let (sdr, _) = source.preferred_tracks(Some(80), None);
+        let video = CdnTrack::Video(hdr);
+        let audio = CdnTrack::Audio(flac);
+        assert_eq!(source.retry_video(hdr), Some(hdr));
+        assert!(source.select_cdn(video, Some(1)));
+        assert!(source.select_cdn(audio, Some(0)));
+        assert_eq!(source.retry_video(hdr), None);
+        assert_eq!(source.retry_audio(flac), None);
+        assert!(source.select_cdn(video, None));
+        assert_eq!(source.retry_video(hdr), Some(hdr));
+        assert_eq!(source.videos[hdr].1, "https://v.invalid/a");
+        assert_eq!(source.retry_video(hdr), Some(hdr));
+        assert_eq!(source.videos[hdr].1, "https://v.invalid/c");
+        assert_eq!(source.retry_video(hdr), Some(sdr));
+        assert!(source.select_cdn(video, Some(0)));
+        assert_eq!(source.videos[hdr].1, "https://v.invalid/a");
+        assert_eq!(source.retry_video(hdr), None);
+        assert!(source.select_cdn(audio, None));
+        assert_eq!(source.retry_audio(flac), source.audio_index(REGULAR));
         Ok(())
     }
 
@@ -1457,11 +1824,20 @@ mod tests {
                     qn: 400,
                     label: "蓝光".into(),
                 }],
-                urls: vec!["//a.invalid/main".into(), "https://b.invalid/backup".into()],
+                urls: vec![
+                    "//a.invalid/main".into(),
+                    "https://a.invalid/main".into(),
+                    "file:///private".into(),
+                    "https://b.invalid/backup".into(),
+                ],
             },
         )?;
         assert_eq!(source.preferred_tracks(Some(80), Some(FLAC)), (0, 0));
         assert_eq!(source.videos.len(), 1);
+        let video = CdnTrack::Video(0);
+        assert!(source.cdn(CdnTrack::Audio(0)).is_none());
+        assert!(!source.select_cdn(CdnTrack::Video(1), Some(0)));
+        assert_eq!(source.cdn(video).ok_or("missing live")?.urls().len(), 2);
         assert_eq!(source.retry_video(1), None);
         assert_eq!(source.retry_video(0), Some(0));
         assert_eq!(
@@ -1469,16 +1845,24 @@ mod tests {
             ("蓝光".into(), "https://b.invalid/backup".into())
         );
         assert_eq!(source.retry_video(0), None);
+        assert!(source.select_cdn(video, Some(0)));
+        assert_eq!(source.videos[0].1, "https://a.invalid/main");
+        assert_eq!(source.retry_video(0), None);
+        assert!(source.select_cdn(video, None));
+        assert_eq!(source.retry_video(0), Some(0));
+        assert_eq!(source.retry_video(0), None);
         Ok(())
     }
 
     #[test]
     fn keeps_local_and_live_inputs_separate_and_errors_private() -> Result<(), String> {
         let file = concat!(env!("CARGO_MANIFEST_DIR"), "/src/source.rs");
-        let local = local_source(file)?;
+        let mut local = local_source(file)?;
         assert_eq!(local.title, "source.rs");
         assert_eq!((local.aid, local.cid), (0, 0));
         assert!(Path::new(&local.videos[0].1).is_absolute());
+        assert!(local.cdn(CdnTrack::Video(0)).is_none());
+        assert!(!local.select_cdn(CdnTrack::Video(0), Some(0)));
         assert!(local_source(env!("CARGO_MANIFEST_DIR")).is_err());
         let url = "https://live.invalid/stream?token=private";
         assert!(local_source(url).is_err_and(|error| !error.contains("private")));
@@ -1506,8 +1890,8 @@ mod tests {
             assert_eq!(source.preferred_tracks(Some(80), Some("flac")), (0, 0));
             assert_eq!(source.quality_id(0), None);
             assert_eq!(source.audio_kind(0), None);
-            assert!(!source.next_video_cdn(0));
-            assert!(!source.next_audio_cdn(0));
+            assert_eq!(source.retry_video(0), None);
+            assert_eq!(source.retry_audio(0), None);
         }
         Ok(())
     }
