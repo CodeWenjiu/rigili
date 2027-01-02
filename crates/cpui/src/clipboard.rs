@@ -47,50 +47,70 @@ pub(crate) fn feedback(ui: &mut Ui<'_>) {
 }
 
 enum Picture {
+    OfferGif(Arc<[u8]>, ClipboardImage),
     Gif,
     Png(ClipboardImage),
     StillFrame(ClipboardImage),
 }
 
+struct CopyRequest {
+    bitmap: Bitmap,
+    gif: Option<Arc<[u8]>>,
+}
+
 #[derive(Default)]
-pub(crate) struct PictureCopy(Action<Result<Picture, &'static str>>);
+pub(crate) struct PictureCopy {
+    current: Action<Result<Picture, &'static str>>,
+    next: Option<CopyRequest>,
+}
 
 impl PictureCopy {
     #[cfg(test)]
     pub(crate) fn is_pending(&self) -> bool {
-        self.0.is_pending()
+        self.current.is_pending()
     }
 
     pub(crate) fn start(&mut self, ui: &Ui<'_>, bitmap: Bitmap, gif: Option<Arc<[u8]>>) {
+        if self.current.is_pending() {
+            self.next = Some(CopyRequest { bitmap, gif });
+            return;
+        }
         let wayland = gif.is_some()
             && ui
                 .display_handle()
                 .is_ok_and(|display| matches!(display.as_raw(), RawDisplayHandle::Wayland(_)));
-        self.0.start(ui, copy_picture(bitmap, gif, wayland));
+        self.current.start(ui, encode_picture(bitmap, gif, wayland));
     }
 
     pub(crate) fn poll(&mut self, ui: &mut Ui<'_>) {
-        match self.0.poll() {
-            Some(Ok(Picture::Gif)) => {
+        let Some(result) = self.current.poll() else {
+            return;
+        };
+        if let Some(next) = self.next.take() {
+            self.start(ui, next.bitmap, next.gif);
+            return;
+        }
+        match result {
+            Ok(Picture::OfferGif(gif, png)) => self.current.start(ui, offer_gif(gif, png)),
+            Ok(Picture::Gif) => {
                 ui.toast("已提供 GIF 和当前帧 PNG").success();
             }
-            Some(Ok(Picture::StillFrame(image))) => {
+            Ok(Picture::StillFrame(image)) => {
                 ui.copy_image(image);
                 ui.toast("无法提供 GIF，已请求复制当前帧 PNG");
             }
-            Some(Ok(Picture::Png(image))) => {
+            Ok(Picture::Png(image)) => {
                 ui.copy_image(image);
                 ui.toast("已请求复制预览图");
             }
-            Some(Err(message)) => {
+            Err(message) => {
                 ui.toast(message).danger();
             }
-            None => {}
         }
     }
 }
 
-async fn copy_picture(
+async fn encode_picture(
     bitmap: Bitmap,
     gif: Option<Arc<[u8]>>,
     wayland: bool,
@@ -110,6 +130,10 @@ async fn copy_picture(
     if !wayland {
         return Ok(Picture::StillFrame(png));
     }
+    Ok(Picture::OfferGif(gif, png))
+}
+
+async fn offer_gif(gif: Arc<[u8]>, png: ClipboardImage) -> Result<Picture, &'static str> {
     let png = Arc::new(png);
     if wayland::offer(gif, png.clone()).await {
         Ok(Picture::Gif)
@@ -121,12 +145,53 @@ async fn copy_picture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn copying_another_picture_while_busy_writes_only_the_last_one() -> anyhow::Result<()> {
+        #[derive(Default)]
+        struct App {
+            copy: PictureCopy,
+            picture: Option<Bitmap>,
+        }
+        impl cpui::App for App {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                self.copy.poll(ui);
+                if let Some(bitmap) = self.picture.take() {
+                    self.copy.start(ui, bitmap, None);
+                }
+            }
+        }
+
+        let mut app = App::default();
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(320., 120., 1.)?;
+        let last = [0, 0, 255, 255];
+        for pixel in [[255, 0, 0, 255], [0, 255, 0, 255], last] {
+            app.picture = Bitmap::from_rgba(1, 1, pixel.to_vec());
+            assert!(ctx.frame(&mut screen, &mut app).clipboard_image.is_none());
+            assert!(app.copy.is_pending());
+        }
+        let image = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                if let Some(image) = ctx.frame(&mut screen, &mut app).clipboard_image {
+                    break image;
+                }
+            }
+        })
+        .await?;
+        assert_eq!(Bitmap::from_png(image.png())?.rgba(), last);
+        assert!(!app.copy.is_pending());
+        assert!(ctx.frame(&mut screen, &mut app).clipboard_image.is_none());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn without_wayland_the_gif_fallback_is_the_current_frame() -> anyhow::Result<()> {
         let bitmap = Bitmap::from_rgba(2, 1, vec![15, 25, 35, 255, 45, 55, 65, 255])
             .ok_or_else(|| anyhow::anyhow!("invalid bitmap"))?;
-        let image = copy_picture(bitmap.clone(), Some(Arc::from(*b"GIF89a")), false)
+        let image = encode_picture(bitmap.clone(), Some(Arc::from(*b"GIF89a")), false)
             .await
             .map_err(anyhow::Error::msg)?;
         let Picture::StillFrame(frame) = image else {
