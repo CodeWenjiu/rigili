@@ -824,11 +824,12 @@ impl Interaction {
         ui: &mut Ui<'_>,
         card: &Card,
         response: Response,
-        hit: Option<Hit>,
+        mut input: CardInput,
         later: LaterButton,
     ) {
-        if response.clicked() || response.middle_clicked() {
-            let target = if hit == Some(Hit::Meta)
+        input.observe(Hit::Body, &response);
+        if let Some(hit) = input.middle_clicked.or(input.clicked) {
+            let target = if hit == Hit::Meta
                 && card.target.video_ids().is_some()
                 && let Some(mid) = card.author
             {
@@ -836,9 +837,9 @@ impl Interaction {
             } else {
                 card.target.clone()
             };
-            self.action = if response.middle_clicked() {
+            self.action = if input.middle_clicked.is_some() {
                 Some(Action::NewTab(target))
-            } else if hit == Some(Hit::Later) {
+            } else if hit == Hit::Later {
                 bvid(card)
                     .filter(|_| !later.busy())
                     .map(|id| Action::Later(id.to_owned()))
@@ -896,6 +897,27 @@ enum Hit {
     Title,
     Meta,
     Body,
+}
+
+#[derive(Default)]
+struct CardInput {
+    hovered: Option<Hit>,
+    clicked: Option<Hit>,
+    middle_clicked: Option<Hit>,
+}
+
+impl CardInput {
+    fn observe(&mut self, part: Hit, response: &Response) {
+        if response.hovered() {
+            self.hovered.get_or_insert(part);
+        }
+        if response.clicked() {
+            self.clicked = Some(part);
+        }
+        if response.middle_clicked() {
+            self.middle_clicked = Some(part);
+        }
+    }
 }
 
 struct Cell<'a> {
@@ -1023,14 +1045,15 @@ impl CardFrame<'_> {
                 if self.interactive
                     && let Some(response) = response
                 {
-                    self.interaction.handle(ui, card, response, None, later);
+                    self.interaction
+                        .handle(ui, card, response, CardInput::default(), later);
                 }
                 return;
             }
             let scale = ui.scale_factor() * ui.subtree_scale();
             let pixels = (layout.width * scale).ceil() as u32;
             let frame = preview.frame(ui, slot);
-            let show_hover = self.interactive && !self.scrolling;
+            let show_hover = self.interactive && !self.scrolling && !ui.input().touch;
             let hit = self.hovered.filter(|(i, _)| *i == slot).map(|(_, hit)| hit);
             let view = CardView {
                 selected,
@@ -1055,27 +1078,17 @@ impl CardFrame<'_> {
                     }
                 }),
             };
-            let response = layout.card(ui, card, view);
+            let (response, input) = layout.card(ui, card, view);
             if !self.interactive {
                 return;
             }
-            let mut hit = None;
-            if response.hovered()
-                && let Some((x, y)) = ui.pointer()
-            {
-                let rect = response.rect();
-                let scale = ui.subtree_scale();
-                let part = layout.hit(card, (x - rect.x) / scale, (y - rect.y) / scale, show_hover);
-                hit = Some(part);
+            if let Some(part) = input.hovered {
                 self.next_hover = Some((slot, part));
-                if part == Hit::Later {
-                    response.hint(ui, later.label());
-                }
                 if part == Hit::Cover && bvid(card).is_some() && !response.pressed() {
                     self.interaction.hovered = Some((slot, pixels));
                 }
             }
-            self.interaction.handle(ui, card, response, hit, later);
+            self.interaction.handle(ui, card, response, input, later);
         });
     }
 }
@@ -1274,6 +1287,7 @@ impl Layout {
         width.min((height * 16).div_ceil(9))
     }
 
+    #[cfg(test)]
     fn title_range(self) -> std::ops::Range<f32> {
         let top = self.cover_height + BODY_GAP;
         top..top + self.title_height
@@ -1303,28 +1317,6 @@ impl Layout {
             remaining -= needed;
         }
         false
-    }
-
-    fn hit(self, card: &Card, x: f32, y: f32, show_hover: bool) -> Hit {
-        if (0.0..self.cover_height).contains(&y) {
-            if show_hover
-                && bvid(card).is_some()
-                && (INSET..INSET + LATER_SIZE).contains(&(self.width - x))
-                && (INSET..INSET + LATER_SIZE).contains(&y)
-            {
-                return Hit::Later;
-            }
-            Hit::Cover
-        } else if self.title_range().contains(&y) {
-            Hit::Title
-        } else if !card.subtitle.is_empty()
-            && (self.title_range().end + self.style.meta_gap..self.height - self.style.row_gap)
-                .contains(&y)
-        {
-            Hit::Meta
-        } else {
-            Hit::Body
-        }
     }
 
     fn loading(self, ui: &mut Ui<'_>) {
@@ -1358,7 +1350,7 @@ impl Layout {
             });
     }
 
-    fn card(self, ui: &mut Ui<'_>, card: &Card, view: CardView) -> Response {
+    fn card(self, ui: &mut Ui<'_>, card: &Card, view: CardView) -> (Response, CardInput) {
         let CardView {
             selected,
             later,
@@ -1375,19 +1367,21 @@ impl Layout {
         } else {
             ui.theme().foreground
         };
+        let mut input = CardInput::default();
         let (_, response) = ui
             .column()
             .size(self.width, self.height - self.style.row_gap)
             .gap(0)
             .children_with_response(|ui| {
-                ui.stack()
+                let (_, cover) = ui
+                    .stack()
                     .size(self.width, self.cover_height)
                     .rounded(COVER_RADIUS)
                     .overflow_hidden()
                     // CPUI reuses scrolled pixels on shadowed cards with no floating controls.
                     .when(recommendation, |s| s.shadow_sm())
                     .bg_muted()
-                    .children(|ui| {
+                    .children_with_response(|ui| {
                         if profile {
                             ui.column().fill().center().children(|ui| {
                                 let avatar = ui.avatar(&card.title).size(self.avatar_size());
@@ -1427,31 +1421,13 @@ impl Layout {
                         if let Some(overlay) = &card.overlay {
                             cover_overlay(ui, overlay, self);
                         }
-                        if over_cover && bvid(card).is_some() {
-                            ui.row()
-                                .w_fill()
-                                .self_start()
-                                .justify_end()
-                                .pt(INSET)
-                                .pr(INSET)
-                                .children(|ui| {
-                                    ui.column()
-                                        .size(LATER_SIZE, LATER_SIZE)
-                                        .rounded(COVER_RADIUS)
-                                        .center()
-                                        .bg(Color::hex(0).alpha(0.55))
-                                        .children(|ui| {
-                                            ui.icon(later.icon()).size(18).text_color(
-                                                if hit == Some(Hit::Later)
-                                                    || later == LaterButton::Remove
-                                                {
-                                                    PINK
-                                                } else {
-                                                    Color::hex(0xffffff)
-                                                },
-                                            );
-                                        });
-                                });
+                        if bvid(card).is_some() {
+                            let button = later_button(ui, later, hit);
+                            let part = if interactive { Hit::Later } else { Hit::Cover };
+                            input.observe(part, &button);
+                            if interactive && button.hovered() {
+                                button.hint(ui, later.label());
+                            }
                         }
                         if let Some(active) = selected {
                             let color = if active { PINK } else { PINK.alpha(0.4) };
@@ -1462,13 +1438,15 @@ impl Layout {
                                 .children(|_| {});
                         }
                     });
-                ui.column()
+                input.observe(Hit::Cover, &cover);
+                let (_, title) = ui
+                    .column()
                     .w_fill()
-                    .h(BODY_GAP + self.title_height + self.style.meta_gap)
-                    .pt(BODY_GAP)
-                    .pb(self.style.meta_gap)
+                    .h(self.title_height)
+                    .mt(BODY_GAP)
+                    .mb(self.style.meta_gap)
                     .overflow_hidden()
-                    .children(|ui| {
+                    .children_with_response(|ui| {
                         let title = ui
                             .text(&card.title)
                             .w_fill()
@@ -1481,7 +1459,8 @@ impl Layout {
                             title.hint(ui, &card.title);
                         }
                     });
-                if !self.style.footer {
+                input.observe(Hit::Title, &title);
+                if !self.style.footer || card.subtitle.is_empty() {
                     return;
                 }
                 let color = if hit == Some(Hit::Meta) {
@@ -1489,13 +1468,14 @@ impl Layout {
                 } else {
                     ui.theme().muted_foreground
                 };
-                if let Some(icon) = footer_icon.filter(|_| !card.subtitle.is_empty()) {
-                    ui.row()
-                        .w_fill()
-                        .gap(4)
-                        .items_center()
-                        .text_color(color)
-                        .children(|ui| {
+                let (_, meta) = ui
+                    .row()
+                    .fill()
+                    .gap(4)
+                    .items_center()
+                    .text_color(color)
+                    .children_with_response(|ui| {
+                        if let Some(icon) = footer_icon {
                             if icon == IconName::Monitor {
                                 ui.stack().size(12, 12).center().children(|ui| {
                                     ui.icon(IconName::Monitor).size(12);
@@ -1504,26 +1484,46 @@ impl Layout {
                             } else {
                                 ui.icon(icon).size(12);
                             }
-                            ui.text(&card.subtitle)
-                                .w_fill()
-                                .text_size(self.style.meta_size)
-                                .line_height(self.style.meta_line)
-                                .truncate();
-                        });
-                } else {
-                    ui.text(&card.subtitle)
-                        .w_fill()
-                        .text_size(self.style.meta_size)
-                        .line_height(self.style.meta_line)
-                        .text_color(color)
-                        .truncate();
-                }
+                        }
+                        ui.text(&card.subtitle)
+                            .w_fill()
+                            .text_size(self.style.meta_size)
+                            .line_height(self.style.meta_line)
+                            .truncate();
+                    });
+                input.observe(Hit::Meta, &meta);
             });
         if interactive && response.hovered() {
             ui.set_cursor(CursorIcon::Pointer);
         }
-        response
+        (response, input)
     }
+}
+
+fn later_button(ui: &mut Ui<'_>, later: LaterButton, hit: Option<Hit>) -> Response {
+    let visible = matches!(hit, Some(Hit::Cover | Hit::Later));
+    ui.key("watch-later", |ui| {
+        let (_, button) = ui
+            .column()
+            .absolute()
+            .top(INSET)
+            .right(INSET)
+            .size(LATER_SIZE, LATER_SIZE)
+            .rounded(COVER_RADIUS)
+            .center()
+            .when(visible, |button| button.bg(Color::hex(0).alpha(0.55)))
+            .children_with_response(|ui| {
+                if visible {
+                    let color = if hit == Some(Hit::Later) || later == LaterButton::Remove {
+                        PINK
+                    } else {
+                        Color::hex(0xffffff)
+                    };
+                    ui.icon(later.icon()).size(18).text_color(color);
+                }
+            });
+        button
+    })
 }
 
 fn cover_gradient(ui: &mut Ui<'_>, width: f32, height: f32) {
@@ -2598,6 +2598,42 @@ mod tests {
     }
 
     #[test]
+    fn moving_within_a_card_notifies_each_actionable_area() -> anyhow::Result<()> {
+        let mut item = video("BV1", 1);
+        item.author = Some(42);
+        item.subtitle = "作者 · 12-28".into();
+        let mut app = TestGrid::new(Grid::new(Feed::Recommend))?;
+        app.grid.finish(Ok(Page {
+            items: vec![item],
+            next: None,
+        }));
+        let mut ctx = cpui::Context::new(crate::theme());
+        let mut screen = cpui::Offscreen::new(430., 280., 1.75)?;
+        let layout = Layout::new(430., 1.);
+        let title = layout.title_range();
+        let left = layout.width - INSET - LATER_SIZE;
+        ctx.frame(&mut screen, &mut app);
+        for (from, to, area) in [
+            ((40., title.end + 3.), (40., title.end + 12.), "author"),
+            ((40., title.start - 3.), (40., 60.), "cover"),
+            (
+                (left - 5., INSET + 2.),
+                (left + 2., INSET + 2.),
+                "watch later",
+            ),
+        ] {
+            ctx.input.pointer = Some(from);
+            ctx.frame(&mut screen, &mut app);
+            ctx.frame(&mut screen, &mut app);
+            ctx.input.pointer = Some(to);
+            assert!(ctx.pointer_moved(), "entering {area}");
+            ctx.frame(&mut screen, &mut app);
+            assert_eq!(app.interaction.hovered.is_some(), area == "cover", "{area}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn card_hints_only_explain_clipped_titles_and_watch_later() -> anyhow::Result<()> {
         let mut first = video("BV1", 1);
         first.title = "这是一条长到需要截断的标题".repeat(4);
@@ -2648,10 +2684,20 @@ mod tests {
         ctx.input.down = false;
         ctx.input.released = true;
         ctx.frame(&mut screen, &mut app);
+        ctx.input.middle_pressed = true;
+        ctx.input.middle_down = true;
+        ctx.frame(&mut screen, &mut app);
+        ctx.input.middle_down = false;
+        ctx.input.middle_released = true;
+        ctx.frame(&mut screen, &mut app);
+        let target = &app.grid.items[0].target;
         assert_eq!(
             app.actions,
-            [Action::Open(app.grid.items[0].target.clone())]
+            [Action::Open(target.clone()), Action::NewTab(target.clone())]
         );
+        ctx.input.secondary = true;
+        ctx.frame(&mut screen, &mut app);
+        assert!(app.interaction.menu_open);
         Ok(())
     }
 
@@ -2668,11 +2714,14 @@ mod tests {
         let mut ctx = cpui::Context::new(cpui::Theme::light());
         let mut screen = cpui::Offscreen::new(1134.4, 320., 1.25)?;
         ctx.frame(&mut screen, &mut app);
-        for (point, expected) in [
-            ((50., 160.), Action::Open(Target::Space(42))),
-            ((155., 20.), Action::Later("BV1".into())),
-            ((50., 118.), Action::Open(app.grid.items[0].target.clone())),
+        let target = app.grid.items[0].target.clone();
+        for (point, touch, expected) in [
+            ((50., 160.), false, Action::Open(Target::Space(42))),
+            ((155., 20.), false, Action::Later("BV1".into())),
+            ((50., 118.), false, Action::Open(target.clone())),
+            ((155., 20.), true, Action::Open(target)),
         ] {
+            ctx.input.touch = touch;
             ctx.input.pointer = Some(point);
             ctx.frame(&mut screen, &mut app);
             assert_eq!(app.interaction.hovered, None);
@@ -2688,6 +2737,7 @@ mod tests {
             app.actions.clear();
             assert!(!app.interaction.near_end);
         }
+        ctx.input.touch = false;
         ctx.input.pointer = None;
         for key in ['i', 'j', 'j'] {
             ctx.input.push_shortcut(Shortcut::new(key));
@@ -3948,11 +3998,21 @@ mod tests {
                 })
         };
         assert!(!title_is_pink(snapshot));
-        ctx.input.pointer = Some((50.0, 115.0));
-        ctx.frame(&mut target, &mut app);
-        ctx.frame(&mut target, &mut app);
-        assert_eq!(app.hovered, None);
-        assert!(title_is_pink(target.snapshot()));
+        let title = Layout::new(1134.4, 1.).title_range();
+        for gap in [title.start - 3., title.end + 3.] {
+            ctx.input.pointer = Some((50., gap));
+            ctx.frame(&mut target, &mut app);
+            ctx.frame(&mut target, &mut app);
+            assert!(!title_is_pink(target.snapshot()));
+            ctx.input.pointer = Some((50., title.start + 7.));
+            assert!(ctx.pointer_moved(), "entering title from y={gap}");
+            ctx.frame(&mut target, &mut app);
+            ctx.frame(&mut target, &mut app);
+            assert_eq!(app.hovered, None);
+            assert!(title_is_pink(target.snapshot()));
+            ctx.input.pointer = Some((55., title.start + 7.));
+            assert!(!ctx.pointer_moved());
+        }
         for (pointer, expected) in [
             (Some((50.0, 50.0)), Some((Slot::Item(0), 222))),
             (Some((50.0, 92.0)), Some((Slot::Item(0), 222))),
